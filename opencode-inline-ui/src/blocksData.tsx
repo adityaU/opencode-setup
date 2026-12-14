@@ -1,6 +1,8 @@
 import { For, Show, createSignal, type JSX } from "solid-js"
+import { FileLink } from "./fileLinks.js"
 import { AutoMd, InlineMd } from "./markdown.js"
 import { avatarHue, isSafeUrl, sf, sfOr, type RenderContext } from "./types.js"
+import { CopyButton } from "./widgetControls.js"
 
 function trendInfo(trend: string): { readonly dir: "up" | "down" | "flat"; readonly text: string } | undefined {
   if (!trend) return undefined
@@ -275,16 +277,29 @@ export function DiffBlock(props: {
   const title = sf(props.data, "title")
   if (!text) return <></>
   const lines = text.split("\n")
+  const adds = lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length
+  const dels = lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).length
+  const [expanded, setExpanded] = createSignal(false)
+  const long = lines.length > DIFF_COLLAPSE_AT
+  const shown = () => (long && !expanded() ? lines.slice(0, DIFF_PREVIEW_LINES) : lines)
 
   return (
     <div class="ocui-diff">
-      <Show when={title}>
-        <div class="ocui-section-title">
-          <InlineMd text={title} rc={props.rc} />
+      <div class="ocui-widget-bar">
+        <Show when={title}>
+          <div class="ocui-section-title">
+            <InlineMd text={title} rc={props.rc} />
+          </div>
+        </Show>
+        <div class="ocui-widget-tools">
+          <span class="ocui-widget-count">
+            <span class="ocui-delta-add">{`+${adds}`}</span> <span class="ocui-delta-del">{`−${dels}`}</span>
+          </span>
+          <CopyButton text={() => text} title="Copy diff" class="ocui-reveal" />
         </div>
-      </Show>
+      </div>
       <pre class="ocui-diff-pre">
-        <For each={lines}>
+        <For each={shown()}>
           {(line, i) => {
             const cls = line.startsWith("+")
               ? "ocui-diff-line ocui-diff-add"
@@ -302,9 +317,18 @@ export function DiffBlock(props: {
           }}
         </For>
       </pre>
+      <Show when={long}>
+        <button type="button" class="ocui-show-more" onClick={() => setExpanded((v) => !v)}>
+          {expanded() ? "Show less" : `Show all ${lines.length} lines`}
+        </button>
+      </Show>
     </div>
   )
 }
+
+/** Diffs longer than this show a preview with "Show all". */
+const DIFF_COLLAPSE_AT = 40
+const DIFF_PREVIEW_LINES = 30
 
 const ANSI_CLASS: Record<string, string> = {
   "1": "ocui-ansi-bold",
@@ -364,6 +388,11 @@ export function TerminalBlock(props: { readonly data: Record<string, unknown> })
           <span class="ocui-term-dot ocui-term-dot-g" />
         </div>
         <span class="ocui-term-title">{title}</span>
+        <CopyButton
+          text={() => spans.map((sp) => sp.text).join("")}
+          title="Copy output"
+          class="ocui-term-copy ocui-reveal"
+        />
       </div>
       <pre class="ocui-term-body">
         <Show when={prompt}>
@@ -377,6 +406,10 @@ export function TerminalBlock(props: { readonly data: Record<string, unknown> })
   )
 }
 
+function joinPath(base: string, name: string): string {
+  return base ? `${base.replace(/\/+$/, "")}/${name.replace(/^\/+/, "")}` : name
+}
+
 interface TreeNode {
   readonly name: string
   readonly type?: string
@@ -385,7 +418,13 @@ interface TreeNode {
   readonly children?: readonly TreeNode[]
 }
 
-function FileTreeNodes(props: { readonly nodes: readonly TreeNode[]; readonly depth: number; readonly rc: RenderContext }): JSX.Element {
+function FileTreeNodes(props: {
+  readonly nodes: readonly TreeNode[]
+  readonly depth: number
+  readonly rc: RenderContext
+  /** The folders above these nodes, joined with "/". */
+  readonly base: string
+}): JSX.Element {
   if (props.depth > 10 || !props.nodes.length) return <></>
   return (
     <ul class="ocui-ftree-list">
@@ -409,12 +448,21 @@ function FileTreeNodes(props: { readonly nodes: readonly TreeNode[]; readonly de
                       </Show>
                     </span>
                   </summary>
-                  <FileTreeNodes nodes={kids} depth={props.depth + 1} rc={props.rc} />
+                  <FileTreeNodes
+                    nodes={kids}
+                    depth={props.depth + 1}
+                    rc={props.rc}
+                    base={joinPath(props.base, node.name)}
+                  />
                 </details>
               ) : (
                 <span class="ocui-ftree-row">
                   <props.rc.ctx.ui.Icon name={isDir ? "folder" : "file-document"} size="small" />
-                  <span>{node.name}</span>
+                  <Show when={!isDir && node.status !== "deleted"} fallback={<span>{node.name}</span>}>
+                    <FileLink path={joinPath(props.base, node.name)} class="ocui-ftree-link">
+                      {node.name}
+                    </FileLink>
+                  </Show>
                   <Show when={node.status}>
                     <span class="ocui-ftree-tag">{node.status}</span>
                   </Show>
@@ -441,7 +489,7 @@ export function FileTreeBlock(props: { readonly data: Record<string, unknown>; r
           <InlineMd text={title} rc={props.rc} />
         </div>
       </Show>
-      <FileTreeNodes nodes={items} depth={0} rc={props.rc} />
+      <FileTreeNodes nodes={items} depth={0} rc={props.rc} base="" />
     </div>
   )
 }
@@ -513,10 +561,49 @@ export function CodeWidgetBlock(props: { readonly data: Record<string, unknown>;
   )
 }
 
+const MERMAID_MIN_ZOOM = 0.4
+const MERMAID_MAX_ZOOM = 3
+
+function ZoomIcon(props: { readonly kind: "in" | "out" }): JSX.Element {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+      <path d="M3.5 8h9" />
+      <Show when={props.kind === "in"}>
+        <path d="M8 3.5v9" />
+      </Show>
+    </svg>
+  )
+}
+
 export function MermaidBlock(props: { readonly data: Record<string, unknown>; readonly rc: RenderContext }): JSX.Element {
   const code = sfOr(props.data, "content", "text", "code")
   const title = sf(props.data, "title")
   const [scale, setScale] = createSignal(1)
+  const zoomBy = (delta: number): void => {
+    setScale((sc) => Math.min(MERMAID_MAX_ZOOM, Math.max(MERMAID_MIN_ZOOM, Number((sc + delta).toFixed(2)))))
+  }
+  let viewport: HTMLDivElement | undefined
+  let drag: { x: number; y: number; left: number; top: number } | undefined
+  const onPointerDown = (ev: PointerEvent): void => {
+    if (ev.button !== 0 || !viewport) return
+    drag = { x: ev.clientX, y: ev.clientY, left: viewport.scrollLeft, top: viewport.scrollTop }
+    viewport.setPointerCapture(ev.pointerId)
+    viewport.dataset.dragging = "true"
+  }
+  const onPointerMove = (ev: PointerEvent): void => {
+    if (!drag || !viewport) return
+    viewport.scrollLeft = drag.left - (ev.clientX - drag.x)
+    viewport.scrollTop = drag.top - (ev.clientY - drag.y)
+  }
+  const endDrag = (): void => {
+    drag = undefined
+    if (viewport) delete viewport.dataset.dragging
+  }
+  const onWheel = (ev: WheelEvent): void => {
+    if (!ev.ctrlKey && !ev.metaKey) return
+    ev.preventDefault()
+    zoomBy(ev.deltaY < 0 ? 0.1 : -0.1)
+  }
 
   return (
     <div class="ocui-mermaid">
@@ -527,29 +614,36 @@ export function MermaidBlock(props: { readonly data: Record<string, unknown>; re
           </span>
         </Show>
         <div class="ocui-mermaid-zoom">
-          <button
-            type="button"
-            class="ocui-zoom-btn"
-            title="Zoom out"
-            onClick={() => setScale((s) => Math.max(0.5, Number((s - 0.2).toFixed(2))))}
-          >
-            −
-          </button>
-          <button type="button" class="ocui-zoom-btn" title="Reset zoom" onClick={() => setScale(1)}>
-            ⟲
+          <button type="button" class="ocui-zoom-btn" title="Zoom out" aria-label="Zoom out" onClick={() => zoomBy(-0.2)}>
+            <ZoomIcon kind="out" />
           </button>
           <button
             type="button"
-            class="ocui-zoom-btn"
-            title="Zoom in"
-            onClick={() => setScale((s) => Math.min(2.5, Number((s + 0.2).toFixed(2))))}
+            class="ocui-zoom-btn ocui-zoom-level"
+            title="Reset zoom"
+            aria-label={`Zoom ${Math.round(scale() * 100)}%, reset`}
+            onClick={() => setScale(1)}
           >
-            +
+            {`${Math.round(scale() * 100)}%`}
           </button>
+          <button type="button" class="ocui-zoom-btn" title="Zoom in" aria-label="Zoom in" onClick={() => zoomBy(0.2)}>
+            <ZoomIcon kind="in" />
+          </button>
+          <CopyButton text={() => code} title="Copy diagram source" />
         </div>
       </div>
-      <div class="ocui-mermaid-viewport">
-        <div class="ocui-mermaid-scale" style={{ transform: `scale(${scale()})` }}>
+      <div
+        ref={viewport}
+        class="ocui-mermaid-viewport"
+        title="Drag to pan · Ctrl/⌘ + scroll to zoom · double-click to reset"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onWheel={onWheel}
+        onDblClick={() => setScale(1)}
+      >
+        <div class="ocui-mermaid-scale" style={{ zoom: String(scale()) }}>
           <props.rc.ctx.ui.Code content={code} language="mermaid" />
         </div>
       </div>

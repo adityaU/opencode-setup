@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
 import type { ChildRenderFn } from "./blocksCore.js"
 import { InlineMd } from "./markdown.js"
 import { childBlocks, isSafeUrl, isWebUrl, sf, sfOr, type RenderContext } from "./types.js"
@@ -55,6 +56,8 @@ export function FlexBlock(props: {
 
 // ── Containers: Tabs & Accordion ──────────────────────────────────
 
+let tabsSeq = 0
+
 export function TabsBlock(props: {
   readonly data: Record<string, unknown>
   readonly rc: RenderContext
@@ -69,17 +72,37 @@ export function TabsBlock(props: {
   const [active, setActive] = createSignal(initial)
 
   const currentTab = () => rawTabs[active()] ?? rawTabs[0]
+  const uid = `ocui-tabs-${++tabsSeq}`
+  let bar: HTMLDivElement | undefined
+
+  // Arrow keys, Home and End move between tabs and focus the new one.
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    const last = rawTabs.length - 1
+    const next =
+      ev.key === "ArrowRight" ? (active() >= last ? 0 : active() + 1)
+      : ev.key === "ArrowLeft" ? (active() <= 0 ? last : active() - 1)
+      : ev.key === "Home" ? 0
+      : ev.key === "End" ? last
+      : undefined
+    if (next === undefined) return
+    ev.preventDefault()
+    setActive(next)
+    bar?.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus()
+  }
 
   return (
     <div class="ocui-tabs">
-      <div class="ocui-tabs-bar" role="tablist">
+      <div ref={bar} class="ocui-tabs-bar" role="tablist" onKeyDown={onKeyDown}>
         <For each={rawTabs}>
           {(tab, i) => (
             <button
               type="button"
               role="tab"
+              id={`${uid}-tab-${i()}`}
               class="ocui-tab-btn"
               aria-selected={active() === i()}
+              aria-controls={`${uid}-panel`}
+              tabindex={active() === i() ? 0 : -1}
               onClick={() => setActive(i())}
             >
               <InlineMd text={sfOr(tab, "label", "title") || `Tab ${i() + 1}`} rc={props.rc} />
@@ -87,7 +110,7 @@ export function TabsBlock(props: {
           )}
         </For>
       </div>
-      <div class="ocui-tab-panel" role="tabpanel">
+      <div class="ocui-tab-panel" role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-tab-${active()}`}>
         <Show when={sfOr(currentTab(), "content", "body")}>
           {(text) => <props.rc.ctx.ui.Markdown text={text()} class="ocui-md" />}
         </Show>
@@ -457,15 +480,48 @@ export function ImageBlock(props: {
   const width = sf(props.data, "width") || undefined
   const height = sf(props.data, "height") || undefined
 
+  const [zoomed, setZoomed] = createSignal(false)
+  createEffect(() => {
+    if (!zoomed()) return
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") setZoomed(false)
+    }
+    window.addEventListener("keydown", onKey, true)
+    onCleanup(() => window.removeEventListener("keydown", onKey, true))
+  })
+
   return (
     <figure class="ocui-figure">
-      <img
-        class="ocui-img"
-        src={url}
-        alt={alt}
-        style={{ width, height }}
-        loading="lazy"
-      />
+      <button type="button" class="ocui-img-btn" title="View full size" onClick={() => setZoomed(true)}>
+        <img class="ocui-img" src={url} alt={alt} style={{ width, height }} loading="lazy" />
+      </button>
+      <Show when={zoomed()}>
+        <Portal>
+          <div
+            class="ocui-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={alt || caption || "Image"}
+            onClick={() => setZoomed(false)}
+          >
+            <img class="ocui-lightbox-img" src={url} alt={alt} />
+            <Show when={caption}>
+              <div class="ocui-lightbox-caption">{caption}</div>
+            </Show>
+            <button
+              type="button"
+              class="ocui-lightbox-close"
+              aria-label="Close"
+              ref={(el) => queueMicrotask(() => el.focus())}
+              onClick={() => setZoomed(false)}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="m4 4 8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          </div>
+        </Portal>
+      </Show>
       <Show when={caption}>
         <figcaption class="ocui-caption">
           <InlineMd text={caption} rc={props.rc} />

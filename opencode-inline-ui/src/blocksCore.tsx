@@ -1,6 +1,7 @@
-import { For, Show, type JSX } from "solid-js"
+import { For, Show, createMemo, createSignal, type JSX } from "solid-js"
 import type { AppIconName } from "@opencode/plugin/gui"
 import { AutoMd, InlineMd } from "./markdown.js"
+import { CopyButton, FilterField, SortIcon, compareCells, plainText } from "./widgetControls.js"
 import { childBlocks, sf, sfOr, type RenderContext, type UIBlock } from "./types.js"
 
 export type ChildRenderFn = (blocks: readonly UIBlock[]) => JSX.Element
@@ -66,31 +67,87 @@ export function TableBlock(props: {
     ? rawRows.map((row) => (Array.isArray(row) ? row.map((c) => (c == null ? "" : String(c))) : [String(row)]))
     : []
 
+  const [sort, setSort] = createSignal<{ readonly col: number; readonly dir: "asc" | "desc" } | undefined>()
+  const [query, setQuery] = createSignal("")
+  const [expanded, setExpanded] = createSignal(false)
+
+  // Header click cycles ascending, descending, then back to the original order.
+  const cycleSort = (col: number): void => {
+    const cur = sort()
+    setSort(cur?.col !== col ? { col, dir: "asc" } : cur.dir === "asc" ? { col, dir: "desc" } : undefined)
+  }
+
+  const visibleRows = createMemo(() => {
+    const q = query().trim().toLowerCase()
+    const filtered = q ? rows.filter((row) => row.some((cell) => plainText(cell).toLowerCase().includes(q))) : rows
+    const s = sort()
+    if (!s) return filtered
+    const sign = s.dir === "asc" ? 1 : -1
+    return [...filtered].sort((a, b) => sign * compareCells(a[s.col] ?? "", b[s.col] ?? ""))
+  })
+  const collapsible = () => visibleRows().length > TABLE_COLLAPSE_AT && !query()
+  const shownRows = createMemo(() =>
+    collapsible() && !expanded() ? visibleRows().slice(0, TABLE_PREVIEW_ROWS) : visibleRows(),
+  )
+  const asTsv = (): string =>
+    [cols, ...visibleRows()]
+      .filter((row) => row.length > 0)
+      .map((row) => row.map((cell) => plainText(cell).replace(/[\t\n]+/g, " ")).join("\t"))
+      .join("\n")
+  const sortable = cols.length > 0 && rows.length > 1
+
   return (
     <div class="ocui-table-section">
-      <Show when={title}>
-        <div class="ocui-section-title">
-          <InlineMd text={title} rc={props.rc} />
+      <div class="ocui-widget-bar">
+        <Show when={title}>
+          <div class="ocui-section-title">
+            <InlineMd text={title} rc={props.rc} />
+          </div>
+        </Show>
+        <div class="ocui-widget-tools">
+          <Show when={query()}>
+            <span class="ocui-widget-count">{`${visibleRows().length} of ${rows.length}`}</span>
+          </Show>
+          <Show when={rows.length > TABLE_FILTER_AT}>
+            <FilterField value={query()} onInput={setQuery} placeholder="Filter rows" label="Filter table rows" />
+          </Show>
+          <CopyButton text={asTsv} title="Copy table (pastes into spreadsheets)" class="ocui-reveal" />
         </div>
-      </Show>
+      </div>
       <div class="ocui-table-wrap">
         <table class="ocui-table">
           <Show when={cols.length > 0}>
             <thead>
               <tr>
                 <For each={cols}>
-                  {(col) => (
-                    <th>
-                      <InlineMd text={col} rc={props.rc} />
-                    </th>
-                  )}
+                  {(col, i) => {
+                    const dir = () => (sort()?.col === i() ? sort()?.dir : undefined)
+                    return (
+                      <th
+                        aria-sort={dir() === "asc" ? "ascending" : dir() === "desc" ? "descending" : undefined}
+                      >
+                        <Show when={sortable} fallback={<InlineMd text={col} rc={props.rc} />}>
+                          <button
+                            type="button"
+                            class="ocui-th-sort"
+                            data-sorted={dir() ? "true" : undefined}
+                            title={`Sort by ${plainText(col)}`}
+                            onClick={() => cycleSort(i())}
+                          >
+                            <InlineMd text={col} rc={props.rc} />
+                            <SortIcon dir={dir()} />
+                          </button>
+                        </Show>
+                      </th>
+                    )
+                  }}
                 </For>
               </tr>
             </thead>
           </Show>
           <Show when={rows.length > 0}>
             <tbody>
-              <For each={rows}>
+              <For each={shownRows()}>
                 {(row) => (
                   <tr>
                     <For each={row}>
@@ -103,13 +160,33 @@ export function TableBlock(props: {
                   </tr>
                 )}
               </For>
+              <Show when={visibleRows().length === 0}>
+                <tr>
+                  <td class="ocui-table-empty" colSpan={Math.max(1, cols.length)}>
+                    {`No rows match “${query()}”`}
+                  </td>
+                </tr>
+              </Show>
             </tbody>
           </Show>
         </table>
       </div>
+      <Show when={collapsible()}>
+        <button type="button" class="ocui-show-more" onClick={() => setExpanded((v) => !v)}>
+          {expanded() ? "Show fewer rows" : `Show all ${visibleRows().length} rows`}
+        </button>
+      </Show>
     </div>
   )
 }
+
+/** Tables longer than this show a preview with "Show all". */
+const TABLE_COLLAPSE_AT = 12
+const TABLE_PREVIEW_ROWS = 10
+/** Tables with more rows than this get a filter field. */
+const TABLE_FILTER_AT = 5
+/** Key-value lists with more items than this get a filter field. */
+const KV_FILTER_AT = 8
 
 export function KvBlock(props: {
   readonly data: Record<string, unknown>
@@ -132,10 +209,28 @@ export function KvBlock(props: {
       .map(([k, v]) => ({ key: k, value: v == null ? "" : String(v) }))
   })()
 
+  const [query, setQuery] = createSignal("")
+  const shown = createMemo(() => {
+    const q = query().trim().toLowerCase()
+    return q
+      ? entries.filter((e) => `${plainText(e.key)} ${plainText(e.value)}`.toLowerCase().includes(q))
+      : entries
+  })
+
   return (
     <Show when={entries.length > 0}>
+      <Show when={entries.length > KV_FILTER_AT}>
+        <div class="ocui-widget-bar ocui-widget-bar-end">
+          <div class="ocui-widget-tools">
+            <Show when={query()}>
+              <span class="ocui-widget-count">{`${shown().length} of ${entries.length}`}</span>
+            </Show>
+            <FilterField value={query()} onInput={setQuery} placeholder="Filter" label="Filter items" />
+          </div>
+        </div>
+      </Show>
       <div class="ocui-kv">
-        <For each={entries}>
+        <For each={shown()}>
           {(item) => (
             <div class="ocui-kv-row">
               <span class="ocui-kv-key">
@@ -144,9 +239,19 @@ export function KvBlock(props: {
               <span class="ocui-kv-val">
                 <AutoMd text={item.value} rc={props.rc} />
               </span>
+              <Show when={item.value}>
+                <CopyButton
+                  text={() => plainText(item.value)}
+                  title={`Copy ${plainText(item.key) || "value"}`}
+                  class="ocui-kv-copy ocui-reveal"
+                />
+              </Show>
             </div>
           )}
         </For>
+        <Show when={shown().length === 0}>
+          <div class="ocui-kv-row ocui-table-empty">{`Nothing matches “${query()}”`}</div>
+        </Show>
       </div>
     </Show>
   )

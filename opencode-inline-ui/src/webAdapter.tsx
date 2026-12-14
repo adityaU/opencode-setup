@@ -3,6 +3,7 @@ import type { Context } from "@opencode/plugin/gui"
 import { callbackMessage } from "./callbackText.js"
 import { HighlightedCodePre, InlineMd, RichMd } from "./markdown.js"
 import { isSafeUrl, isWebUrl, type RenderContext } from "./types.js"
+import { CopyButton } from "./widgetControls.js"
 
 /** Minimal SVG icon set matching the AppIconName values used across our widgets. */
 function WebIcon(props: { readonly name: string; readonly size?: "small" | "normal" | "large"; readonly class?: string }): JSX.Element {
@@ -267,7 +268,13 @@ function WebCode(props: { readonly content: string; readonly language?: string }
   if (props.language?.toLowerCase() === "mermaid") {
     return <WebMermaidCode content={props.content} />
   }
-  return <HighlightedCodePre code={props.content} language={props.language} />
+  // Desktop's ctx.ui.Code has its own copy button; give Web's the same.
+  return (
+    <div class="ocui-web-code">
+      <HighlightedCodePre code={props.content} language={props.language} />
+      <CopyButton text={() => props.content} title="Copy code" class="ocui-web-code-copy ocui-reveal" />
+    </div>
+  )
 }
 
 function showWebToast(title: string, detail?: string): void {
