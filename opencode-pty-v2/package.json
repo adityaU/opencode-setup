@@ -1,0 +1,13 @@
+{
+  "name": "opencode-pty-v2",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Loads opencode-pty's OpenCode V2 entry point, which a plugins entry cannot name directly.",
+  "type": "module",
+  "exports": {
+    "./server": "./server.js"
+  },
+  "dependencies": {
+    "opencode-pty": "0.4.0"
+  }
+}

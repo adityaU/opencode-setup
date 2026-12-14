@@ -1,0 +1,23 @@
+{
+  "name": "opencode-project-colors",
+  "version": "1.0.0",
+  "description": "Gives each OpenCode project avatar a colour from the active theme's avatar palette, so projects are easy to tell apart.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./web": "./src/web.ts"
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.4.0"
+  }
+}

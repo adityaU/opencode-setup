@@ -1,0 +1,52 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "github-copilot/grok-code-fast-1",
+  "autoupdate": true,
+  "compaction": {
+    "auto": true,
+    "prune": true
+  },
+  "provider": {
+    "github-copilot": {
+      "options": {
+        "baseURL": "https://api.githubcopilot.com"
+      }
+    }
+  },
+  "agent": {
+    "compaction": {
+      "model": "github-copilot/gpt-5.4"
+    }
+  },
+  "mcp": {
+    "chrome-devtools": {
+      "type": "local",
+      "command": ["npx", "-y", "chrome-devtools-mcp@latest", "--no-usage-statistics"],
+      "enabled": true
+    }
+  },
+  "instructions": [
+    "__OPENCODE_CONFIG_DIR__/inline-ui-policy.md"
+  ],
+  "plugins": [
+    "opencode-antigravity-acp@0.2.2",
+    "file://__OPENCODE_SETUP_DIR__/opencode-inline-ui",
+    "file://__OPENCODE_SETUP_DIR__/opencode-project-colors",
+    "file://__OPENCODE_SETUP_DIR__/opencode-quota-bar",
+    "@slkiser/opencode-quota@6.3.0",
+    {
+      "package": "@plannotator/opencode@latest",
+      "options": {
+        "workflow": "plan-agent",
+        "planningAgents": ["plan"]
+      }
+    },
+    {
+      "package": "file://__OPENCODE_SETUP_DIR__/opencode-pty-v2",
+      "options": {
+        "hostname": "127.0.0.1",
+        "autostart": false
+      }
+    }
+  ]
+}

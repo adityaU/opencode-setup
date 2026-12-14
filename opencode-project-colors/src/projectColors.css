@@ -1,0 +1,14 @@
+/* Only gray avatars are recoloured, so a colour chosen for a project in OpenCode still wins.
+   Each colour is the theme's own avatar colour, softened slightly toward its gray. */
+[data-slot="project-avatar-surface"][data-variant="gray"][data-project-color] {
+  --project-avatar-bg: color-mix(in srgb, var(--octc-project-bg) 80%, var(--v2-avatar-bg-gray));
+  --project-avatar-border: color-mix(in srgb, var(--octc-project-border) 80%, var(--v2-avatar-border-gray));
+}
+
+[data-project-color="blue"] { --octc-project-bg: var(--v2-avatar-bg-blue); --octc-project-border: var(--v2-avatar-border-blue); }
+[data-project-color="green"] { --octc-project-bg: var(--v2-avatar-bg-green); --octc-project-border: var(--v2-avatar-border-green); }
+[data-project-color="orange"] { --octc-project-bg: var(--v2-avatar-bg-orange); --octc-project-border: var(--v2-avatar-border-orange); }
+[data-project-color="purple"] { --octc-project-bg: var(--v2-avatar-bg-purple); --octc-project-border: var(--v2-avatar-border-purple); }
+[data-project-color="cyan"] { --octc-project-bg: var(--v2-avatar-bg-cyan); --octc-project-border: var(--v2-avatar-border-cyan); }
+[data-project-color="pink"] { --octc-project-bg: var(--v2-avatar-bg-pink); --octc-project-border: var(--v2-avatar-border-pink); }
+[data-project-color="yellow"] { --octc-project-bg: var(--v2-avatar-bg-yellow); --octc-project-border: var(--v2-avatar-border-yellow); }

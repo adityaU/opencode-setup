@@ -1,0 +1,34 @@
+{
+  "name": "opencode-quota-bar",
+  "version": "1.0.0",
+  "description": "Displays live Claude, ChatGPT, and Antigravity quota and usage beside the context icon in OpenCode's top bar.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.4.0",
+    "effect": "^4.1.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.4.6",
+    "@types/node": "^22.0.0",
+    "effect": "4.1.0",
+    "solid-js": "^1.9.17",
+    "typescript": "^5.8.0",
+    "vite": "^7.3.0",
+    "vite-plugin-solid": "^2.11.10"
+  }
+}

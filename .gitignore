@@ -1,0 +1,23 @@
+# Allowlist: this folder also holds unrelated projects, so only the OpenCode setup is tracked.
+/*
+!/.gitignore
+!/README.md
+!/install.sh
+!/config/
+!/opencode-inline-ui/
+!/opencode-project-colors/
+!/opencode-quota-bar/
+!/opencode-pty-v2/
+
+# Build output and dependencies
+node_modules
+dist/
+target/
+
+# Local state and secrets
+.DS_Store
+*.log
+*.pid
+.env
+*.env
+service.json

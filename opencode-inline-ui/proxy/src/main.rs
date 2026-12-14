@@ -1,0 +1,65 @@
+#![forbid(unsafe_code)]
+
+mod config;
+mod mesh;
+mod preview;
+mod proxy;
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+use crate::config::ProxyConfig;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("opencode-web-proxy error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Arc::new(ProxyConfig::from_env()?);
+    let listener = TcpListener::bind(config.bind_addr).await?;
+
+    eprintln!(
+        "opencode-web-proxy listening on http://{} -> http://{} (native OpenCode auth passthrough)",
+        config.bind_addr, config.upstream_addr
+    );
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("opencode-web-proxy shutting down");
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    continue;
+                };
+                let is_loopback = peer.ip().is_loopback();
+                let cfg = Arc::clone(&config);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req| {
+                        let req_cfg = Arc::clone(&cfg);
+                        proxy::handle_request(req, req_cfg, is_loopback)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
