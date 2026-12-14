@@ -14,6 +14,7 @@ import usagePanelCss from "./usagePanel.css?inline"
 import { startFilePreviewEnhancer } from "./filePreviewEnhancer.js"
 import { callbackMessage } from "./callbackText.js"
 import { InlineUIRenderer } from "./renderer.js"
+import { startUiStreamEnhancer } from "./streamView.js"
 import { startToolEnhancer } from "./toolEnhancer.js"
 import {
   ingestEvent,
@@ -178,10 +179,19 @@ export default Plugin.define({
     if (typeof document !== "undefined") {
       let stopTools: (() => void) | undefined
       let stopPreviews: (() => void) | undefined
+      let stopStream: (() => void) | undefined
       const start = () => {
         if (!stopTools && document.body) {
           stopTools = startToolEnhancer()
           stopPreviews = startFilePreviewEnhancer()
+          // The host renders a ```ui block only after its closing fence; until then this shows it.
+          stopStream = startUiStreamEnhancer({
+            ctx,
+            get session() {
+              return ctx.sessions.current()
+            },
+            onCallback: (callbackId, data, label) => sendCallback(ctx, callbackId, data, label),
+          })
         }
       }
       if (document.body) {
@@ -193,6 +203,7 @@ export default Plugin.define({
         document.removeEventListener("DOMContentLoaded", start)
         stopTools?.()
         stopPreviews?.()
+        stopStream?.()
       })
     }
 

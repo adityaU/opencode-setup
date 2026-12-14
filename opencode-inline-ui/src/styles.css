@@ -1810,3 +1810,218 @@ button.ocui-tag:hover {
   border-radius: 999px;
   flex-shrink: 0;
 }
+
+/* ── Streaming ```ui blocks: finished widgets plus type-shaped skeletons ─── */
+
+/* Same grid as the final render (widget plus source gutter), so nothing reflows at the swap. */
+[data-component="markdown-code"].ocui-stream-host:not(.ocui-web-host) {
+  --ocui-source-gutter: 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--ocui-source-gutter);
+  column-gap: 4px;
+  align-items: start;
+  border: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+}
+
+.ocui-stream-mount {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.ocui-stream-host > pre,
+.ocui-stream-host > [data-slot="markdown-code-content"]:not(:has(> .ocui-root)),
+.ocui-stream-host:not(.ocui-web-host) > [data-slot="markdown-code-toolbar"] {
+  display: none !important;
+}
+
+/* The final render has arrived: hide the streamed copy in the same frame. */
+.ocui-stream-host:has(> .ocui-web-mount) > .ocui-stream-mount,
+.ocui-stream-host:has(> [data-slot="markdown-code-content"] > .ocui-root) > .ocui-stream-mount {
+  display: none;
+}
+
+.ocui-stream {
+  --ocui-skel-base: color-mix(in srgb, var(--ocui-text) 7%, transparent);
+  --ocui-skel-strong: color-mix(in srgb, var(--ocui-text) 12%, transparent);
+  --ocui-skel-sheen: color-mix(in srgb, var(--ocui-text) 9%, transparent);
+}
+
+.ocui-stream > .ocui-blocks > :not(.ocui-skel) {
+  animation: ocui-stream-in 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.ocui-skel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ocui-skel-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--ocui-border);
+  border-radius: 8px;
+  background: var(--ocui-bg-layer);
+}
+
+.ocui-skel-frame[data-tone="sunken"] {
+  background: var(--ocui-bg);
+}
+
+.ocui-skel-bar {
+  display: block;
+  flex-shrink: 0;
+  max-width: 100%;
+  border-radius: 4px;
+  background-color: var(--ocui-skel-base);
+  /* One viewport-fixed sheen, so every bar on screen sweeps together. */
+  background-image: linear-gradient(100deg, transparent 30%, var(--ocui-skel-sheen) 50%, transparent 70%);
+  background-size: 50vw 100%;
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  animation: ocui-skel-sweep 1.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+.ocui-skel-bar[data-strong="true"] {
+  background-color: var(--ocui-skel-strong);
+}
+
+.ocui-skel-dot {
+  border-radius: 999px;
+}
+
+.ocui-skel-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ocui-skel-col-loose {
+  gap: 11px;
+}
+
+.ocui-skel-grow {
+  flex: 1;
+}
+
+.ocui-skel-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.ocui-skel-row-top {
+  align-items: flex-start;
+}
+
+.ocui-skel-wrap {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ocui-skel-table {
+  border: 1px solid var(--ocui-border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--ocui-bg-layer);
+}
+
+.ocui-skel-trow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--ocui-border);
+}
+
+.ocui-skel-thead {
+  border-top: none;
+  background: var(--ocui-hover);
+}
+
+.ocui-skel-kv {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.ocui-skel-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  height: 120px;
+}
+
+.ocui-skel-col-bar {
+  flex: 1;
+  border-radius: 3px 3px 0 0;
+}
+
+.ocui-skel-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.ocui-skel-diagram {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 0;
+}
+
+.ocui-skel-link {
+  width: 6%;
+  height: 2px;
+  border-radius: 0;
+}
+
+.ocui-skel-media {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 220px;
+  border-radius: 8px;
+}
+
+@keyframes ocui-skel-sweep {
+  from {
+    background-position: -50vw 0;
+  }
+  to {
+    background-position: 150vw 0;
+  }
+}
+
+@keyframes ocui-stream-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ocui-skel-bar,
+  .ocui-stream > .ocui-blocks > :not(.ocui-skel) {
+    animation: none;
+  }
+  .ocui-skel-bar {
+    background-image: none;
+  }
+}
+
+[data-motion="reduce"] .ocui-skel-bar,
+[data-motion="reduce"] .ocui-stream > .ocui-blocks > :not(.ocui-skel) {
+  animation: none;
+}
+
+[data-motion="reduce"] .ocui-skel-bar {
+  background-image: none;
+}

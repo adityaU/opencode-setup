@@ -6,6 +6,7 @@ import "./filePreview.css"
 import "./usagePanel.css"
 import { startFilePreviewEnhancer } from "./filePreviewEnhancer.js"
 import { InlineUIRenderer } from "./renderer.js"
+import { startUiStreamEnhancer } from "./streamView.js"
 import { startToolEnhancer } from "./toolEnhancer.js"
 import { startQuotaBarWeb } from "../../opencode-quota-bar/src/web.js"
 import { getCapturedAuthHeader, installWebFetchTap } from "./toolStore.js"
@@ -151,6 +152,7 @@ function boot(): void {
   if ("__OPENCODE_DESKTOP__" in window) return
 
   scan(document)
+  startUiStreamEnhancer(rc)
   startToolEnhancer()
   startFilePreviewEnhancer()
   startQuotaBarWeb({ getAuthHeader: getCapturedAuthHeader })

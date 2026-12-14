@@ -195,6 +195,18 @@ const SELF_FRAMED_TYPES = new Set([
   "flex",
 ])
 
+export function isSelfFramedType(type: string): boolean {
+  return SELF_FRAMED_TYPES.has(type)
+}
+
+/** One top-level widget, rendered exactly as `InlineUIRenderer` renders it inside its block list. */
+export function UIBlockView(props: { readonly block: UIBlock; readonly rc: RenderContext }): JSX.Element {
+  const renderChildren = (kids: readonly UIBlock[]): JSX.Element => (
+    <BlockList blocks={kids} rc={props.rc} depth={1} />
+  )
+  return <SingleBlock block={props.block} rc={props.rc} renderChildren={renderChildren} />
+}
+
 function isFramelessPayload(payload: UIPayload): boolean {
   if (payload.title && payload.title.trim().length > 0) return false
   if (payload.blocks.length === 0) return false
