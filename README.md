@@ -9,8 +9,8 @@ What it adds:
 - **Colored, live shell output.** Shells get `FORCE_COLOR`/`TERM=xterm-256color`. The model reads ANSI-stripped text while the card renders the colored copy, and Web output updates live.
 - **File previews** for images, PDFs, 3D meshes, rich text and Quick Look formats, rendered by the Rust proxy.
 - **A redesigned context usage panel** and **per-project avatar colors** taken from the active theme.
-- **A provider quota bar** (Claude, ChatGPT, Antigravity) next to the context icon.
-- **Community plugins:** Plannotator (plan review), opencode-pty (interactive terminals), opencode-quota and Antigravity through Google's official ACP server.
+- **A provider quota bar** next to the context icon, showing only the providers you are signed in to (Claude, ChatGPT, Antigravity).
+- **Community plugins:** Plannotator (plan review), opencode-pty (interactive terminals) and Antigravity through Google's official ACP server.
 
 Everything follows the active OpenCode theme.
 
@@ -22,12 +22,11 @@ Everything follows the active OpenCode theme.
 | `opencode-inline-ui/proxy/` | Rust reverse proxy (`opencode-web-proxy`). It sits in front of the OpenCode service, injects the Web bundle into OpenCode Web's HTML, passes HTTP/SSE/WebSocket through, and serves `/_inline-ui/preview` for file previews. |
 | `opencode-inline-ui/start-opencode-web.sh` | Starts and stops the service and proxy. install.sh links it as `~/.local/bin/opencode-web`. |
 | `opencode-project-colors/` | GUI plugin that colors gray project avatars from the theme's avatar palette (by initial letter, never red). Web gets it through inline-ui's Web bundle. |
-| `opencode-quota-bar/` | GUI + server plugin showing Claude, ChatGPT and Antigravity quota windows. It reads the credentials those tools already store locally (`~/.claude`, `~/.codex`, `~/.gemini`, OpenCode's `auth.json`). |
+| `opencode-quota-bar/` | GUI + server plugin showing Claude, ChatGPT and Antigravity quota windows, for the providers you're signed in to; the others don't appear. It reads the credentials those tools already store locally (`~/.claude`, `~/.codex`, `~/.gemini`, OpenCode's `auth.json`). |
 | `opencode-pty-v2/` | Three-line wrapper that loads `opencode-pty/v2` (pinned to 0.4.0). It's needed because OpenCode reads a `pkg/subpath` plugin entry as a GitHub repository and only loads a package's `.` or `./server` export. |
 | `config/opencode.json` | Template for `~/.config/opencode/opencode.json`. `__OPENCODE_SETUP_DIR__` and `__OPENCODE_CONFIG_DIR__` are filled in by install.sh. |
 | `config/inline-ui-policy.md` | Instruction file telling every model and provider to answer with small ```` ```ui ```` blocks. |
 | `config/cli.json` | OpenCode V2 UI preferences: azurite theme, `ctrl+w` interrupt, word-wrapped diffs, hidden sidebar, thinking shown. |
-| `config/opencode-quota/settings.jsonc` | `@slkiser/opencode-quota` settings (providers turned off). |
 | `config/web-proxy.env.example` | Proxy bind and upstream settings. |
 | `install.sh` | Builds everything and installs the config (with backups). |
 
@@ -64,7 +63,7 @@ Adjust to taste in `~/.config/opencode/opencode.json`: `model` and `agent.compac
 ~/.opencode/bin/opencode plugin list
 ```
 
-You should see `opencode-inline-ui`, `opencode-project-colors`, `opencode-quota-bar` and `opencode-pty` (all `local`), plus `plannotator`, `@slkiser/opencode-quota.server` and `antigravity-acp`. Then:
+You should see `opencode-inline-ui`, `opencode-project-colors`, `opencode-quota-bar` and `opencode-pty` (all `local`), plus `plannotator` and `antigravity-acp`. Then:
 
 - Ask any model for a status table. It should reply with a rendered ```` ```ui ```` table, not raw JSON.
 - Run `ls --color=always` or `cargo build` through the agent. The shell card should show colors.

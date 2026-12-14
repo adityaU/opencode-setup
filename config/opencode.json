@@ -33,7 +33,6 @@
     "file://__OPENCODE_SETUP_DIR__/opencode-inline-ui",
     "file://__OPENCODE_SETUP_DIR__/opencode-project-colors",
     "file://__OPENCODE_SETUP_DIR__/opencode-quota-bar",
-    "@slkiser/opencode-quota@6.3.0",
     {
       "package": "@plannotator/opencode@latest",
       "options": {

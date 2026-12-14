@@ -57,7 +57,6 @@ sed -e "s#__OPENCODE_SETUP_DIR__#$REPO#g" -e "s#__OPENCODE_CONFIG_DIR__#$CONFIG_
   "$REPO/config/opencode.json" | install_stdin "$CONFIG_DIR/opencode.json"
 install_stdin "$CONFIG_DIR/inline-ui-policy.md" <"$REPO/config/inline-ui-policy.md"
 install_stdin "$CONFIG_DIR/cli.json" <"$REPO/config/cli.json"
-install_stdin "$CONFIG_DIR/opencode-quota/settings.jsonc" <"$REPO/config/opencode-quota/settings.jsonc"
 if [[ ! -f "$CONFIG_DIR/web-proxy.env" ]]; then
   install_stdin "$CONFIG_DIR/web-proxy.env" <"$REPO/config/web-proxy.env.example"
   chmod 600 "$CONFIG_DIR/web-proxy.env"

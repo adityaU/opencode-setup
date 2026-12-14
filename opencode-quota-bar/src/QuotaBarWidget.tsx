@@ -105,6 +105,8 @@ function RefreshIcon(props: { readonly spinning: boolean }) {
 }
 
 export function QuotaBarWidget(props: QuotaBarWidgetProps) {
+  // Only providers with credentials on this machine; unconnected ones never show.
+  const providers = createMemo(() => props.snapshot().providers.filter((p) => p.status !== "unconfigured"))
   const [open, setOpen] = createSignal(false)
   const [pos, setPos] = createSignal<{ top: number; right: number }>({ top: 44, right: 16 })
   let triggerEl: HTMLButtonElement | undefined
@@ -150,7 +152,7 @@ export function QuotaBarWidget(props: QuotaBarWidgetProps) {
   })
 
   const worstHealth = createMemo<Health>(() => {
-    const list = props.snapshot().providers
+    const list = providers()
     let worst: Health = "muted"
     for (const p of list) {
       const h = getHealth(p)
@@ -162,9 +164,7 @@ export function QuotaBarWidget(props: QuotaBarWidgetProps) {
   })
 
   const tooltipSummary = createMemo(() =>
-    props
-      .snapshot()
-      .providers.map((p) => {
+    providers().map((p) => {
         if (p.status === "ok" && p.primaryPercentRemaining !== undefined) {
           return `${p.name}: ${p.primaryPercentRemaining}% left`
         }
@@ -175,152 +175,154 @@ export function QuotaBarWidget(props: QuotaBarWidgetProps) {
   )
 
   return (
-    <div class="oc-qb-root">
-      <button
-        ref={triggerEl}
-        type="button"
-        class={props.compact() ? "oc-qb-trigger oc-qb-trigger--compact" : "oc-qb-trigger"}
-        aria-label="AI Quotas (Claude, ChatGPT, Antigravity)"
-        aria-expanded={open()}
-        title={tooltipSummary()}
-        onClick={toggle}
-      >
-        <Show
-          when={!props.compact()}
-          fallback={
-            <>
-              <span class={`oc-qb-dot oc-qb-dot--${worstHealth()}`} />
-              <span>Quota</span>
-            </>
-          }
+    <Show when={providers().length > 0}>
+      <div class="oc-qb-root">
+        <button
+          ref={triggerEl}
+          type="button"
+          class={props.compact() ? "oc-qb-trigger oc-qb-trigger--compact" : "oc-qb-trigger"}
+          aria-label={`AI quotas (${providers().map((p) => p.name).join(", ")})`}
+          aria-expanded={open()}
+          title={tooltipSummary()}
+          onClick={toggle}
         >
-          <For each={props.snapshot().providers}>
-            {(provider, index) => {
-              const health = () => getHealth(provider)
-              const labelText = () => {
-                if (provider.status === "ok" && provider.primaryPercentRemaining !== undefined) {
-                  return `${provider.primaryPercentRemaining}%`
-                }
-                if (provider.status === "loading") return "…"
-                return "—"
-              }
-              return (
-                <>
-                  <Show when={index() > 0}>
-                    <span class="oc-qb-sep" aria-hidden="true">
-                      ·
-                    </span>
-                  </Show>
-                  <span class="oc-qb-chip">
-                    <ProviderGlyph id={provider.id} />
-                    <span class={`oc-qb-pct oc-qb-health--${health()}`}>{labelText()}</span>
-                  </span>
-                </>
-              )
-            }}
-          </For>
-        </Show>
-      </button>
-
-      <Show when={open()}>
-        <Portal>
-          <div
-            ref={popoverEl}
-            class="oc-qb-popover"
-            role="dialog"
-            aria-label="AI Provider Quotas"
-            style={{
-              top: `${pos().top}px`,
-              right: `${pos().right}px`,
-            }}
+          <Show
+            when={!props.compact()}
+            fallback={
+              <>
+                <span class={`oc-qb-dot oc-qb-dot--${worstHealth()}`} />
+                <span>Quota</span>
+              </>
+            }
           >
-            <div class="oc-qb-pop-header">
-              <span class="oc-qb-pop-title">AI Quotas &amp; Usage</span>
-              <div class="oc-qb-pop-meta">
-                <span>{formatUpdatedAgo(props.snapshot().updatedAtIso)}</span>
-                <button
-                  type="button"
-                  class="oc-qb-refresh-btn"
-                  disabled={props.snapshot().refreshing}
-                  onClick={() => props.onRefresh()}
-                >
-                  <RefreshIcon spinning={props.snapshot().refreshing} />
-                  <span>{props.snapshot().refreshing ? "Refreshing" : "Refresh"}</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="oc-qb-cards">
-              <For each={props.snapshot().providers}>
-                {(provider) => (
-                  <div class="oc-qb-card">
-                    <div class="oc-qb-card-head">
-                      <span class="oc-qb-card-brand">
-                        <ProviderGlyph id={provider.id} />
-                        <span>{provider.name}</span>
+            <For each={providers()}>
+              {(provider, index) => {
+                const health = () => getHealth(provider)
+                const labelText = () => {
+                  if (provider.status === "ok" && provider.primaryPercentRemaining !== undefined) {
+                    return `${provider.primaryPercentRemaining}%`
+                  }
+                  if (provider.status === "loading") return "…"
+                  return "—"
+                }
+                return (
+                  <>
+                    <Show when={index() > 0}>
+                      <span class="oc-qb-sep" aria-hidden="true">
+                        ·
                       </span>
-                      <Show when={provider.plan}>
-                        <span class="oc-qb-badge">{provider.plan}</span>
+                    </Show>
+                    <span class="oc-qb-chip">
+                      <ProviderGlyph id={provider.id} />
+                      <span class={`oc-qb-pct oc-qb-health--${health()}`}>{labelText()}</span>
+                    </span>
+                  </>
+                )
+              }}
+            </For>
+          </Show>
+        </button>
+
+        <Show when={open()}>
+          <Portal>
+            <div
+              ref={popoverEl}
+              class="oc-qb-popover"
+              role="dialog"
+              aria-label="AI Provider Quotas"
+              style={{
+                top: `${pos().top}px`,
+                right: `${pos().right}px`,
+              }}
+            >
+              <div class="oc-qb-pop-header">
+                <span class="oc-qb-pop-title">AI Quotas &amp; Usage</span>
+                <div class="oc-qb-pop-meta">
+                  <span>{formatUpdatedAgo(props.snapshot().updatedAtIso)}</span>
+                  <button
+                    type="button"
+                    class="oc-qb-refresh-btn"
+                    disabled={props.snapshot().refreshing}
+                    onClick={() => props.onRefresh()}
+                  >
+                    <RefreshIcon spinning={props.snapshot().refreshing} />
+                    <span>{props.snapshot().refreshing ? "Refreshing" : "Refresh"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="oc-qb-cards">
+                <For each={providers()}>
+                  {(provider) => (
+                    <div class="oc-qb-card">
+                      <div class="oc-qb-card-head">
+                        <span class="oc-qb-card-brand">
+                          <ProviderGlyph id={provider.id} />
+                          <span>{provider.name}</span>
+                        </span>
+                        <Show when={provider.plan}>
+                          <span class="oc-qb-badge">{provider.plan}</span>
+                        </Show>
+                      </div>
+
+                      <Show
+                        when={provider.status === "ok" && provider.windows.length > 0}
+                        fallback={
+                          <div class="oc-qb-msg">
+                            {provider.status === "loading"
+                              ? "Checking quota..."
+                              : provider.error ?? "No quota data available."}
+                          </div>
+                        }
+                      >
+                        <div class="oc-qb-windows">
+                          <For each={provider.windows}>
+                            {(win) => {
+                              const h = () => getWindowHealth(win.percentRemaining)
+                              const resetText = () => formatResetCountdown(win.resetTimeIso)
+                              return (
+                                <div class="oc-qb-win-row">
+                                  <div class="oc-qb-win-top">
+                                    <span class="oc-qb-win-label">{win.label}</span>
+                                    <span class="oc-qb-win-nums">
+                                      <Show when={win.detail}>
+                                        <span class="oc-qb-win-reset">{win.detail}</span>
+                                      </Show>
+                                      <span class={`oc-qb-pct oc-qb-health--${h()}`}>
+                                        {win.percentRemaining}% left
+                                      </span>
+                                      <Show when={resetText()}>
+                                        <span class="oc-qb-win-reset">· {resetText()}</span>
+                                      </Show>
+                                    </span>
+                                  </div>
+                                  <div class="oc-qb-bar-track">
+                                    <div
+                                      class={`oc-qb-bar-fill oc-qb-bar-fill--${h()}`}
+                                      style={{ width: `${win.percentRemaining}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )
+                            }}
+                          </For>
+                        </div>
+                      </Show>
+
+                      <Show when={provider.account || provider.source}>
+                        <div class="oc-qb-card-foot">
+                          <span>{provider.account ?? ""}</span>
+                          <span>{provider.source ?? ""}</span>
+                        </div>
                       </Show>
                     </div>
-
-                    <Show
-                      when={provider.status === "ok" && provider.windows.length > 0}
-                      fallback={
-                        <div class="oc-qb-msg">
-                          {provider.status === "loading"
-                            ? "Checking quota..."
-                            : provider.error ?? "No quota data available."}
-                        </div>
-                      }
-                    >
-                      <div class="oc-qb-windows">
-                        <For each={provider.windows}>
-                          {(win) => {
-                            const h = () => getWindowHealth(win.percentRemaining)
-                            const resetText = () => formatResetCountdown(win.resetTimeIso)
-                            return (
-                              <div class="oc-qb-win-row">
-                                <div class="oc-qb-win-top">
-                                  <span class="oc-qb-win-label">{win.label}</span>
-                                  <span class="oc-qb-win-nums">
-                                    <Show when={win.detail}>
-                                      <span class="oc-qb-win-reset">{win.detail}</span>
-                                    </Show>
-                                    <span class={`oc-qb-pct oc-qb-health--${h()}`}>
-                                      {win.percentRemaining}% left
-                                    </span>
-                                    <Show when={resetText()}>
-                                      <span class="oc-qb-win-reset">· {resetText()}</span>
-                                    </Show>
-                                  </span>
-                                </div>
-                                <div class="oc-qb-bar-track">
-                                  <div
-                                    class={`oc-qb-bar-fill oc-qb-bar-fill--${h()}`}
-                                    style={{ width: `${win.percentRemaining}%` }}
-                                  />
-                                </div>
-                              </div>
-                            )
-                          }}
-                        </For>
-                      </div>
-                    </Show>
-
-                    <Show when={provider.account || provider.source}>
-                      <div class="oc-qb-card-foot">
-                        <span>{provider.account ?? ""}</span>
-                        <span>{provider.source ?? ""}</span>
-                      </div>
-                    </Show>
-                  </div>
-                )}
-              </For>
+                  )}
+                </For>
+              </div>
             </div>
-          </div>
-        </Portal>
-      </Show>
-    </div>
+          </Portal>
+        </Show>
+      </div>
+    </Show>
   )
 }
