@@ -337,18 +337,36 @@ function CompletedItem(props: { readonly source: string; readonly rc: RenderCont
     }
   })
   return (
-    <Show when={block()} fallback={<Skeleton type={undefined} />}>
+    <Show when={block()}>
       {(b) => <UIBlockView block={b()} rc={props.rc} />}
     </Show>
   )
 }
 
-function StreamView(props: { readonly shape: StreamShape; readonly rc: RenderContext }): JSX.Element {
+function CutOffNote(): JSX.Element {
+  return (
+    <div class="ocui-stream-cut" role="note">
+      The rest of this widget didn’t arrive.
+    </div>
+  )
+}
+
+function StreamView(props: {
+  readonly shape: StreamShape
+  readonly rc: RenderContext
+  /** The message ended before the block closed: no shimmer, just what arrived and a note. */
+  readonly truncated: boolean
+}): JSX.Element {
   const items = () => props.shape.items
   const frameless = () =>
     !props.shape.title && items().every((item) => item.type === undefined || isSelfFramedType(item.type))
   return (
-    <div class="ocui-root ocui-stream" data-frameless={frameless() ? "true" : undefined} aria-busy="true">
+    <div
+      class="ocui-root ocui-stream"
+      data-frameless={frameless() ? "true" : undefined}
+      data-truncated={props.truncated ? "true" : undefined}
+      aria-busy={props.truncated ? undefined : "true"}
+    >
       <Show when={props.shape.title}>
         {(title) => (
           <div class="ocui-header">
@@ -362,14 +380,21 @@ function StreamView(props: { readonly shape: StreamShape; readonly rc: RenderCon
         )}
       </Show>
       <div class="ocui-blocks">
-        <Show when={items().length > 0} fallback={<Skeleton type={undefined} />}>
+        <Show when={items().length > 0} fallback={props.truncated ? <CutOffNote /> : <Skeleton type={undefined} />}>
           <Index each={items()}>
             {(item) => (
-              <Show when={item().source} keyed fallback={<Skeleton type={item().type} />}>
+              <Show
+                when={item().source}
+                keyed
+                fallback={props.truncated ? <CutOffNote /> : <Skeleton type={item().type} />}
+              >
                 {(source) => <CompletedItem source={source} rc={props.rc} />}
               </Show>
             )}
           </Index>
+          <Show when={props.truncated && items().every((item) => item.source)}>
+            <CutOffNote />
+          </Show>
         </Show>
       </div>
     </div>
@@ -378,12 +403,18 @@ function StreamView(props: { readonly shape: StreamShape; readonly rc: RenderCon
 
 // ── DOM enhancer ───────────────────────────────────────────────────────────
 
+interface StreamViewState {
+  readonly shape: StreamShape
+  readonly truncated: boolean
+}
+
 interface StreamState {
   readonly mount: HTMLDivElement
   readonly dispose: () => void
-  readonly setShape: (shape: StreamShape) => void
+  readonly setView: (view: StreamViewState) => void
   source: string
   finishedAt: number | undefined
+  truncated: boolean
 }
 
 export function detectUiLanguage(container: HTMLElement): string | undefined {
@@ -400,8 +431,23 @@ export function detectUiLanguage(container: HTMLElement): string | undefined {
   return undefined
 }
 
+/**
+ * A block streams while its code-mode block says so, or (live mode, which sets no completion flag)
+ * while the message's markdown root is marked as streaming.
+ */
 function isStreaming(container: HTMLElement): boolean {
-  return container.closest<HTMLElement>("[data-markdown-block]")?.dataset.markdownComplete === "false"
+  const complete = container.closest<HTMLElement>("[data-markdown-block]")?.dataset.markdownComplete
+  if (complete !== undefined) return complete === "false"
+  return container.closest("[data-component=\"markdown\"]")?.hasAttribute("data-streaming") ?? false
+}
+
+/**
+ * A finished block whose JSON never closed: the message ended mid-widget. A block that closed but
+ * doesn't parse is a real error and keeps showing its code.
+ */
+function cutOffShape(source: string): StreamShape | undefined {
+  const shape = scanPartialPayload(source)
+  return shape && !shape.closed ? shape : undefined
 }
 
 /** True once the final widget (Web adapter mount or Desktop CodeBlock render) is in place. */
@@ -428,15 +474,21 @@ export function startUiStreamEnhancer(rc: RenderContext): () => void {
     states.delete(container)
   }
 
-  const attach = (container: HTMLElement, shape: StreamShape, source: string): void => {
+  const attach = (container: HTMLElement, shape: StreamShape, source: string, truncated: boolean): void => {
     const mount = document.createElement("div")
     mount.className = "ocui-stream-mount"
-    const [current, setShape] = createSignal(shape)
-    const dispose = render(() => <StreamView shape={current()} rc={rc} />, mount)
+    const [current, setView] = createSignal<StreamViewState>({ shape, truncated })
+    const dispose = render(
+      () => <StreamView shape={current().shape} truncated={current().truncated} rc={rc} />,
+      mount,
+    )
     container.classList.add("ocui-stream-host")
     container.appendChild(mount)
-    states.set(container, { mount, dispose, setShape, source, finishedAt: undefined })
+    states.set(container, { mount, dispose, setView, source, finishedAt: undefined, truncated })
   }
+
+  // Finished blocks already checked for being cut off, by their source.
+  const checked = new WeakMap<HTMLElement, string>()
 
   const update = (container: HTMLElement): void => {
     const code = container.querySelector<HTMLElement>("pre > code")
@@ -445,14 +497,36 @@ export function startUiStreamEnhancer(rc: RenderContext): () => void {
     const state = states.get(container)
 
     if (!streaming) {
-      if (!state) return
+      if (!state) {
+        if (checked.get(container) === source) return
+        checked.set(container, source)
+        const cut = cutOffShape(source)
+        if (cut) attach(container, cut, source, true)
+        return
+      }
+      if (state.truncated) {
+        if (state.source === source) return
+        release(container)
+        return update(container)
+      }
       if (hasFinalRender(container, state)) return release(container)
       if (state.finishedAt === undefined) {
-        // Finished: show every widget until the final render takes over, or the raw code if it's invalid.
+        // Finished: show every widget until the final render takes over. A block that never closed
+        // keeps what arrived plus a note; anything else invalid shows its raw code.
         const payload = parseUIPayload(source)
-        if (!payload) return release(container)
+        if (!payload) {
+          const cut = cutOffShape(source)
+          if (!cut) return release(container)
+          state.truncated = true
+          state.source = source
+          state.setView({ shape: cut, truncated: true })
+          return
+        }
         state.finishedAt = Date.now()
-        state.setShape({ title: payload.title, items: (scanPartialPayload(source)?.items ?? []) })
+        state.setView({
+          shape: { title: payload.title, items: scanPartialPayload(source)?.items ?? [], closed: true },
+          truncated: false,
+        })
       } else if (Date.now() - state.finishedAt > HANDOFF_TIMEOUT_MS) {
         release(container)
       }
@@ -462,19 +536,18 @@ export function startUiStreamEnhancer(rc: RenderContext): () => void {
     if (state && state.source === source && state.mount.isConnected) return
     const shape = scanPartialPayload(source)
     if (!shape) return release(container)
-    if (state && state.mount.isConnected) {
+    if (state && state.mount.isConnected && !state.truncated) {
       state.source = source
-      state.setShape(shape)
+      state.setView({ shape, truncated: false })
     } else {
       if (state) release(container)
-      attach(container, shape, source)
+      attach(container, shape, source, false)
     }
   }
 
   const scan = (): void => {
-    for (const container of document.querySelectorAll<HTMLElement>(
-      '[data-markdown-block][data-markdown-complete="false"] [data-component="markdown-code"]',
-    )) {
+    // Streaming blocks, and finished ones that may have been cut off before their closing fence.
+    for (const container of document.querySelectorAll<HTMLElement>('[data-component="markdown-code"]')) {
       if (!states.has(container) && detectUiLanguage(container)) update(container)
     }
     for (const container of [...states.keys()]) {
@@ -503,7 +576,7 @@ export function startUiStreamEnhancer(rc: RenderContext): () => void {
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["data-markdown-complete", "class"],
+    attributeFilter: ["data-markdown-complete", "data-streaming", "class"],
   })
   scan()
 

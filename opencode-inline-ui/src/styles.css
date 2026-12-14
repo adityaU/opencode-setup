@@ -2025,3 +2025,10 @@ button.ocui-tag:hover {
 [data-motion="reduce"] .ocui-skel-bar {
   background-image: none;
 }
+
+/* A block whose message ended before its closing fence: what arrived, then this note. */
+.ocui-stream-cut {
+  padding: 2px 2px 0;
+  font-size: 12px;
+  color: var(--ocui-text-muted);
+}

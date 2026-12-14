@@ -9,6 +9,8 @@ export interface StreamItem {
 export interface StreamShape {
   readonly title: string | undefined
   readonly items: readonly StreamItem[]
+  /** The root object or array has closed, so nothing more belongs to it. */
+  readonly closed: boolean
 }
 
 type Role = "root" | "blocks" | "item" | "other"
@@ -43,7 +45,7 @@ function decodeString(raw: string): string | undefined {
  */
 export function scanPartialPayload(source: string): StreamShape | undefined {
   const start = source.search(/\S/)
-  if (start < 0) return { title: undefined, items: [] }
+  if (start < 0) return { title: undefined, items: [], closed: false }
   const first = source[start]
   if (first !== "{" && first !== "[") return undefined
 
@@ -140,7 +142,8 @@ export function scanPartialPayload(source: string): StreamShape | undefined {
     return {
       title: undefined,
       items: [{ type: rootType, source: rootClosed ? source.slice(start).trim() : undefined }],
+      closed: rootClosed,
     }
   }
-  return { title, items: items.map(({ type, source: src }) => ({ type, source: src })) }
+  return { title, items: items.map(({ type, source: src }) => ({ type, source: src })), closed: rootClosed }
 }
