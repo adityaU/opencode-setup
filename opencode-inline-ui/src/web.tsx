@@ -6,6 +6,7 @@ import "./filePreview.css"
 import "./usagePanel.css"
 import { startFilePreviewEnhancer } from "./filePreviewEnhancer.js"
 import { InlineUIRenderer } from "./renderer.js"
+import { startNativeFileLinks } from "./fileLinks.js"
 import { startUiStreamEnhancer } from "./streamView.js"
 import { startToolEnhancer } from "./toolEnhancer.js"
 import { startQuotaBarWeb } from "../../opencode-quota-bar/src/web.js"
@@ -153,6 +154,7 @@ function boot(): void {
 
   scan(document)
   startUiStreamEnhancer(rc)
+  startNativeFileLinks()
   startToolEnhancer()
   startFilePreviewEnhancer()
   startQuotaBarWeb({ getAuthHeader: getCapturedAuthHeader })

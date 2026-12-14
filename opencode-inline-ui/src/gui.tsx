@@ -11,6 +11,7 @@ import css from "./styles.css?inline"
 import toolCss from "./toolCards.css?inline"
 import filePreviewCss from "./filePreview.css?inline"
 import usagePanelCss from "./usagePanel.css?inline"
+import { registerDesktopFileOpener, startNativeFileLinks } from "./fileLinks.js"
 import { startFilePreviewEnhancer } from "./filePreviewEnhancer.js"
 import { callbackMessage } from "./callbackText.js"
 import { InlineUIRenderer } from "./renderer.js"
@@ -175,6 +176,13 @@ export default Plugin.define({
 
     // Also tap loopback HTTP fetches in Electron renderer as a secondary live data path
     installWebFetchTap()
+
+    // Tool cards' file links open in the file viewer through the app's own link routing.
+    registerDesktopFileOpener((path) =>
+      ctx.links.open({ href: path, session: ctx.sessions.current(), exact: true }),
+    )
+    onCleanup(() => registerDesktopFileOpener(undefined))
+    if (typeof document !== "undefined") onCleanup(startNativeFileLinks())
 
     if (typeof document !== "undefined") {
       let stopTools: (() => void) | undefined

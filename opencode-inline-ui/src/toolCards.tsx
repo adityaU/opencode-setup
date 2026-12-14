@@ -1,5 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
 import { Dynamic } from "solid-js/web"
+import { FileLink } from "./fileLinks.js"
 import { classifyTool, MarkdownFilePreview, ToolBodyView, type ToolCategory } from "./toolRenderers.js"
 import { getReasoningRecord, getToolRecord, type ReasoningRecord } from "./toolStore.js"
 
@@ -137,12 +138,26 @@ export function ToolCard(props: {
                 data-status={effectiveStatus()}
                 data-expanded={expanded() ? "true" : "false"}
               >
-                <button
-                  type="button"
+                {/* A row naming a file can't be one button (the file name is a link), so a
+                    full-row toggle sits underneath and the link sits on top of it. */}
+                <Dynamic
+                  component={s().file ? "div" : "button"}
+                  type={s().file ? undefined : "button"}
                   class="octc-row"
-                  aria-expanded={expanded()}
-                  onClick={toggleExpand}
+                  data-linked={s().file ? "true" : undefined}
+                  aria-expanded={s().file ? undefined : expanded()}
+                  onClick={s().file ? undefined : toggleExpand}
                 >
+                  <Show when={s().file}>
+                    <button
+                      type="button"
+                      class="octc-row-toggle"
+                      aria-expanded={expanded()}
+                      aria-label={`${s().verb} ${s().title}: ${expanded() ? "hide" : "show"} details`}
+                      onClick={toggleExpand}
+                    />
+                  </Show>
+
                   <span class="octc-icon" data-status={effectiveStatus()} aria-hidden="true">
                     <ToolIcon category={s().category} />
                   </span>
@@ -150,11 +165,27 @@ export function ToolCard(props: {
                   <span class="octc-verb">{s().verb}</span>
 
                   <span class="octc-main">
-                    <Show when={s().title}>
-                      <span class="octc-title">{s().title}</span>
-                    </Show>
-                    <Show when={s().detail}>
-                      {(det) => <span class="octc-detail">{det()}</span>}
+                    <Show
+                      when={s().file}
+                      fallback={
+                        <>
+                          <Show when={s().title}>
+                            <span class="octc-title">{s().title}</span>
+                          </Show>
+                          <Show when={s().detail}>
+                            {(det) => <span class="octc-detail">{det()}</span>}
+                          </Show>
+                        </>
+                      }
+                    >
+                      {(file) => (
+                        <FileLink path={file()} class="octc-row-file">
+                          <span class="octc-title">{s().title}</span>
+                          <Show when={s().detail}>
+                            {(det) => <span class="octc-detail">{det()}</span>}
+                          </Show>
+                        </FileLink>
+                      )}
                     </Show>
                   </span>
 
@@ -185,7 +216,7 @@ export function ToolCard(props: {
                       </svg>
                     </span>
                   </span>
-                </button>
+                </Dynamic>
 
                 <Show when={expanded()}>
                   <div class="octc-body" data-status={effectiveStatus()}>

@@ -327,6 +327,87 @@ button.octc-row:hover {
   outline-offset: -1.5px;
 }
 
+/* A row whose title is a file link: the toggle fills the row underneath the link. */
+.octc-row[data-linked="true"] {
+  position: relative;
+  cursor: pointer;
+}
+
+.octc-row[data-linked="true"]:hover {
+  background: var(--octc-hover);
+}
+
+.octc-row-toggle {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.octc-row-toggle:focus-visible {
+  outline: 1.5px solid var(--octc-accent);
+  outline-offset: -1.5px;
+}
+
+.octc-row-file {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+/* File links keep their text colour; hover underlines them, focus shows the accent ring. */
+.octc-file-link {
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+/* The header link underlines only the file name; its folder just brightens. */
+.octc-file-link:not(.octc-row-file):hover,
+.octc-row-file:hover .octc-title {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.octc-file-link.octc-pane-path:hover,
+.octc-file-link.octc-search-file:hover,
+.octc-row-file:hover .octc-detail {
+  color: var(--octc-fg);
+}
+
+/* OpenCode's native merged file-change rows: the file name opens the file (see fileLinks.tsx). */
+[data-component="apply-patch-tool"] [data-slot="apply-patch-file-name-container"] {
+  cursor: pointer;
+}
+
+[data-component="apply-patch-tool"] [data-slot="apply-patch-file-name-container"]:hover [data-slot="apply-patch-filename"] {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+[data-component="apply-patch-tool"] [data-slot="apply-patch-file-name-container"]:hover [data-slot="apply-patch-directory"] {
+  color: var(--v2-text-text-base, currentColor);
+}
+
+.octc-file-link:focus-visible {
+  outline: 1.5px solid var(--octc-accent);
+  outline-offset: -1px;
+}
+
 /* Code Mode renders its discovery and bridge activity with native timeline slots. */
 [data-component="tool-loaded-item"],
 [data-component="tool-trigger"]:has([data-slot="codemode-namespace-chip"]),

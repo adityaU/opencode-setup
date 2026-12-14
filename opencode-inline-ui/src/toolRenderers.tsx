@@ -9,6 +9,7 @@ import {
   fetchShellOutput,
   type ToolRecord,
 } from "./toolStore.js"
+import { FileLink, filePathFromInput, looksLikeFilePath } from "./fileLinks.js"
 import { isSafeUrl, isWebUrl } from "./types.js"
 
 export type ToolCategory =
@@ -33,6 +34,8 @@ export interface ToolSummaryInfo {
   readonly deletions?: number
   readonly duration?: string
   readonly exitCode?: number
+  /** The file the title and detail name; the header links to it. */
+  readonly file?: string
 }
 
 function strVal(obj: Record<string, unknown>, ...keys: string[]): string {
@@ -316,6 +319,7 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
       verb: "Read",
       title: base || "file",
       detail: dir || undefined,
+      file: fp || undefined,
       cue: range ?? (info.ext ? info.badge : undefined),
       cueTone: "muted",
       duration,
@@ -338,6 +342,7 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
       verb: "Edit",
       title: base || "file",
       detail: dir || undefined,
+      file: diff.filePath || undefined,
       additions: diff.additions,
       deletions: diff.deletions,
       duration,
@@ -355,6 +360,7 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
       verb: "Write",
       title: base || "file",
       detail: dir || undefined,
+      file: fp || undefined,
       cue: lineCount ? `${lineCount}L` : info.ext ? info.badge : undefined,
       cueTone: "muted",
       duration,
@@ -436,10 +442,15 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
     .replace(/[_-]+/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase())
   const firstArg = Object.entries(rec.input).find(([, v]) => typeof v === "string" && v.trim())
+  // Any other tool that works on a file names it the way the file tools do.
+  const file = filePathFromInput(rec.input)
+  const filePart = file ? shortenPath(file) : undefined
   return {
     category: "generic",
     verb: prettyName,
-    title: firstArg ? String(firstArg[1]).slice(0, 72) : "",
+    title: filePart?.base ?? (firstArg ? String(firstArg[1]).slice(0, 72) : ""),
+    detail: filePart?.dir || undefined,
+    file,
     cue: rec.status === "error" ? "error" : undefined,
     cueTone: rec.status === "error" ? "error" : "muted",
     duration,
@@ -447,6 +458,21 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
 }
 
 // ── Shared inline controls & sub-views ────────────────────────────
+
+const homePrefix = (path: string): string => path.replace(/^\/Users\/[^/]+/, "~")
+
+/** A pane's file path, linked to the file viewer when there is one. */
+function PanePath(props: { readonly path: string; readonly fallback: string }): JSX.Element {
+  return (
+    <Show when={props.path} fallback={<span class="octc-pane-path">{props.fallback}</span>}>
+      {(path) => (
+        <FileLink path={path()} class="octc-pane-path">
+          {homePrefix(path())}
+        </FileLink>
+      )}
+    </Show>
+  )
+}
 
 function TextActionBtn(props: {
   readonly label: string
@@ -969,9 +995,7 @@ function FilePreviewRenderer(
   return (
     <div class="octc-pane">
       <div class="octc-pane-bar">
-        <span class="octc-pane-path" title={props.filePath}>
-          {props.filePath.replace(/^\/Users\/[^/]+/, "~") || "file"}
-        </span>
+        <PanePath path={props.filePath} fallback="file" />
         <div class="octc-pane-actions">
           <Show when={imgDims()}>
             {(dims) => <span class="octc-pane-meta">{dims()}</span>}
@@ -1198,9 +1222,7 @@ function EditDiffView(props: { readonly rec: ToolRecord } & RawControlProps): JS
   return (
     <div class="octc-pane">
       <div class="octc-pane-bar">
-        <span class="octc-pane-path" title={diff().filePath}>
-          {diff().filePath.replace(/^\/Users\/[^/]+/, "~") || "patch"}
-        </span>
+        <PanePath path={diff().filePath} fallback="patch" />
         <div class="octc-pane-actions">
           <Show when={diff().additions > 0}>
             <span class="octc-delta-add">{`+${diff().additions}`}</span>
@@ -1230,10 +1252,19 @@ function EditDiffView(props: { readonly rec: ToolRecord } & RawControlProps): JS
                     : line.startsWith("@@") || line.startsWith("***")
                       ? "octc-diff-line octc-diff-hunk"
                       : "octc-diff-line octc-diff-ctx"
+              // Patch file headers name each file the patch touches; link the path in place.
+              const header = /^(\*\*\* (?:Update|Add|Delete) File:\s*|\*\*\* Move to:\s*)(.+)$/.exec(line)
               return (
                 <span class={cls}>
                   <span class="octc-diff-ln">{idx() + 1}</span>
-                  {line}
+                  <Show when={header} fallback={line}>
+                    {(h) => (
+                      <>
+                        {h()[1]}
+                        <FileLink path={h()[2].trim()}>{h()[2]}</FileLink>
+                      </>
+                    )}
+                  </Show>
                 </span>
               )
             }}
@@ -1245,6 +1276,9 @@ function EditDiffView(props: { readonly rec: ToolRecord } & RawControlProps): JS
 }
 
 function SearchResultsView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
+  // Directory listings print names relative to a folder (and folders themselves), so only search
+  // and find results link their lines.
+  const listsFiles = () => !/(?:^|_)(?:ls|list_dir|list)$/.test(normalizedToolName(props.rec.name))
   const lines = createMemo(() =>
     props.rec.textOutput
       .replace(/\r\n/g, "\n")
@@ -1273,17 +1307,26 @@ function SearchResultsView(props: { readonly rec: ToolRecord } & RawControlProps
                 const { base, dir } = shortenPath(m[1])
                 return (
                   <li class="octc-search-row">
-                    <span class="octc-search-file" title={m[1]}>
+                    <FileLink path={m[1]} class="octc-search-file">
                       {dir ? `${dir}/` : ""}
                       <strong>{base}</strong>:{m[2]}
-                    </span>
+                    </FileLink>
                     <code class="octc-search-snip">{m[3].trim()}</code>
                   </li>
                 )
               }
+              // Glob results list one path per line; grep groups matches under a "path:" line.
+              const path = line.trim().replace(/:$/, "")
               return (
                 <li class="octc-search-row">
-                  <span class="octc-search-file">{line.replace(/^\/Users\/[^/]+/, "~")}</span>
+                  <Show
+                    when={listsFiles() && looksLikeFilePath(path)}
+                    fallback={<span class="octc-search-file">{homePrefix(line)}</span>}
+                  >
+                    <FileLink path={path} class="octc-search-file">
+                      {homePrefix(line)}
+                    </FileLink>
+                  </Show>
                 </li>
               )
             }}
