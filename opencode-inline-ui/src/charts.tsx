@@ -17,6 +17,16 @@ function safeData(ds: ChartDataset): number[] {
   return ds.data.map((v) => (typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0))
 }
 
+/** A finite number from a number or numeric string; anything else is undefined. */
+export function toNum(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v.trim())
+    return Number.isFinite(n) ? n : undefined
+  }
+  return undefined
+}
+
 function computeRange(series: readonly (readonly number[])[], includeZero: boolean): [number, number] {
   let min = includeZero ? 0 : Infinity
   let max = includeZero ? 0 : -Infinity
@@ -41,19 +51,59 @@ function yGridLines(min: number, max: number, count = 4): number[] {
   return lines
 }
 
+/** A round step (1, 2, 2.5 or 5 times a power of ten) that splits `span` into about `count` parts. */
+export function niceStep(span: number, count: number): number {
+  const raw = Math.abs(span) / Math.max(1, count)
+  if (!Number.isFinite(raw) || raw <= 0) return 1
+  const mag = 10 ** Math.floor(Math.log10(raw))
+  const norm = raw / mag
+  const nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10
+  return nice * mag
+}
+
+/** Round axis ticks covering `[min, max]`; the returned domain is widened to the outer ticks. */
+export function niceTicks(
+  min: number,
+  max: number,
+  count = 5,
+  minStep = 0,
+): { readonly min: number; readonly max: number; readonly ticks: readonly number[] } {
+  let lo = Number.isFinite(min) ? min : 0
+  let hi = Number.isFinite(max) ? max : 1
+  if (lo > hi) [lo, hi] = [hi, lo]
+  if (lo === hi) {
+    lo -= 1
+    hi += 1
+  }
+  const step = Math.max(minStep, niceStep(hi - lo, count))
+  const start = Math.floor(lo / step + 1e-9) * step
+  const end = Math.ceil(hi / step - 1e-9) * step
+  const ticks: number[] = []
+  for (let i = 0, v = start; v <= end + step * 1e-6 && i < 200; i++, v = start + step * i) {
+    ticks.push(Number(v.toPrecision(12)))
+  }
+  return { min: start, max: end, ticks }
+}
+
+/** Short axis label: grouped up to 10 000, compact (K, M) above. */
+export function tickLabel(v: number): string {
+  if (Math.abs(v) >= 10_000) return fmtNum(v)
+  return Number(v.toPrecision(10)).toLocaleString(undefined, { maximumFractionDigits: 3 })
+}
+
 function scaleY(v: number, min: number, max: number): number {
   return H - PAD_B - ((v - min) / (max - min)) * (H - PAD_T - PAD_B)
 }
 
 /** Full-precision value for tooltips, grouped by the reader's locale. */
-function exact(v: number): string {
+export function exact(v: number): string {
   return Number.isInteger(v) ? v.toLocaleString() : v.toLocaleString(undefined, { maximumFractionDigits: 4 })
 }
 
-const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v))
+export const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v))
 
 /** Position in viewBox units of a pointer event over an SVG drawn with `viewBox="0 0 w h"`. */
-function viewBoxPoint(ev: PointerEvent, svg: SVGSVGElement, w: number, h: number): { x: number; y: number } {
+export function viewBoxPoint(ev: PointerEvent, svg: SVGSVGElement, w: number, h: number): { x: number; y: number } {
   const rect = svg.getBoundingClientRect()
   return { x: ((ev.clientX - rect.left) / rect.width) * w, y: ((ev.clientY - rect.top) / rect.height) * h }
 }
@@ -73,7 +123,7 @@ function toSeries(datasets: readonly ChartDataset[]): Series[] {
 }
 
 /** Series names that toggle their series; at least one always stays visible. */
-function Legend(props: {
+export function Legend(props: {
   readonly items: readonly { readonly label: string; readonly color: string; readonly note?: string }[]
   readonly hidden: ReadonlySet<number>
   readonly onToggle: (index: number) => void
@@ -103,7 +153,7 @@ function Legend(props: {
   )
 }
 
-function useHiddenSet(count: () => number) {
+export function useHiddenSet(count: () => number) {
   const [hidden, setHidden] = createSignal<ReadonlySet<number>>(new Set())
   const toggle = (index: number): void => {
     const next = new Set(hidden())
@@ -114,25 +164,36 @@ function useHiddenSet(count: () => number) {
   return [hidden, toggle] as const
 }
 
-/** The tooltip box, placed at a point given in viewBox units and kept inside the plot. */
-function Tooltip(props: {
+export interface TooltipRow {
+  readonly color: string
+  readonly label: string
+  readonly value: string
+}
+
+/**
+ * The tooltip box, placed at a point given in viewBox units and kept inside the plot.
+ * When it drops below the point (near the top), it anchors at `yBelow` if given, so it clears the mark.
+ */
+export function Tooltip(props: {
   readonly x: number
   readonly y: number
+  readonly yBelow?: number
   readonly w: number
   readonly h: number
   readonly title: string
-  readonly rows: readonly { readonly color: string; readonly label: string; readonly value: string }[]
+  readonly rows: readonly TooltipRow[]
 }): JSX.Element {
   // Near an edge the box hangs inward; near the top it drops below the point.
   const edge = () => (props.x / props.w > 0.7 ? "end" : props.x / props.w < 0.3 ? "start" : undefined)
   const below = () => props.y / props.h < 0.32
+  const top = () => (below() && props.yBelow !== undefined ? props.yBelow : props.y)
   return (
     <div
       class="ocui-chart-tip"
       role="status"
       data-edge={edge()}
       data-below={below() ? "true" : undefined}
-      style={{ left: `${(props.x / props.w) * 100}%`, top: `${(props.y / props.h) * 100}%` }}
+      style={{ left: `${(props.x / props.w) * 100}%`, top: `${(top() / props.h) * 100}%` }}
     >
       <div class="ocui-chart-tip-title">{props.title}</div>
       <For each={props.rows}>
@@ -149,8 +210,9 @@ function Tooltip(props: {
 }
 
 /** Arrow keys walk the points; Escape clears. */
-function stepKeys(count: number, active: () => number | undefined, set: (i: number | undefined) => void) {
+export function stepKeys(count: number, active: () => number | undefined, set: (i: number | undefined) => void) {
   return (ev: KeyboardEvent): void => {
+    if (count <= 0) return
     const cur = active()
     let next: number | undefined
     if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = cur === undefined ? 0 : Math.min(count - 1, cur + 1)
@@ -181,16 +243,16 @@ function XLabels(props: { readonly labels: readonly string[]; readonly x: (i: nu
   )
 }
 
-function YGrid(props: { readonly min: number; readonly max: number }) {
+function YGrid(props: { readonly min: number; readonly max: number; readonly ticks?: readonly number[] }) {
   return (
-    <For each={yGridLines(props.min, props.max)}>
+    <For each={props.ticks ?? yGridLines(props.min, props.max)}>
       {(yv) => {
         const y = () => scaleY(yv, props.min, props.max)
         return (
           <>
             <line class="ocui-chart-grid" x1={PAD_L} y1={y()} x2={W - PAD_R} y2={y()} />
             <text class="ocui-chart-y" x={PAD_L - 6} y={y() + 3}>
-              {fmtNum(yv)}
+              {props.ticks ? tickLabel(yv) : fmtNum(yv)}
             </text>
           </>
         )
@@ -199,24 +261,51 @@ function YGrid(props: { readonly min: number; readonly max: number }) {
   )
 }
 
-function seriesSummary(labels: readonly string[], series: readonly Series[]): string {
-  return `${series.map((s) => s.label).join(", ")} across ${labels.length} points. Use the arrow keys to read values.`
+function seriesSummary(labels: readonly string[], series: readonly Series[], stacked = false): string {
+  return `${stacked ? "Stacked: " : ""}${series.map((s) => s.label).join(", ")} across ${labels.length} points. Use the arrow keys to read values.`
 }
 
 function LineAreaChart(props: {
   readonly labels: readonly string[]
   readonly datasets: readonly ChartDataset[]
   readonly area: boolean
+  readonly stacked?: boolean
 }): JSX.Element {
   const series = createMemo(() => toSeries(props.datasets))
   const [hidden, toggle] = useHiddenSet(() => series().length)
   const [active, setActive] = createSignal<number | undefined>()
   const [focusSeries, setFocusSeries] = createSignal<number | undefined>()
+  const stacked = () => props.area && props.stacked === true
   const visible = createMemo(() => series().filter((_, i) => !hidden().has(i)))
-  const range = createMemo(() => computeRange(visible().map((s) => s.values), false))
+  // Stacked areas: each visible series sits on the running total of the ones before it.
+  const stacks = createMemo(() => {
+    const out = new Map<number, { readonly lo: readonly number[]; readonly hi: readonly number[] }>()
+    if (!stacked()) return out
+    let base = props.labels.map(() => 0)
+    series().forEach((s, si) => {
+      if (hidden().has(si)) return
+      const hi = base.map((b, i) => b + (s.values[i] ?? 0))
+      out.set(si, { lo: base, hi })
+      base = hi
+    })
+    return out
+  })
+  const range = createMemo(() =>
+    stacked()
+      ? computeRange(
+          [...stacks().values()].flatMap((s) => [s.lo, s.hi]),
+          true,
+        )
+      : computeRange(
+          visible().map((s) => s.values),
+          false,
+        ),
+  )
   const n = () => props.labels.length
   const xStep = () => (n() > 1 ? PLOT_W / (n() - 1) : 0)
   const xAt = (i: number): number => PAD_L + i * xStep()
+  /** The plotted (top) value of series `si` at point `i`. */
+  const topOf = (si: number, s: Series, i: number): number => (stacked() ? (stacks().get(si)?.hi[i] ?? 0) : (s.values[i] ?? 0))
   let svgRef: SVGSVGElement | undefined
 
   const onMove = (ev: PointerEvent): void => {
@@ -229,13 +318,16 @@ function LineAreaChart(props: {
     const i = active()
     if (i === undefined) return undefined
     const [min, max] = range()
-    const top = Math.min(...visible().map((s) => scaleY(s.values[i] ?? 0, min, max)))
-    return {
-      x: xAt(i),
-      y: top,
-      title: props.labels[i] ?? String(i + 1),
-      rows: visible().map((s) => ({ color: s.color, label: s.label, value: exact(s.values[i] ?? 0) })),
+    const shown = series()
+      .map((s, si) => ({ s, si }))
+      .filter(({ si }) => !hidden().has(si))
+    const top = Math.min(...shown.map(({ s, si }) => scaleY(topOf(si, s, i), min, max)))
+    const rows: TooltipRow[] = shown.map(({ s }) => ({ color: s.color, label: s.label, value: exact(s.values[i] ?? 0) }))
+    if (stacked() && shown.length > 1) {
+      const total = shown.reduce((sum, { s }) => sum + (s.values[i] ?? 0), 0)
+      rows.push({ color: "transparent", label: "Total", value: exact(total) })
     }
+    return { x: xAt(i), y: top, title: props.labels[i] ?? String(i + 1), rows }
   })
 
   return (
@@ -247,11 +339,11 @@ function LineAreaChart(props: {
           viewBox={`0 0 ${W} ${H}`}
           tabindex="0"
           role="img"
-          aria-label={seriesSummary(props.labels, series())}
+          aria-label={seriesSummary(props.labels, series(), stacked())}
           onPointerMove={onMove}
           onPointerLeave={() => setActive(undefined)}
           onBlur={() => setActive(undefined)}
-          onKeyDown={stepKeys(n(), active, setActive)}
+          onKeyDown={(ev) => stepKeys(n(), active, setActive)(ev)}
         >
           <YGrid min={range()[0]} max={range()[1]} />
           <XLabels labels={props.labels} x={xAt} active={active()} />
@@ -260,19 +352,28 @@ function LineAreaChart(props: {
           </Show>
           <For each={series()}>
             {(s, si) => {
-              const pts = () =>
-                s.values.map((v, i) => `${xAt(i)},${scaleY(v, range()[0], range()[1])}`).join(" ")
-              const areaPts = () =>
-                `${PAD_L},${H - PAD_B} ${pts()} ${xAt(Math.max(0, s.values.length - 1))},${H - PAD_B}`
+              const ys = (): readonly number[] => (stacked() ? (stacks().get(si())?.hi ?? []) : s.values)
+              const pts = () => ys().map((v, i) => `${xAt(i)},${scaleY(v, range()[0], range()[1])}`).join(" ")
+              const areaPts = (): string => {
+                if (stacked()) {
+                  const lo = stacks().get(si())?.lo ?? []
+                  const back = lo
+                    .map((v, i) => `${xAt(i)},${scaleY(v, range()[0], range()[1])}`)
+                    .reverse()
+                    .join(" ")
+                  return `${pts()} ${back}`
+                }
+                return `${PAD_L},${H - PAD_B} ${pts()} ${xAt(Math.max(0, s.values.length - 1))},${H - PAD_B}`
+              }
               const dim = () => focusSeries() !== undefined && focusSeries() !== si()
               return (
                 <Show when={!hidden().has(si())}>
                   <g class="ocui-chart-series" data-dim={dim() ? "true" : undefined}>
-                    <Show when={props.area && s.values.length > 0}>
-                      <polygon points={areaPts()} fill={s.color} opacity="0.16" />
+                    <Show when={props.area && ys().length > 0}>
+                      <polygon points={areaPts()} fill={s.color} opacity={stacked() ? "0.3" : "0.16"} />
                     </Show>
                     <polyline points={pts()} fill="none" stroke={s.color} stroke-width="2" stroke-linejoin="round" />
-                    <Index each={s.values}>
+                    <Index each={ys()}>
                       {(v, i) => (
                         <circle
                           class="ocui-chart-point"
@@ -302,6 +403,7 @@ function LineAreaChart(props: {
 function BarChart(props: {
   readonly labels: readonly string[]
   readonly datasets: readonly ChartDataset[]
+  readonly stacked?: boolean
 }): JSX.Element {
   const series = createMemo(() => toSeries(props.datasets))
   const [hidden, toggle] = useHiddenSet(() => series().length)
@@ -312,10 +414,35 @@ function BarChart(props: {
       .map((s, index) => ({ ...s, index }))
       .filter((s) => !hidden().has(s.index)),
   )
-  const range = createMemo(() => computeRange(visible().map((s) => s.values), true))
+  // Stacked bars: positives stack up from zero and negatives down, per label.
+  const segments = createMemo(() => {
+    const pos = props.labels.map(() => 0)
+    const neg = props.labels.map(() => 0)
+    return visible().map((s) =>
+      props.labels.map((_, i) => {
+        const v = s.values[i] ?? 0
+        const base = v >= 0 ? pos : neg
+        const from = base[i] ?? 0
+        base[i] = from + v
+        return { from, to: from + v }
+      }),
+    )
+  })
+  const range = createMemo(() =>
+    props.stacked
+      ? computeRange(
+          segments().map((segs) => segs.map((seg) => seg.to)),
+          true,
+        )
+      : computeRange(
+          visible().map((s) => s.values),
+          true,
+        ),
+  )
   const n = () => props.labels.length
   const groupW = () => PLOT_W / Math.max(1, n())
   const barW = () => Math.max(4, Math.min(36, groupW() / (visible().length + 1)))
+  const stackW = () => Math.max(4, Math.min(40, groupW() * 0.62))
   const baseY = () => scaleY(Math.max(range()[0], 0), range()[0], range()[1])
   const groupX = (i: number): number => PAD_L + groupW() * i
   let svgRef: SVGSVGElement | undefined
@@ -330,8 +457,10 @@ function BarChart(props: {
     const i = active()
     if (i === undefined) return undefined
     const [min, max] = range()
-    const top = Math.min(...visible().map((s) => scaleY(Math.max(s.values[i] ?? 0, 0), min, max)))
-    const rows = visible().map((s) => ({ color: s.color, label: s.label, value: exact(s.values[i] ?? 0) }))
+    const top = props.stacked
+      ? scaleY(Math.max(0, ...segments().map((segs) => Math.max(segs[i]?.from ?? 0, segs[i]?.to ?? 0))), min, max)
+      : Math.min(...visible().map((s) => scaleY(Math.max(s.values[i] ?? 0, 0), min, max)))
+    const rows: TooltipRow[] = visible().map((s) => ({ color: s.color, label: s.label, value: exact(s.values[i] ?? 0) }))
     if (visible().length > 1) {
       const total = visible().reduce((sum, s) => sum + (s.values[i] ?? 0), 0)
       rows.push({ color: "transparent", label: "Total", value: exact(total) })
@@ -348,11 +477,11 @@ function BarChart(props: {
           viewBox={`0 0 ${W} ${H}`}
           tabindex="0"
           role="img"
-          aria-label={seriesSummary(props.labels, series())}
+          aria-label={seriesSummary(props.labels, series(), props.stacked)}
           onPointerMove={onMove}
           onPointerLeave={() => setActive(undefined)}
           onBlur={() => setActive(undefined)}
-          onKeyDown={stepKeys(n(), active, setActive)}
+          onKeyDown={(ev) => stepKeys(n(), active, setActive)(ev)}
         >
           <Show when={active() !== undefined}>
             <rect
@@ -366,31 +495,64 @@ function BarChart(props: {
           </Show>
           <YGrid min={range()[0]} max={range()[1]} />
           <XLabels labels={props.labels} x={(i) => groupX(i) + groupW() / 2} active={active()} />
-          <For each={visible()}>
-            {(s, vi) => (
-              <Index each={s.values}>
-                {(v, i) => {
-                  const x = () => groupX(i) + barW() * vi() + (groupW() - barW() * visible().length) / 2
-                  const yVal = () => scaleY(v(), range()[0], range()[1])
-                  const dim = () =>
-                    (active() !== undefined && active() !== i) ||
-                    (focusSeries() !== undefined && focusSeries() !== s.index)
-                  return (
-                    <rect
-                      class="ocui-chart-bar"
-                      data-dim={dim() ? "true" : undefined}
-                      x={x()}
-                      y={Math.min(yVal(), baseY())}
-                      width={barW()}
-                      height={Math.max(1, Math.abs(baseY() - yVal()))}
-                      fill={s.color}
-                      rx="2"
-                    />
-                  )
-                }}
-              </Index>
-            )}
-          </For>
+          <Show
+            when={props.stacked}
+            fallback={
+              <For each={visible()}>
+                {(s, vi) => (
+                  <Index each={s.values}>
+                    {(v, i) => {
+                      const x = () => groupX(i) + barW() * vi() + (groupW() - barW() * visible().length) / 2
+                      const yVal = () => scaleY(v(), range()[0], range()[1])
+                      const dim = () =>
+                        (active() !== undefined && active() !== i) ||
+                        (focusSeries() !== undefined && focusSeries() !== s.index)
+                      return (
+                        <rect
+                          class="ocui-chart-bar"
+                          data-dim={dim() ? "true" : undefined}
+                          x={x()}
+                          y={Math.min(yVal(), baseY())}
+                          width={barW()}
+                          height={Math.max(1, Math.abs(baseY() - yVal()))}
+                          fill={s.color}
+                          rx="2"
+                        />
+                      )
+                    }}
+                  </Index>
+                )}
+              </For>
+            }
+          >
+            <For each={visible()}>
+              {(s, vi) => (
+                <Index each={segments()[vi()] ?? []}>
+                  {(seg, i) => {
+                    const y0 = () => scaleY(seg().from, range()[0], range()[1])
+                    const y1 = () => scaleY(seg().to, range()[0], range()[1])
+                    const dim = () =>
+                      (active() !== undefined && active() !== i) ||
+                      (focusSeries() !== undefined && focusSeries() !== s.index)
+                    return (
+                      <Show when={seg().to !== seg().from}>
+                        <rect
+                          class="ocui-chart-bar ocui-chart-stack-seg"
+                          data-dim={dim() ? "true" : undefined}
+                          x={groupX(i) + (groupW() - stackW()) / 2}
+                          y={Math.min(y0(), y1())}
+                          width={stackW()}
+                          height={Math.max(0.5, Math.abs(y1() - y0()))}
+                          fill={s.color}
+                          rx="1.5"
+                        />
+                      </Show>
+                    )
+                  }}
+                </Index>
+              )}
+            </For>
+          </Show>
         </svg>
         <Show when={tip()}>{(t) => <Tooltip {...t()} w={W} h={H} />}</Show>
       </div>
@@ -547,12 +709,383 @@ function PieDonutChart(props: {
   )
 }
 
+// ── Scatter ────────────────────────────────────────────────────────
+
+interface ScatterPoint {
+  readonly x: number
+  readonly y: number
+  readonly label?: string
+}
+
+interface ScatterSeries {
+  readonly label: string
+  readonly color: string
+  readonly points: readonly ScatterPoint[]
+}
+
+function toPoint(raw: unknown): ScatterPoint | undefined {
+  if (Array.isArray(raw)) {
+    const x = toNum(raw[0])
+    const y = toNum(raw[1])
+    return x !== undefined && y !== undefined ? { x, y } : undefined
+  }
+  if (!raw || typeof raw !== "object") return undefined
+  const obj = raw as Record<string, unknown>
+  const x = toNum(obj.x)
+  const y = toNum(obj.y)
+  if (x === undefined || y === undefined) return undefined
+  const label = sf(obj, "label")
+  return label ? { x, y, label } : { x, y }
+}
+
+function toScatterSeries(data: Record<string, unknown>): ScatterSeries[] {
+  const raw: unknown[] = Array.isArray(data.datasets)
+    ? data.datasets
+    : Array.isArray(data.points)
+      ? [{ points: data.points }]
+      : []
+  return raw
+    .filter((ds): ds is Record<string, unknown> => Boolean(ds) && typeof ds === "object" && !Array.isArray(ds))
+    .map((ds, i) => {
+      const pts: unknown = Array.isArray(ds.points) ? ds.points : ds.data
+      return {
+        label: sf(ds, "label") || `Series ${i + 1}`,
+        color: sf(ds, "color") || chartColor(i),
+        points: Array.isArray(pts) ? pts.map(toPoint).filter((p): p is ScatterPoint => p !== undefined) : [],
+      }
+    })
+    .filter((s) => s.points.length > 0)
+}
+
+function ScatterChart(props: {
+  readonly series: readonly ScatterSeries[]
+  readonly xLabel: string
+  readonly yLabel: string
+}): JSX.Element {
+  const [hidden, toggle] = useHiddenSet(() => props.series.length)
+  const [focusSeries, setFocusSeries] = createSignal<number | undefined>()
+  const [active, setActive] = createSignal<{ readonly si: number; readonly pi: number } | undefined>()
+  const SH = 220 + (props.xLabel ? 12 : 0)
+  const padL = 42 + (props.yLabel ? 14 : 0)
+  const padB = 26 + (props.xLabel ? 14 : 0)
+  const padT = 14
+  const padR = 16
+  const shown = createMemo(() =>
+    props.series.map((s, si) => ({ s, si })).filter(({ si }) => !hidden().has(si)),
+  )
+  const xAxis = createMemo(() => {
+    const xs = shown().flatMap(({ s }) => s.points.map((p) => p.x))
+    return niceTicks(Math.min(...xs), Math.max(...xs), 6)
+  })
+  const yAxis = createMemo(() => {
+    const ys = shown().flatMap(({ s }) => s.points.map((p) => p.y))
+    return niceTicks(Math.min(...ys), Math.max(...ys), 4)
+  })
+  const sx = (v: number): number => padL + ((v - xAxis().min) / (xAxis().max - xAxis().min)) * (W - padL - padR)
+  const sy = (v: number): number => SH - padB - ((v - yAxis().min) / (yAxis().max - yAxis().min)) * (SH - padT - padB)
+  /** Visible points in reading order (by x, then y), for keyboard stepping. */
+  const order = createMemo(() =>
+    shown()
+      .flatMap(({ s, si }) => s.points.map((p, pi) => ({ si, pi, x: p.x, y: p.y })))
+      .sort((a, b) => a.x - b.x || a.y - b.y),
+  )
+  const total = () => order().length
+  let svgRef: SVGSVGElement | undefined
+
+  const onMove = (ev: PointerEvent): void => {
+    if (!svgRef) return
+    const pt = viewBoxPoint(ev, svgRef, W, SH)
+    let best: { si: number; pi: number } | undefined
+    let bestD = Infinity
+    for (const { s, si } of shown()) {
+      s.points.forEach((p, pi) => {
+        const d = (sx(p.x) - pt.x) ** 2 + (sy(p.y) - pt.y) ** 2
+        if (d < bestD) {
+          bestD = d
+          best = { si, pi }
+        }
+      })
+    }
+    setActive(best)
+  }
+
+  const onKey = (ev: KeyboardEvent): void => {
+    const cur = active()
+    const pos = cur ? order().findIndex((o) => o.si === cur.si && o.pi === cur.pi) : -1
+    stepKeys(total(), () => (pos < 0 ? undefined : pos), (p) => {
+      const o = p === undefined ? undefined : order()[p]
+      setActive(o ? { si: o.si, pi: o.pi } : undefined)
+    })(ev)
+  }
+
+  const tip = createMemo(() => {
+    const a = active()
+    if (!a || hidden().has(a.si)) return undefined
+    const s = props.series[a.si]
+    const p = s?.points[a.pi]
+    if (!s || !p) return undefined
+    const rows: TooltipRow[] = []
+    if (props.series.length > 1 || p.label) rows.push({ color: s.color, label: "Series", value: s.label })
+    rows.push({ color: rows.length ? "transparent" : s.color, label: props.xLabel || "x", value: exact(p.x) })
+    rows.push({ color: "transparent", label: props.yLabel || "y", value: exact(p.y) })
+    return { x: sx(p.x), y: sy(p.y) - 4, yBelow: sy(p.y) + 4, title: p.label || `${exact(p.x)}, ${exact(p.y)}`, rows }
+  })
+
+  return (
+    <>
+      <div class="ocui-chart-plot">
+        <svg
+          ref={svgRef}
+          class="ocui-chart-svg ocui-chart-scatter"
+          viewBox={`0 0 ${W} ${SH}`}
+          tabindex="0"
+          role="img"
+          aria-label={`Scatter plot of ${total()} points${props.series.length > 1 ? ` in ${props.series.map((s) => s.label).join(", ")}` : ""}${props.xLabel ? `, x: ${props.xLabel}` : ""}${props.yLabel ? `, y: ${props.yLabel}` : ""}. Use the arrow keys to read points.`}
+          onPointerMove={onMove}
+          onPointerLeave={() => setActive(undefined)}
+          onBlur={() => setActive(undefined)}
+          onKeyDown={onKey}
+        >
+          <For each={yAxis().ticks}>
+            {(t) => (
+              <>
+                <line class="ocui-chart-grid" x1={padL} x2={W - padR} y1={sy(t)} y2={sy(t)} />
+                <text class="ocui-chart-y" x={padL - 6} y={sy(t) + 3}>
+                  {tickLabel(t)}
+                </text>
+              </>
+            )}
+          </For>
+          <For each={xAxis().ticks}>
+            {(t) => (
+              <>
+                <line class="ocui-chart-grid" x1={sx(t)} x2={sx(t)} y1={padT} y2={SH - padB} />
+                <text class="ocui-chart-x" x={sx(t)} y={SH - padB + 14}>
+                  {tickLabel(t)}
+                </text>
+              </>
+            )}
+          </For>
+          <Show when={props.xLabel}>
+            <text class="ocui-chart-axis-title" x={padL + (W - padL - padR) / 2} y={SH - 4}>
+              {props.xLabel}
+            </text>
+          </Show>
+          <Show when={props.yLabel}>
+            <text
+              class="ocui-chart-axis-title"
+              x={0}
+              y={0}
+              transform={`translate(10 ${padT + (SH - padT - padB) / 2}) rotate(-90)`}
+            >
+              {props.yLabel}
+            </text>
+          </Show>
+          <Show when={tip()}>
+            {(t) => (
+              <>
+                <line class="ocui-chart-cross" x1={t().x} x2={t().x} y1={t().y + 4} y2={SH - padB} />
+                <line class="ocui-chart-cross" x1={padL} x2={t().x} y1={t().y + 4} y2={t().y + 4} />
+              </>
+            )}
+          </Show>
+          <For each={props.series}>
+            {(s, si) => (
+              <Show when={!hidden().has(si())}>
+                <g
+                  class="ocui-chart-series"
+                  data-dim={focusSeries() !== undefined && focusSeries() !== si() ? "true" : undefined}
+                >
+                  <For each={s.points}>
+                    {(p, pi) => {
+                      const on = () => active()?.si === si() && active()?.pi === pi()
+                      return (
+                        <circle
+                          class="ocui-chart-point ocui-chart-scatter-point"
+                          data-active={on() ? "true" : undefined}
+                          cx={sx(p.x)}
+                          cy={sy(p.y)}
+                          r={on() ? 5.2 : 3.4}
+                          fill={s.color}
+                        />
+                      )
+                    }}
+                  </For>
+                </g>
+              </Show>
+            )}
+          </For>
+        </svg>
+        <Show when={tip()}>{(t) => <Tooltip {...t()} w={W} h={SH} />}</Show>
+      </div>
+      <Show when={props.series.length > 1}>
+        <Legend items={props.series} hidden={hidden()} onToggle={toggle} onHover={setFocusSeries} />
+      </Show>
+    </>
+  )
+}
+
+// ── Histogram ──────────────────────────────────────────────────────
+
+interface Bin {
+  readonly from: number
+  readonly to: number
+  readonly count: number
+}
+
+function toNumbers(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return []
+  const out: number[] = []
+  for (const v of raw) {
+    const n = v && typeof v === "object" && !Array.isArray(v) ? toNum((v as Record<string, unknown>).value) : toNum(v)
+    if (n !== undefined) out.push(n)
+  }
+  return out
+}
+
+/** Equal-width bins. Without an explicit count, Sturges' rule picks one and the edges are rounded. */
+function computeBins(values: readonly number[], requested: number | undefined): Bin[] {
+  if (values.length === 0) return []
+  let min = Infinity
+  let max = -Infinity
+  for (const v of values) {
+    if (v < min) min = v
+    if (v > max) max = v
+  }
+  if (min === max) return [{ from: min - 0.5, to: max + 0.5, count: values.length }]
+  let start: number
+  let step: number
+  let count: number
+  if (requested !== undefined) {
+    count = clamp(Math.round(requested), 1, 100)
+    start = min
+    step = (max - min) / count
+  } else {
+    const sturges = Math.ceil(Math.log2(values.length) + 1)
+    step = niceStep(max - min, sturges)
+    start = Math.floor(min / step) * step
+    count = Math.max(1, Math.ceil((max - start) / step - 1e-9))
+    if (start + count * step < max) count += 1
+    count = Math.min(count, 100)
+  }
+  const counts = new Array<number>(count).fill(0)
+  for (const v of values) {
+    const i = clamp(Math.floor((v - start) / step + 1e-9), 0, count - 1)
+    counts[i] = (counts[i] ?? 0) + 1
+  }
+  return counts.map((c, i) => ({
+    from: Number((start + step * i).toPrecision(12)),
+    to: Number((start + step * (i + 1)).toPrecision(12)),
+    count: c,
+  }))
+}
+
+function HistogramChart(props: {
+  readonly values: readonly number[]
+  readonly bins?: number
+  readonly unit: string
+  readonly color: string
+}): JSX.Element {
+  const bins = createMemo(() => computeBins(props.values, props.bins))
+  const [active, setActive] = createSignal<number | undefined>()
+  const yAxis = createMemo(() => niceTicks(0, Math.max(1, ...bins().map((b) => b.count)), 4, 1))
+  const n = () => bins().length
+  const bw = () => PLOT_W / Math.max(1, n())
+  const binX = (i: number): number => PAD_L + bw() * i
+  const unitSuffix = props.unit ? ` ${props.unit}` : ""
+  const range = (b: Bin): string => `${tickLabel(b.from)}–${tickLabel(b.to)}${unitSuffix}`
+  const labelEvery = () => Math.max(1, Math.ceil((n() + 1) / 8))
+  let svgRef: SVGSVGElement | undefined
+
+  const onMove = (ev: PointerEvent): void => {
+    if (!svgRef || n() === 0) return
+    const { x } = viewBoxPoint(ev, svgRef, W, H)
+    setActive(x < PAD_L || x > W - PAD_R ? undefined : clamp(Math.floor((x - PAD_L) / bw()), 0, n() - 1))
+  }
+
+  const tip = createMemo(() => {
+    const i = active()
+    const b = i === undefined ? undefined : bins()[i]
+    if (i === undefined || !b) return undefined
+    return {
+      x: binX(i) + bw() / 2,
+      y: scaleY(b.count, yAxis().min, yAxis().max),
+      title: range(b),
+      rows: [
+        { color: props.color, label: "Count", value: exact(b.count) },
+        { color: "transparent", label: "Share", value: `${((b.count / Math.max(1, props.values.length)) * 100).toFixed(1)}%` },
+      ],
+    }
+  })
+
+  const first = () => bins()[0]
+  const last = () => bins()[n() - 1]
+
+  return (
+    <div class="ocui-chart-plot">
+      <svg
+        ref={svgRef}
+        class="ocui-chart-svg ocui-chart-histogram"
+        viewBox={`0 0 ${W} ${H}`}
+        tabindex="0"
+        role="img"
+        aria-label={`Histogram of ${props.values.length} values in ${n()} bins${first() && last() ? ` from ${tickLabel(first()?.from ?? 0)} to ${tickLabel(last()?.to ?? 0)}${unitSuffix}` : ""}. Use the arrow keys to read bins.`}
+        onPointerMove={onMove}
+        onPointerLeave={() => setActive(undefined)}
+        onBlur={() => setActive(undefined)}
+        onKeyDown={(ev) => stepKeys(n(), active, setActive)(ev)}
+      >
+        <YGrid min={yAxis().min} max={yAxis().max} ticks={yAxis().ticks} />
+        <For each={bins()}>
+          {(b, i) => {
+            const y = () => scaleY(b.count, yAxis().min, yAxis().max)
+            const gap = () => (bw() > 6 ? 1 : 0)
+            return (
+              <rect
+                class="ocui-chart-bar ocui-chart-hist-bar"
+                data-dim={active() !== undefined && active() !== i() ? "true" : undefined}
+                x={binX(i()) + gap() / 2}
+                y={y()}
+                width={Math.max(0.5, bw() - gap())}
+                height={Math.max(0, H - PAD_B - y())}
+                fill={props.color}
+                rx="1.5"
+              />
+            )
+          }}
+        </For>
+        <line class="ocui-chart-axis" x1={PAD_L} x2={W - PAD_R} y1={H - PAD_B} y2={H - PAD_B} />
+        <Index each={[...bins().map((b) => b.from), last()?.to ?? 0]}>
+          {(edge, i) => (
+            <Show when={i % labelEvery() === 0 || i === n()}>
+              <text
+                class="ocui-chart-x"
+                data-active={active() !== undefined && (i === active() || i === (active() ?? -2) + 1) ? "true" : undefined}
+                x={binX(i)}
+                y={H - 6}
+              >
+                {tickLabel(edge())}
+              </text>
+            </Show>
+          )}
+        </Index>
+      </svg>
+      <Show when={tip()}>{(t) => <Tooltip {...t()} w={W} h={H} />}</Show>
+    </div>
+  )
+}
+
+function truthy(v: unknown): boolean {
+  return v === true || v === "true" || v === 1
+}
+
 export function ChartBlock(props: {
   readonly data: Record<string, unknown>
   readonly rc?: RenderContext
 }): JSX.Element {
   const chartType = (sf(props.data, "chart_type") || sf(props.data, "type") || "bar").toLowerCase()
   const title = sf(props.data, "title")
+  const stacked = truthy(props.data.stacked)
   const labels = Array.isArray(props.data.labels) ? props.data.labels.map(String) : []
   const datasets = Array.isArray(props.data.datasets) ? (props.data.datasets as ChartDataset[]) : []
   const values = Array.isArray(props.data.values) ? (props.data.values as ChartValue[]) : []
@@ -574,6 +1107,41 @@ export function ChartBlock(props: {
           value: Number(resolvedDatasets[0]?.data[i] ?? 0),
         }))
 
+  const body = (): JSX.Element => {
+    if (chartType === "scatter") {
+      const series = toScatterSeries(props.data)
+      return series.length > 0 ? (
+        <ScatterChart series={series} xLabel={sf(props.data, "x_label")} yLabel={sf(props.data, "y_label")} />
+      ) : (
+        <div class="ocui-unknown">No points to plot</div>
+      )
+    }
+    if (chartType === "histogram") {
+      const nums = toNumbers(props.data.values ?? props.data.data)
+      const bins = toNum(props.data.bins)
+      return nums.length > 0 ? (
+        <HistogramChart
+          values={nums}
+          bins={bins !== undefined && bins >= 1 ? bins : undefined}
+          unit={sf(props.data, "unit")}
+          color={sf(props.data, "color") || chartColor(0)}
+        />
+      ) : (
+        <div class="ocui-unknown">No values to bin</div>
+      )
+    }
+    const hasSeries = resolvedLabels.length > 0 && resolvedDatasets.length > 0
+    if (chartType === "line" && hasSeries)
+      return <LineAreaChart labels={resolvedLabels} datasets={resolvedDatasets} area={false} />
+    if (chartType === "area" && hasSeries)
+      return <LineAreaChart labels={resolvedLabels} datasets={resolvedDatasets} area={true} stacked={stacked} />
+    if (chartType === "bar" && hasSeries)
+      return <BarChart labels={resolvedLabels} datasets={resolvedDatasets} stacked={stacked} />
+    if (chartType === "pie" && resolvedValues.length > 0) return <PieDonutChart values={resolvedValues} donut={false} />
+    if (chartType === "donut" && resolvedValues.length > 0) return <PieDonutChart values={resolvedValues} donut={true} />
+    return <div class="ocui-unknown">{`Unsupported or empty chart (${chartType})`}</div>
+  }
+
   return (
     <div class="ocui-chart">
       <Show when={title}>
@@ -581,19 +1149,7 @@ export function ChartBlock(props: {
           <InlineMd text={title} rc={props.rc} />
         </div>
       </Show>
-      {chartType === "line" && resolvedLabels.length > 0 && resolvedDatasets.length > 0 ? (
-        <LineAreaChart labels={resolvedLabels} datasets={resolvedDatasets} area={false} />
-      ) : chartType === "area" && resolvedLabels.length > 0 && resolvedDatasets.length > 0 ? (
-        <LineAreaChart labels={resolvedLabels} datasets={resolvedDatasets} area={true} />
-      ) : chartType === "bar" && resolvedLabels.length > 0 && resolvedDatasets.length > 0 ? (
-        <BarChart labels={resolvedLabels} datasets={resolvedDatasets} />
-      ) : chartType === "pie" && resolvedValues.length > 0 ? (
-        <PieDonutChart values={resolvedValues} donut={false} />
-      ) : chartType === "donut" && resolvedValues.length > 0 ? (
-        <PieDonutChart values={resolvedValues} donut={true} />
-      ) : (
-        <div class="ocui-unknown">{`Unsupported or empty chart (${chartType})`}</div>
-      )}
+      {body()}
     </div>
   )
 }

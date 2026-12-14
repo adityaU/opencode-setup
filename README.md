@@ -87,6 +87,63 @@ OpenCode Desktop ──► loads ./gui-experimental of each local plugin directl
 - **Shell color:** a `shell.create.before` hook sets `FORCE_COLOR`, `CLICOLOR`, `CARGO_TERM_COLOR`, `PY_COLORS`, `COLORTERM` and `TERM`. git and ls are deliberately left alone so piped output stays clean. A `tool.execute.after` hook strips ANSI codes from what the model reads and keeps the colored text (capped at 256k) in `metadata.ansiOutput`.
 - **Buttons:** `src/callbackText.ts` turns a button's `callback_id` and payload into a plain sentence. Desktop sends it with `composer.attach` + `composer.send`. Web types it into the composer and presses Enter.
 
+## Live data in widgets
+
+Use `data.source` on any widget to load its data directly from the proxy. The
+agent only writes the connection name, operation name and field mapping. For
+example, once `status/services` is configured:
+
+```ui
+{
+  "type": "table",
+  "data": {
+    "title": "Service status",
+    "columns": ["Service", "State"],
+    "source": { "connection": "status", "operation": "services", "refresh": 30 },
+    "bind": { "rows": { "$each": "$.services", "$map": ["$.name", "$.state"] } }
+  }
+}
+```
+
+1. Copy `config/ui-sources.example.json` to `~/.config/opencode/ui-sources.json`
+   (or set `OPENCODE_UI_SOURCES` to a different file in the proxy's environment).
+   Replace the example hosts and operations with your own. The proxy rereads the
+   file on request. The Desktop plugin also uses the local Web proxy for live data.
+2. Give each connection a `base_url` and one or more named `operations`. Use
+   `kind: "rest"` for a GET, `"graphql"` for a fixed query and its optional
+   `variables`, or `"grpc"` for a unary read method and its optional JSON
+   `request`. gRPC uses local `proto_files`/`import_paths` or server reflection
+   when `proto_files` is omitted. Configure only read-only operations on an API
+   you trust to return data suitable for everyone who can access this proxy.
+3. Keep credentials outside chat and Git. `auth` can be `none`, `bearer`
+   (`token`), `basic` (`username`, `password`), `header` or `query` (`name`,
+   `value`), `cookie` (`value`), or `oauth2_client_credentials` (`token_url`,
+   `client_id`, `client_secret`, optionally `scope` and `audience`). A secret
+   value can reference `{"env":"VAR"}`, `{"file":"~/path"}` or
+   `{"keychain":{"service":"name","account":"name"}}` on macOS. Start the proxy
+   with access to those credentials. Use HTTPS for authenticated remote APIs.
+4. Agents call `ui_sources_list` and `ui_sources_describe`. The latter uses a
+   configured OpenAPI/Swagger response schema, protobuf descriptors, or
+   infers the shape from the selected operation. It does not return record
+   values. GraphQL's `data` envelope is removed before binding.
+
+Response formats: JSON, NDJSON, CSV, TSV, XML, YAML, Prometheus/OpenMetrics and
+plain text. MIME type selects the parser; set the REST operation's `format` to
+override it. The model can't set destination URLs, request methods, GraphQL
+documents, protobuf methods, or auth. The proxy doesn't follow redirects.
+
+`bind` merges fields into the normal widget `data`. `$` names the current value
+and `$$` names the whole response. Use dotted keys, bracket indexes or `[*]`
+for lists. Templates support `$each`/`$map` with optional `$filter`, `$sort`,
+`$limit`; `$count`, `$sum`, `$avg`, `$min`, `$max`, `$group`; `$keys`, `$values`,
+`$entries`, `$first`, `$last`, `$join`; `$if`, `$text`, `$fmt`, and `$literal`.
+Omit `refresh` for a manual refresh; automatic refresh runs while the widget is
+visible and can be paused.
+
+Generic standalone widgets include gauge, sparkline, heatmap, Sankey, Gantt, JSON,
+logs, comparison, Kanban, countdown, command, slider, checklist, rating,
+date/time and wizard. Charts also support scatter, histogram and stacking.
+
 ## Development
 
 ```bash

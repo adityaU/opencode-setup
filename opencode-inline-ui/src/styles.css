@@ -2020,7 +2020,8 @@ button.ocui-tag:hover {
   display: none;
 }
 
-.ocui-stream {
+.ocui-stream,
+.ocui-live {
   --ocui-skel-base: color-mix(in srgb, var(--ocui-text) 7%, transparent);
   --ocui-skel-strong: color-mix(in srgb, var(--ocui-text) 12%, transparent);
   --ocui-skel-sheen: color-mix(in srgb, var(--ocui-text) 9%, transparent);
@@ -2206,9 +2207,18 @@ button.ocui-tag:hover {
 
 /* A block whose message ended before its closing fence: what arrived, then this note. */
 .ocui-stream-cut {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   padding: 2px 2px 0;
   font-size: 12px;
   color: var(--ocui-text-muted);
+}
+
+.ocui-stream-cut-btn {
+  margin-inline-start: auto;
+  flex-shrink: 0;
 }
 
 /* ── Widget controls: toolbars, copy, filter, sort, show more ──────────── */
@@ -2559,4 +2569,131 @@ button.ocui-tag:hover {
   .ocui-chart-point {
     transition: none;
   }
+}
+
+/* ── Live data widgets ─────────────────────────────────────────────────── */
+
+.ocui-live {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ocui-live-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 22px;
+  padding: 0 2px;
+  font-size: 11px;
+  color: var(--ocui-text-faint);
+}
+
+.ocui-live-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--ocui-success);
+}
+
+.ocui-live[data-state="loading"] .ocui-live-dot {
+  background: var(--ocui-info);
+  animation: ocui-live-pulse 1.2s ease-in-out infinite;
+}
+
+.ocui-live[data-state="error"] .ocui-live-dot {
+  background: var(--ocui-danger);
+}
+
+.ocui-live-source {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ocui-text-muted);
+}
+
+.ocui-live-age {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ocui-live-stale {
+  color: var(--ocui-danger);
+  white-space: nowrap;
+}
+
+.ocui-live-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.ocui-live-actions .ocui-tool-btn {
+  height: 22px;
+  font-size: 11px;
+}
+
+.ocui-live-refresh-icon[data-spinning="true"] {
+  animation: ocui-live-spin 0.9s linear infinite;
+}
+
+.ocui-live-error,
+.ocui-live-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--ocui-border);
+  border-radius: 8px;
+  background: var(--ocui-bg);
+  font-size: 12.5px;
+  color: var(--ocui-text);
+}
+
+.ocui-live-error {
+  border-color: var(--ocui-danger-border);
+  background: var(--ocui-danger-bg);
+}
+
+.ocui-live-confirm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ocui-live-confirm-text code {
+  font-family: var(--ocui-mono);
+  font-size: 11.5px;
+  color: var(--ocui-text-muted);
+  overflow-wrap: anywhere;
+}
+
+@keyframes ocui-live-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes ocui-live-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ocui-live[data-state="loading"] .ocui-live-dot,
+  .ocui-live-refresh-icon[data-spinning="true"] {
+    animation: none;
+  }
+}
+
+[data-motion="reduce"] .ocui-live[data-state="loading"] .ocui-live-dot,
+[data-motion="reduce"] .ocui-live-refresh-icon[data-spinning="true"] {
+  animation: none;
 }

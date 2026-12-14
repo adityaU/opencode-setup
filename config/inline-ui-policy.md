@@ -66,5 +66,6 @@ Use a grouped envelope **only when widgets must be laid out together** (e.g. `gr
 - **toggle**: `{ label, checked?: boolean, callback_id, description? }`
 - **tag-group**: `{ callback_id?, tags: [{ label, variant?, selected? }] }`
 - **link**: `{ url, label?, description? }` | **image**: `{ url, alt?, caption? }` | **pdf** / **video** / **audio**: `{ url, title? }` | **avatar**: `{ name?, initials?, src?, size?: "sm"|"md"|"lg" }`
+- **more widgets & live data**: `gauge`, `sparkline`, `heatmap`, `sankey`, `gantt`, `json`, `log`, `comparison`, `kanban`, `countdown`, `command`, `slider`, `checklist`, `rating`, `datetime`, `wizard` (plus `chart` `scatter`/`histogram`/`stacked: true`, `diff` `view: "split"`, and live API `data.source`/`data.bind` via `ui_sources_list` & `ui_sources_describe`).
 
-Load the `inline-ui` skill if you need full field aliases or detailed examples.
+Load the `inline-ui` skill for full field schemas, aliases, or live-binding examples.

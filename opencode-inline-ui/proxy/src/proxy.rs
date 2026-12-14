@@ -480,6 +480,9 @@ pub async fn handle_request(
     config: Arc<ProxyConfig>,
     is_loopback: bool,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    if matches!(req.uri().path(), "/_inline-ui/source/list" | "/_inline-ui/source/fetch" | "/_inline-ui/source/describe") {
+        return Ok(handle_source_request(req, &config, is_loopback).await);
+    }
     if req.uri().path() == "/_inline-ui/preview" {
         return Ok(handle_preview_request(&req, &config, is_loopback).await);
     }
@@ -571,6 +574,62 @@ pub async fn handle_request(
     let (mut parts, body) = upstream_res.into_parts();
     rewrite_response_headers(&mut parts.headers, client_origin, &config.upstream_origin);
     Ok(Response::from_parts(parts, body.boxed()))
+}
+
+async fn handle_source_request(req: Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    use crate::sources;
+    use http_body_util::Limited;
+
+    let origin = req.headers().get(ORIGIN);
+    let desktop = origin.is_some_and(|value| value == "oc://renderer");
+    let same_origin = origin.and_then(|value| value.to_str().ok()).is_some_and(|origin| {
+        let authority = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+        authority.is_some_and(|authority| req.headers().get(HOST).is_some_and(|host| host == authority))
+    });
+    if origin.is_some() && !same_origin && !(desktop && is_loopback) {
+        return plain_response(StatusCode::FORBIDDEN, "Invalid live widget origin.");
+    }
+    let response = |status, value: serde_json::Value| {
+        let mut res = Response::new(full_body(Bytes::from(value.to_string())));
+        *res.status_mut() = status;
+        let headers = res.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if desktop {
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("oc://renderer"));
+            headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+            headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, Authorization, X-OpenCode-Widget"));
+        }
+        res
+    };
+    if req.method() == Method::OPTIONS {
+        return response(StatusCode::OK, serde_json::Value::Null);
+    }
+    let marked = req.headers().get("x-opencode-widget").is_some_and(|value| value == "1");
+    let local = is_loopback && is_trusted_local_request(&req);
+    if !marked || (!local && !verify_upstream_auth(&req, config).await) {
+        return response(StatusCode::UNAUTHORIZED, serde_json::json!({"error": "Live widget access requires OpenCode authentication."}));
+    }
+    let list = req.uri().path().ends_with("/list");
+    let describe = req.uri().path().ends_with("/describe");
+    let result = if list && req.method() == Method::GET {
+        sources::list().await
+    } else if !list && req.method() == Method::POST {
+        if req.headers().get(CONTENT_TYPE).is_none_or(|value| value != "application/json") {
+            return response(StatusCode::UNSUPPORTED_MEDIA_TYPE, serde_json::json!({"error": "Expected application/json."}));
+        }
+        match Limited::new(req.into_body(), 4096).collect().await
+            .ok().and_then(|body| serde_json::from_slice(&body.to_bytes()).ok()) {
+            Some(selection) => sources::execute(selection, describe).await,
+            None => Err("Expected a connection and operation name."),
+        }
+    } else {
+        return response(StatusCode::METHOD_NOT_ALLOWED, serde_json::json!({"error": "Unsupported method."}));
+    };
+    match result {
+        Ok(value) => response(StatusCode::OK, value),
+        Err(error) => response(StatusCode::BAD_REQUEST, serde_json::json!({"error": error})),
+    }
 }
 
 #[cfg(test)]

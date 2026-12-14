@@ -6,6 +6,31 @@ const PLUGIN_ID = "opencode-inline-ui"
 
 const POLICY_MARKER = "INLINE_UI_FIRST_POLICY"
 
+const EXTRA_WIDGETS = `
+## Additional widgets and live API data
+
+- **gauge**: { label?, value, min?, max?, unit?, thresholds?: [{ value, level }], description? }
+- **sparkline**: { label, value?, data: number[], labels?, unit?, trend?, description? }
+- **heatmap**: { title?, x_labels, y_labels, values: number[][], unit?, color? }
+- **sankey**: { title?, links: [{ source, target, value }], unit? }
+- **gantt**: { title?, tasks: [{ label, start, end, group?, status? }] }
+- **chart** also supports stacked bar/area with stacked: true, histogram with numeric values and optional bins/unit, and scatter with datasets containing points [{ x, y, label? }].
+- **json**: { title?, data?, content?, expanded_depth? }
+- **log**: { title?, lines?: [{ time?, level?, source?, message }], content? }
+- **comparison**: { title?, options: [{ name, badge?, summary? }], criteria: [{ label, values, better? }], recommended?, callback_id? }
+- **kanban**: { title?, columns: [{ title, cards: [{ title, description?, tags? }] }], callback_id? }
+- **countdown**: { label, target?: ISO datetime, seconds?, done_text? }
+- **command**: { command, label?, description?, language?, callback_id?, run_label? }. Sends a chat message on click.
+- **slider**: { label, min?, max?, step?, value?, unit?, marks?, callback_id, submit_label? }
+- **checklist**: { title?, items: [{ label, checked?, description? }], callback_id, submit_label? }
+- **rating**: { label, max?, value?, style?: "stars"|"thumbs", callback_id }
+- **datetime**: { label, mode?: "date"|"time"|"datetime"|"range", min?, max?, value?, end_value?, callback_id, submit_label? }
+- **wizard**: { title?, steps: [{ title, description?, fields }], callback_id, submit_label? }
+- **form** and wizard fields also support date, time, datetime, range, radio and required. **diff** accepts view: "split".
+
+Any widget can have data.source: { connection, operation, refresh? } and data.bind: a JSON field template. Call ui_sources_list, then ui_sources_describe with connection and operation to learn the structure. Never put credentials or URLs in source. Example: {"type":"table","data":{"columns":["Name","State"],"source":{"connection":"status","operation":"services","refresh":30},"bind":{"rows":{"$each":"$.services","$map":["$.name","$.state"]}}}}. $ is the current object, $$ is the whole response; paths support array indexes and [*]. Without bind, object fields are merged directly. See the plugin README for binding examples.
+`
+
 const SKILL_CONTENT = `---
 name: inline-ui
 description: Render rich inline UI widgets in OpenCode (Desktop & Web) using fenced \`\`\`ui JSON blocks (compatible with opman's A2UI schema). Default response format; minimize normal markdown.
@@ -144,7 +169,44 @@ export default Plugin.define({
           "Render rich opman-compatible inline UI widgets (alerts, callouts, cards, tables, charts, timelines, forms, buttons, etc.) in OpenCode Desktop & Web using ```ui JSON blocks.",
         autoinvoke: false,
         path: skillPath as any,
-        content: SKILL_CONTENT,
+        content: `${SKILL_CONTENT}\n${EXTRA_WIDGETS}`,
+      })
+    })
+
+    const sourceProxy = "http://127.0.0.1:4096/_inline-ui/source"
+    const inspectSource = async (operation: "list" | "describe", signal: AbortSignal, input?: unknown) => {
+      try {
+        const response = await fetch(`${sourceProxy}/${operation}`, {
+          method: input === undefined ? "GET" : "POST",
+          headers: { "X-OpenCode-Widget": "1", "Content-Type": "application/json" },
+          body: input === undefined ? undefined : JSON.stringify(input),
+          signal,
+          redirect: "error",
+        })
+        const text = await response.text()
+        return { content: text.length > 48_000 ? "Source schema is too large to show in chat." : text }
+      } catch (error) {
+        if (signal.aborted) throw error
+        return { content: "Start the OpenCode widget proxy to inspect live connections." }
+      }
+    }
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "ui_sources_list",
+        description: "List locally configured live widget connections and named read operations. No credentials or API data are returned.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: (_, { signal }) => inspectSource("list", signal),
+      })
+      editor.add({
+        name: "ui_sources_describe",
+        description: "Inspect the output schema of a configured live widget operation. Use it to write data.bind without copying the result into chat.",
+        input: {
+          type: "object",
+          properties: { connection: { type: "string" }, operation: { type: "string" } },
+          required: ["connection", "operation"],
+          additionalProperties: false,
+        },
+        execute: (input, { signal }) => inspectSource("describe", signal, input),
       })
     })
 

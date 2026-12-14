@@ -42,8 +42,12 @@ import {
   VideoBlock,
 } from "./blocksInteractive.js"
 import { ChartBlock } from "./charts.js"
+import { GaugeBlock, SparklineBlock, HeatmapBlock, SankeyBlock, GanttBlock } from "./chartsExtra.js"
+import { LiveBlock } from "./liveBlock.js"
 import { InlineMd } from "./markdown.js"
 import type { RenderContext, UIBlock, UIPayload } from "./types.js"
+import { ChecklistBlock, DateTimeBlock, RatingBlock, SliderBlock, WizardBlock } from "./widgetsInputs.js"
+import { CommandBlock, ComparisonBlock, CountdownBlock, JsonBlock, KanbanBlock, LogBlock } from "./widgetsStructured.js"
 
 const MAX_DEPTH = 12
 
@@ -51,17 +55,18 @@ function BlockList(props: {
   readonly blocks: readonly UIBlock[]
   readonly rc: RenderContext
   readonly depth: number
+  readonly allowLive?: boolean
 }): JSX.Element {
   if (props.depth > MAX_DEPTH || !props.blocks.length) return <></>
 
-  const renderChildren = (kids: readonly UIBlock[]): JSX.Element => (
-    <BlockList blocks={kids} rc={props.rc} depth={props.depth + 1} />
+  const renderChildren = (kids: readonly UIBlock[], allowLive = props.allowLive): JSX.Element => (
+    <BlockList blocks={kids} rc={props.rc} depth={props.depth + 1} allowLive={allowLive} />
   )
 
   return (
     <div class="ocui-blocks">
       <For each={props.blocks}>
-        {(block) => <SingleBlock block={block} rc={props.rc} renderChildren={renderChildren} />}
+        {(block) => <SingleBlock block={block} rc={props.rc} renderChildren={renderChildren} allowLive={props.allowLive} />}
       </For>
     </div>
   )
@@ -70,9 +75,21 @@ function BlockList(props: {
 function SingleBlock(props: {
   readonly block: UIBlock
   readonly rc: RenderContext
-  readonly renderChildren: (kids: readonly UIBlock[]) => JSX.Element
+  readonly renderChildren: (kids: readonly UIBlock[], allowLive?: boolean) => JSX.Element
+  readonly allowLive?: boolean
 }): JSX.Element {
   const { type, data } = props.block
+  // Any widget can read its data from a live API instead of carrying it inline.
+  if (props.allowLive !== false && typeof data.source === "object" && data.source !== null && "connection" in data.source) {
+    return (
+      <LiveBlock
+        block={props.block}
+        renderBlock={(bound) => (
+          <SingleBlock block={bound} rc={props.rc} allowLive={false} renderChildren={(kids) => props.renderChildren(kids, false)} />
+        )}
+      />
+    )
+  }
   switch (type) {
     case "card":
       return <CardBlock data={data} rc={props.rc} renderChildren={props.renderChildren} />
@@ -124,6 +141,38 @@ function SingleBlock(props: {
       return <MermaidBlock data={data} rc={props.rc} />
     case "chart":
       return <ChartBlock data={data} rc={props.rc} />
+    case "gauge":
+      return <GaugeBlock data={data} rc={props.rc} />
+    case "sparkline":
+      return <SparklineBlock data={data} rc={props.rc} />
+    case "heatmap":
+      return <HeatmapBlock data={data} rc={props.rc} />
+    case "sankey":
+      return <SankeyBlock data={data} rc={props.rc} />
+    case "gantt":
+      return <GanttBlock data={data} rc={props.rc} />
+    case "json":
+      return <JsonBlock data={data} rc={props.rc} />
+    case "log":
+      return <LogBlock data={data} rc={props.rc} />
+    case "comparison":
+      return <ComparisonBlock data={data} rc={props.rc} />
+    case "kanban":
+      return <KanbanBlock data={data} rc={props.rc} />
+    case "countdown":
+      return <CountdownBlock data={data} rc={props.rc} />
+    case "command":
+      return <CommandBlock data={data} rc={props.rc} />
+    case "slider":
+      return <SliderBlock data={data} rc={props.rc} />
+    case "checklist":
+      return <ChecklistBlock data={data} rc={props.rc} />
+    case "rating":
+      return <RatingBlock data={data} rc={props.rc} />
+    case "datetime":
+      return <DateTimeBlock data={data} rc={props.rc} />
+    case "wizard":
+      return <WizardBlock data={data} rc={props.rc} />
     case "grid":
       return <GridBlock data={data} renderChildren={props.renderChildren} />
     case "flex":
@@ -171,6 +220,22 @@ const SELF_FRAMED_TYPES = new Set([
   "code",
   "mermaid",
   "chart",
+  "gauge",
+  "sparkline",
+  "heatmap",
+  "sankey",
+  "gantt",
+  "json",
+  "log",
+  "comparison",
+  "kanban",
+  "countdown",
+  "command",
+  "slider",
+  "checklist",
+  "rating",
+  "datetime",
+  "wizard",
   "file-tree",
   "file_tree",
   "form",
@@ -201,8 +266,8 @@ export function isSelfFramedType(type: string): boolean {
 
 /** One top-level widget, rendered exactly as `InlineUIRenderer` renders it inside its block list. */
 export function UIBlockView(props: { readonly block: UIBlock; readonly rc: RenderContext }): JSX.Element {
-  const renderChildren = (kids: readonly UIBlock[]): JSX.Element => (
-    <BlockList blocks={kids} rc={props.rc} depth={1} />
+  const renderChildren = (kids: readonly UIBlock[], allowLive?: boolean): JSX.Element => (
+    <BlockList blocks={kids} rc={props.rc} depth={1} allowLive={allowLive} />
   )
   return <SingleBlock block={props.block} rc={props.rc} renderChildren={renderChildren} />
 }

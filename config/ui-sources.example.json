@@ -1,0 +1,46 @@
+{
+  "connections": {
+    "example_rest": {
+      "base_url": "https://api.example.com",
+      "description": "Example service status API",
+      "auth": { "type": "bearer", "token": { "env": "STATUS_API_TOKEN" } },
+      "openapi": "/openapi.json",
+      "operations": {
+        "services": { "kind": "rest", "path": "/v1/services", "format": "json" },
+        "metrics": { "kind": "rest", "path": "/metrics", "format": "prometheus" }
+      }
+    },
+    "example_graphql": {
+      "base_url": "https://graphql.example.com",
+      "auth": {
+        "type": "oauth2_client_credentials",
+        "token_url": "https://login.example.com/token",
+        "client_id": "example-client",
+        "client_secret": { "keychain": { "service": "example-graphql", "account": "example-client" } },
+        "scope": "read:status"
+      },
+      "operations": {
+        "projects": {
+          "kind": "graphql",
+          "path": "/graphql",
+          "query": "query Projects($limit: Int!) { projects(first: $limit) { name status } }",
+          "variables": { "limit": 20 }
+        }
+      }
+    },
+    "example_grpc": {
+      "base_url": "https://rpc.example.com",
+      "auth": { "type": "header", "name": "x-api-key", "value": { "file": "~/.config/opencode/example-rpc-key" } },
+      "operations": {
+        "status": {
+          "kind": "grpc",
+          "service": "example.status.v1.StatusService",
+          "method": "GetStatus",
+          "proto_files": ["~/.config/opencode/protos/status.proto"],
+          "import_paths": ["~/.config/opencode/protos"],
+          "request": {}
+        }
+      }
+    }
+  }
+}

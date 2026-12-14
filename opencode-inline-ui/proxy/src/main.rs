@@ -4,6 +4,7 @@ mod config;
 mod mesh;
 mod preview;
 mod proxy;
+mod sources;
 
 use std::process::ExitCode;
 use std::sync::Arc;

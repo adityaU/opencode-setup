@@ -3,6 +3,7 @@ import { FileLink } from "./fileLinks.js"
 import { AutoMd, InlineMd } from "./markdown.js"
 import { avatarHue, isSafeUrl, sf, sfOr, type RenderContext } from "./types.js"
 import { CopyButton } from "./widgetControls.js"
+import { SplitDiffView } from "./widgetsStructured.js"
 
 function trendInfo(trend: string): { readonly dir: "up" | "down" | "flat"; readonly text: string } | undefined {
   if (!trend) return undefined
@@ -280,6 +281,7 @@ export function DiffBlock(props: {
   const adds = lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length
   const dels = lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).length
   const [expanded, setExpanded] = createSignal(false)
+  const [split, setSplit] = createSignal(props.data.view === "split")
   const long = lines.length > DIFF_COLLAPSE_AT
   const shown = () => (long && !expanded() ? lines.slice(0, DIFF_PREVIEW_LINES) : lines)
 
@@ -296,8 +298,12 @@ export function DiffBlock(props: {
             <span class="ocui-delta-add">{`+${adds}`}</span> <span class="ocui-delta-del">{`−${dels}`}</span>
           </span>
           <CopyButton text={() => text} title="Copy diff" class="ocui-reveal" />
+          <button type="button" class="ocui-tool-btn" aria-pressed={split()} onClick={() => setSplit((value) => !value)}>
+            Split view
+          </button>
         </div>
       </div>
+      <Show when={!split()} fallback={<SplitDiffView lines={shown()} />}>
       <pre class="ocui-diff-pre">
         <For each={shown()}>
           {(line, i) => {
@@ -317,6 +323,7 @@ export function DiffBlock(props: {
           }}
         </For>
       </pre>
+      </Show>
       <Show when={long}>
         <button type="button" class="ocui-show-more" onClick={() => setExpanded((v) => !v)}>
           {expanded() ? "Show less" : `Show all ${lines.length} lines`}

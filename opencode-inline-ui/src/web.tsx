@@ -1,5 +1,6 @@
 import { render } from "solid-js/web"
 import "./styles.css"
+import "./widgetsExtra.css"
 import "./web.css"
 import "./toolCards.css"
 import "./filePreview.css"

@@ -21,3 +21,4 @@ target/
 .env
 *.env
 service.json
+ui-sources.json

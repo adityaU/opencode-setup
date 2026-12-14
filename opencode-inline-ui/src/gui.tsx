@@ -8,6 +8,7 @@ import {
 } from "@opencode/plugin/gui"
 import { createEffect, onCleanup } from "solid-js"
 import css from "./styles.css?inline"
+import widgetCss from "./widgetsExtra.css?inline"
 import toolCss from "./toolCards.css?inline"
 import filePreviewCss from "./filePreview.css?inline"
 import usagePanelCss from "./usagePanel.css?inline"
@@ -172,7 +173,7 @@ function sendCallback(ctx: Context, callbackId: string, payload: unknown, label?
 export default Plugin.define({
   setup(ctx) {
     // Combine inline-UI, tool-card, and universal file-preview CSS into one Style contribution
-    ctx.add(Style, `${css}\n${toolCss}\n${filePreviewCss}\n${usagePanelCss}`)
+    ctx.add(Style, `${css}\n${toolCss}\n${filePreviewCss}\n${usagePanelCss}\n${widgetCss}`)
 
     // Also tap loopback HTTP fetches in Electron renderer as a secondary live data path
     installWebFetchTap()

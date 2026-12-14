@@ -318,7 +318,13 @@ function sendWebCallback(callbackId: string, payload: unknown, label?: string): 
   const selection = window.getSelection()
   selection?.selectAllChildren(editor)
   selection?.collapseToEnd()
-  document.execCommand("insertText", false, hasDraft ? `\n${message}` : message)
+  // Insert line by line: the composer turns a "\n" inside insertText into a paragraph and then joins
+  // the first two lines when it serialises, so "A\nB" would arrive as "AB".
+  const lines = (hasDraft ? `\n${message}` : message).split("\n")
+  lines.forEach((line, i) => {
+    if (i > 0) document.execCommand("insertLineBreak")
+    if (line) document.execCommand("insertText", false, line)
+  })
   if (hasDraft) {
     showWebToast("Added to your draft", "Send it when you're ready.")
     return false

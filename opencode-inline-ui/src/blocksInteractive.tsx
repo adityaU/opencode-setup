@@ -1,10 +1,46 @@
 import { For, Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import type { ChildRenderFn } from "./blocksCore.js"
+import type { FormReply } from "./callbackText.js"
 import { InlineMd } from "./markdown.js"
 import { childBlocks, isSafeUrl, isWebUrl, sf, sfOr, type RenderContext } from "./types.js"
+import { FieldControl, SendButton, focusFirstInvalid, initialValues, nextInputUid, parseFields, replyEntries, validateFields } from "./widgetsInputs.js"
 
 // ── Layout: Grid & Flex ───────────────────────────────────────────
+
+const WIDE_GRID_TYPES = new Set([
+  "gantt",
+  "kanban",
+  "comparison",
+  "diff",
+  "log",
+  "sankey",
+  "heatmap",
+  "table",
+  "wizard",
+  "json",
+  "terminal",
+  "code",
+  "mermaid",
+])
+
+const MEDIUM_GRID_TYPES = new Set([
+  "chart",
+  "form",
+  "datetime",
+  "checklist",
+  "slider",
+  "command",
+  "tabs",
+  "card",
+  "kv",
+])
+
+function defaultGridMinWidth(kids: readonly { readonly type: string }[]): string {
+  if (kids.some((k) => WIDE_GRID_TYPES.has(k.type))) return "340px"
+  if (kids.some((k) => MEDIUM_GRID_TYPES.has(k.type))) return "260px"
+  return "190px"
+}
 
 export function GridBlock(props: {
   readonly data: Record<string, unknown>
@@ -14,7 +50,11 @@ export function GridBlock(props: {
   const gap = sf(props.data, "gap") || "10px"
   const minW = sf(props.data, "min_col_width")
   const kids = childBlocks(props.data)
-  const template = minW ? `repeat(auto-fit, minmax(${minW}, 1fr))` : `repeat(${cols}, minmax(0, 1fr))`
+  const template = minW
+    ? `repeat(auto-fit, minmax(min(100%, ${minW}), 1fr))`
+    : cols === 1
+      ? "minmax(0, 1fr)"
+      : `repeat(auto-fit, minmax(min(100%, max(${defaultGridMinWidth(kids)}, calc((100% - ${cols - 1} * ${gap} - 1px) / ${cols}))), 1fr))`
 
   return (
     <div class="ocui-grid" style={{ "grid-template-columns": template, gap }}>
@@ -212,129 +252,53 @@ export function ButtonBlock(props: {
   )
 }
 
-interface FormFieldDef {
-  readonly name: string
-  readonly label?: string
-  readonly type?: string
-  readonly placeholder?: string
-  readonly default?: string | boolean
-  readonly options?: readonly (string | { readonly value: string; readonly label?: string })[]
-}
-
 export function FormBlock(props: {
   readonly data: Record<string, unknown>
   readonly rc: RenderContext
 }): JSX.Element {
   const cbId = sf(props.data, "callback_id")
   const submitLabel = sf(props.data, "submit_label") || "Submit"
-  const fields = Array.isArray(props.data.fields) ? (props.data.fields as FormFieldDef[]) : []
-
-  const initial: Record<string, string | boolean> = {}
-  for (const f of fields) {
-    if (f.name) {
-      initial[f.name] = f.type === "checkbox" ? Boolean(f.default) : String(f.default ?? "")
-    }
-  }
-
-  const [values, setValues] = createSignal<Record<string, string | boolean>>(initial)
+  const fields = parseFields(props.data.fields)
+  const uid = nextInputUid("form")
+  const [values, setValues] = createSignal(initialValues(fields))
   const [submitted, setSubmitted] = createSignal(false)
-
-  const setField = (name: string, val: string | boolean) => {
-    setValues((prev) => ({ ...prev, [name]: val }))
-  }
+  const [attempted, setAttempted] = createSignal(false)
+  const errors = () => attempted() ? validateFields(fields, values()) : {}
+  let form: HTMLFormElement | undefined
 
   const handleSubmit = (ev: Event) => {
     ev.preventDefault()
     if (!cbId || submitted()) return
+    setAttempted(true)
+    if (Object.keys(errors()).length) {
+      focusFirstInvalid(form)
+      return
+    }
     setSubmitted(true)
-    props.rc.onCallback(cbId, values(), submitLabel)
+    const title = sf(props.data, "title") || undefined
+    const reply: FormReply = {
+      kind: "form",
+      title,
+      entries: replyEntries(fields, values()),
+    }
+    props.rc.onCallback(cbId, reply, title || submitLabel)
   }
 
   return (
-    <form class="ocui-form" onSubmit={handleSubmit}>
+    <form ref={form} class="ocui-form" novalidate onSubmit={handleSubmit}>
+      <Show when={sf(props.data, "title")}>
+        {(title) => <div class="ocui-section-title"><InlineMd text={title()} rc={props.rc} /></div>}
+      </Show>
       <For each={fields}>
-        {(field) => {
-          const ftype = (field.type || "text").toLowerCase()
-          const fieldLabel = field.label || field.name
-          const currentVal = () => values()[field.name]
-
-          return (
-            <div class="ocui-form-field">
-              <Show when={ftype !== "checkbox" && fieldLabel}>
-                <label class="ocui-form-label">{fieldLabel}</label>
-              </Show>
-              {ftype === "textarea" ? (
-                <textarea
-                  class="ocui-form-input"
-                  name={field.name}
-                  placeholder={field.placeholder ?? ""}
-                  value={String(currentVal() ?? "")}
-                  disabled={submitted()}
-                  onInput={(e) => setField(field.name, e.currentTarget.value)}
-                />
-              ) : ftype === "select" && Array.isArray(field.options) ? (
-                <select
-                  class="ocui-form-input"
-                  name={field.name}
-                  value={String(currentVal() ?? "")}
-                  disabled={submitted()}
-                  onChange={(e) => setField(field.name, e.currentTarget.value)}
-                >
-                  <For each={field.options}>
-                    {(opt) => {
-                      const val = typeof opt === "string" ? opt : opt.value
-                      const lbl = typeof opt === "string" ? opt : opt.label ?? opt.value
-                      return <option value={val}>{lbl}</option>
-                    }}
-                  </For>
-                </select>
-              ) : ftype === "checkbox" ? (
-                <label class="ocui-form-check">
-                  <input
-                    type="checkbox"
-                    name={field.name}
-                    checked={Boolean(currentVal())}
-                    disabled={submitted()}
-                    onChange={(e) => setField(field.name, e.currentTarget.checked)}
-                  />
-                  <span>{fieldLabel}</span>
-                </label>
-              ) : (
-                <input
-                  class="ocui-form-input"
-                  type={ftype}
-                  name={field.name}
-                  placeholder={field.placeholder ?? ""}
-                  value={String(currentVal() ?? "")}
-                  disabled={submitted()}
-                  onInput={(e) => setField(field.name, e.currentTarget.value)}
-                />
-              )}
-            </div>
-          )
-        }}
+        {(field) => (
+          <FieldControl
+            field={field} uid={uid} value={values()[field.key]} error={errors()[field.key]}
+            disabled={submitted()} onChange={(value) => setValues((prev) => ({ ...prev, [field.key]: value }))}
+          />
+        )}
       </For>
       <div class="ocui-btn-row">
-        <props.rc.ctx.ui.Button type="submit" size="small" variant="contrast" disabled={submitted() || !cbId}>
-          <Show when={submitted()}>
-            <svg
-              class="ocui-btn-sent-icon"
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              role="img"
-              aria-label="Sent"
-            >
-              <path d="M5 12.5l4.5 4.5L19 7.5" />
-            </svg>
-          </Show>
-          {submitLabel}
-        </props.rc.ctx.ui.Button>
+        <SendButton type="submit" rc={props.rc} label={submitLabel} sent={submitted()} disabled={!cbId} />
       </div>
     </form>
   )
