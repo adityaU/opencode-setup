@@ -49,12 +49,28 @@ header[data-slot="titlebar-v2"] > div:has(> [data-oc-quota-bar-mount]) > [data-s
   min-width: 0;
 }
 
-@media (pointer: coarse) {
-  header[data-slot="titlebar-v2"] [data-oc-quota-bar-mount] .oc-qb-trigger {
-    height: 36px;
-    padding: 0 10px;
-    font-size: 13px;
-  }
+.oc-qb-compact-icon {
+  display: none;
+  width: 20px;
+  height: 20px;
+}
+
+/* In the phone title bar the button is just a gauge, coloured by the lowest remaining quota. */
+header[data-slot="titlebar-v2"] [data-oc-quota-bar-mount] .oc-qb-dot,
+header[data-slot="titlebar-v2"] [data-oc-quota-bar-mount] .oc-qb-compact-label {
+  display: none;
+}
+
+header[data-slot="titlebar-v2"] [data-oc-quota-bar-mount] .oc-qb-compact-icon {
+  display: block;
+}
+
+header[data-slot="titlebar-v2"] [data-oc-quota-bar-mount] .oc-qb-trigger {
+  justify-content: center;
+  width: 44px;
+  height: 40px;
+  padding: 0;
+  border-radius: 10px;
 }
 
 .oc-qb-chip {

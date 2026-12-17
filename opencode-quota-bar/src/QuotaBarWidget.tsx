@@ -191,7 +191,22 @@ export function QuotaBarWidget(props: QuotaBarWidgetProps) {
             fallback={
               <>
                 <span class={`oc-qb-dot oc-qb-dot--${worstHealth()}`} />
-                <span>Quota</span>
+                <span class="oc-qb-compact-label">Quota</span>
+                {/* Shown instead of the dot and label where space is tight (the phone title bar). */}
+                <svg
+                  class={`oc-qb-compact-icon oc-qb-health--${worstHealth()}`}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4.5 17a8.5 8.5 0 1 1 15 0" />
+                  <path d="m12 13 3.5-4" />
+                  <circle cx="12" cy="13" r="1.2" fill="currentColor" stroke="none" />
+                </svg>
               </>
             }
           >
