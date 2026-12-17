@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web"
 import type { ChildRenderFn } from "./blocksCore.js"
 import type { FormReply } from "./callbackText.js"
 import { InlineMd } from "./markdown.js"
+import { fetchLocalFileBlobUrl } from "./toolStore.js"
 import { childBlocks, isSafeUrl, isWebUrl, sf, sfOr, type RenderContext } from "./types.js"
 import { FieldControl, SendButton, focusFirstInvalid, initialValues, nextInputUid, parseFields, replyEntries, validateFields } from "./widgetsInputs.js"
 
@@ -433,6 +434,32 @@ export function LinkBlock(props: {
   )
 }
 
+/**
+ * The file a widget URL names on the machine OpenCode runs on: an absolute path, a `file://` URL, or a link to the
+ * proxy's preview route. Browsers block `file://` and Desktop's CSP blocks `http://127.0.0.1`, so these load through
+ * OpenCode's own file API instead.
+ */
+export function localFilePath(url: string): string | undefined {
+  const u = url.trim()
+  if (u.startsWith("file://")) {
+    try {
+      return decodeURIComponent(new URL(u).pathname)
+    } catch {
+      return undefined
+    }
+  }
+  if (u.startsWith("/") && !u.startsWith("//") && !u.startsWith("/_inline-ui/")) return u
+  const preview = /\/_inline-ui\/preview\?(?:.*&)?path=([^&]+)/.exec(u)
+  if (preview) {
+    try {
+      return decodeURIComponent(preview[1])
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 export function ImageBlock(props: {
   readonly data: Record<string, unknown>
   readonly rc: RenderContext
@@ -443,6 +470,27 @@ export function ImageBlock(props: {
   const caption = sf(props.data, "caption")
   const width = sf(props.data, "width") || undefined
   const height = sf(props.data, "height") || undefined
+
+  const localPath = localFilePath(url)
+  const [src, setSrc] = createSignal<string | undefined>(localPath ? undefined : url)
+  const [failed, setFailed] = createSignal(false)
+  if (localPath) {
+    let owned: string | undefined
+    let alive = true
+    void fetchLocalFileBlobUrl(localPath).then((blob) => {
+      if (!alive) {
+        if (blob) URL.revokeObjectURL(blob)
+        return
+      }
+      owned = blob
+      if (blob) setSrc(blob)
+      else setFailed(true)
+    })
+    onCleanup(() => {
+      alive = false
+      if (owned) URL.revokeObjectURL(owned)
+    })
+  }
 
   const [zoomed, setZoomed] = createSignal(false)
   createEffect(() => {
@@ -456,10 +504,21 @@ export function ImageBlock(props: {
 
   return (
     <figure class="ocui-figure">
-      <button type="button" class="ocui-img-btn" title="View full size" onClick={() => setZoomed(true)}>
-        <img class="ocui-img" src={url} alt={alt} style={{ width, height }} loading="lazy" />
-      </button>
-      <Show when={zoomed()}>
+      <Show
+        when={src()}
+        fallback={
+          <div class="ocui-img-placeholder" role="img" aria-label={alt || "Image"} aria-busy={!failed()}>
+            {failed() ? `Couldn't load ${localPath?.split("/").pop() ?? "image"}` : "Loading image…"}
+          </div>
+        }
+      >
+        {(s) => (
+          <button type="button" class="ocui-img-btn" title="View full size" onClick={() => setZoomed(true)}>
+            <img class="ocui-img" src={s()} alt={alt} style={{ width, height }} loading="lazy" />
+          </button>
+        )}
+      </Show>
+      <Show when={zoomed() && src()}>
         <Portal>
           <div
             class="ocui-lightbox"
@@ -468,7 +527,7 @@ export function ImageBlock(props: {
             aria-label={alt || caption || "Image"}
             onClick={() => setZoomed(false)}
           >
-            <img class="ocui-lightbox-img" src={url} alt={alt} />
+            <img class="ocui-lightbox-img" src={src()} alt={alt} />
             <Show when={caption}>
               <div class="ocui-lightbox-caption">{caption}</div>
             </Show>

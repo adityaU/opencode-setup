@@ -5,6 +5,8 @@ import "./web.css"
 import "./toolCards.css"
 import "./filePreview.css"
 import "./usagePanel.css"
+import "./mobileLayout.css"
+import { startMobileLayout } from "./mobileLayout.js"
 import { startFilePreviewEnhancer } from "./filePreviewEnhancer.js"
 import { InlineUIRenderer } from "./renderer.js"
 import { startNativeFileLinks } from "./fileLinks.js"
@@ -159,6 +161,7 @@ function boot(): void {
   startToolEnhancer()
   startFilePreviewEnhancer()
   startQuotaBarWeb({ getAuthHeader: getCapturedAuthHeader })
+  startMobileLayout()
 
   const observer = new MutationObserver(() => {
     scheduleScan()

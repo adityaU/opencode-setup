@@ -1,0 +1,379 @@
+/* ── Phone layout for OpenCode Web (html[data-octm="on"]) ─────────────
+   Restyles OpenCode's own markup from outside. Tokens come from the active theme. */
+
+html[data-octm="on"] {
+  --octm-bg: var(--v2-background-bg-deep, #0b0b0c);
+  --octm-surface: var(--v2-background-bg-layer-01, #19191b);
+  --octm-line: var(--v2-border-border-muted, rgba(255, 255, 255, 0.09));
+  --octm-line-strong: var(--v2-border-border-strong, rgba(255, 255, 255, 0.16));
+  --octm-fg: var(--v2-text-text-base, #e8e8ea);
+  --octm-muted: var(--v2-text-text-muted, #9a9aa2);
+  --octm-hover: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.07));
+  --octm-accent: var(--v2-state-fg-info, #60a5fa);
+  --octm-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --octm-tabbar-h: calc(60px + env(safe-area-inset-bottom));
+}
+
+/* Top: one slim title bar. The project bar and the tab row move out. */
+html[data-octm="on"] [data-slot="session-location-bar"],
+html[data-octm="on"] [data-slot="session-mobile-view-navigation"],
+html[data-octm="on"] [data-slot="composer-touch-bar-mount"],
+html[data-octm="on"] button[aria-label="Jump to latest"] {
+  display: none !important;
+}
+
+html[data-octm="on"] header[data-slot="titlebar-v2"] {
+  min-height: 48px;
+  height: auto !important;
+  padding-top: env(safe-area-inset-top);
+}
+
+html[data-octm="on"] [data-slot="mobile-tabs-trigger"] {
+  min-height: 44px;
+}
+
+html[data-octm="on"] [data-slot="mobile-tab-title"] {
+  font-size: 15px;
+  font-weight: 550;
+}
+
+/* Room for the bottom tab bar. */
+html[data-octm="on"][data-octm-tabs="on"] #root {
+  padding-bottom: var(--octm-tabbar-h) !important;
+}
+
+/* ── Composer: one row ───────────────────────────────────────────── */
+
+html[data-octm="on"] [data-component="session-composer-dock"] {
+  transition:
+    transform 240ms var(--octm-ease),
+    opacity 180ms ease;
+}
+
+html[data-octm="on"][data-octm-composer="hidden"] [data-component="session-composer-dock"] {
+  transform: translateY(calc(100% + 16px));
+  opacity: 0;
+  pointer-events: none;
+}
+
+html[data-octm="on"] [data-slot="composer-controls"] {
+  min-height: 52px !important;
+}
+
+html[data-octm="on"] [data-slot="composer-controls"] > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+html[data-octm="on"] [data-slot="composer-controls"] button[data-component="button-v2"] {
+  height: 40px !important;
+  border-radius: 10px;
+  font-size: 14px;
+  padding-inline: 10px !important;
+}
+
+/* The provider name repeats what the model name already says. */
+html[data-octm="on"] [data-slot="composer-controls"] bdi.text-v2-text-text-faint,
+html[data-octm="on"] [data-slot="composer-controls"] [data-component="slash"] {
+  display: none !important;
+}
+
+html[data-octm="on"] [data-slot="composer-controls"] button[aria-label="Choose model variant"] {
+  margin-left: -6px;
+  border-left: 1px solid var(--octm-line);
+  border-radius: 0 10px 10px 0;
+  color: var(--octm-muted);
+}
+
+.octm-slot {
+  display: contents;
+}
+
+.octm-plus,
+.octm-submit {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 40px;
+  border-radius: 12px;
+  border: 1px solid var(--octm-line);
+  background: transparent;
+  color: var(--octm-fg);
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.octm-submit {
+  margin-left: auto;
+  border-color: transparent;
+  background: var(--octm-fg);
+  color: var(--octm-bg);
+}
+
+.octm-submit svg {
+  width: 16px;
+  height: 16px;
+}
+
+.octm-submit:disabled {
+  background: var(--octm-hover);
+  color: var(--octm-muted);
+  cursor: default;
+}
+
+.octm-plus:active,
+.octm-plus[aria-expanded="true"] {
+  background: var(--octm-hover);
+  border-color: var(--octm-line-strong);
+}
+
+.octm-plus:focus-visible,
+.octm-submit:focus-visible,
+.octm-tab:focus-visible,
+.octm-jump:focus-visible,
+.octm-menu-item:focus-visible,
+.octm-sheet-close:focus-visible {
+  outline: 2px solid var(--octm-accent);
+  outline-offset: 2px;
+}
+
+.octm-menu {
+  position: fixed;
+  z-index: 1001;
+  min-width: 200px;
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--octm-line);
+  background: var(--octm-surface);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  animation: octm-rise 180ms var(--octm-ease);
+}
+
+.octm-menu-item {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--octm-fg);
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+}
+
+.octm-menu-item:active {
+  background: var(--octm-hover);
+}
+
+/* ── Bottom tab bar ──────────────────────────────────────────────── */
+
+.octm-tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  height: var(--octm-tabbar-h);
+  padding: 4px 8px env(safe-area-inset-bottom);
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  background: var(--octm-bg);
+  border-top: 1px solid var(--octm-line);
+}
+
+.octm-tab {
+  height: 52px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--octm-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.octm-tab[aria-current="page"] {
+  color: var(--octm-fg);
+}
+
+.octm-tab[aria-current="page"] svg {
+  color: var(--octm-accent);
+}
+
+.octm-tab:active {
+  background: var(--octm-hover);
+}
+
+/* ── Jump to latest ──────────────────────────────────────────────── */
+
+.octm-jump {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--octm-tabbar-h) + 14px);
+  z-index: 41;
+  width: 44px;
+  height: 44px;
+  margin-left: -22px;
+  border-radius: 50%;
+  border: 1px solid var(--octm-line-strong);
+  background: var(--octm-surface);
+  color: var(--octm-fg);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  animation: octm-rise 200ms var(--octm-ease);
+}
+
+.octm-jump:active {
+  background: var(--octm-hover);
+}
+
+/* ── Tool sheet ──────────────────────────────────────────────────── */
+
+html[data-octm-sheet="open"] body {
+  overflow: hidden;
+}
+
+.octm-sheet-root {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+}
+
+.octm-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  animation: octm-fade 200ms ease;
+}
+
+.octm-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 86dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px 18px 0 0;
+  border-top: 1px solid var(--octm-line);
+  background: var(--octm-surface);
+  box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.45);
+  padding-bottom: env(safe-area-inset-bottom);
+  outline: none;
+  animation: octm-slide 260ms var(--octm-ease);
+  transition: transform 220ms var(--octm-ease);
+}
+
+.octm-sheet[data-dragging="true"] {
+  transition: none;
+}
+
+.octm-sheet-head {
+  position: relative;
+  flex-shrink: 0;
+  height: 36px;
+  touch-action: none;
+  cursor: grab;
+}
+
+.octm-grab {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  width: 40px;
+  height: 5px;
+  margin-left: -20px;
+  border-radius: 3px;
+  background: var(--octm-line-strong);
+}
+
+.octm-sheet-close {
+  position: absolute;
+  right: 6px;
+  top: 2px;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--octm-muted);
+  display: grid;
+  place-items: center;
+}
+
+.octm-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.octm-sheet-body > .octc-item {
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+}
+
+/* ── Touch sizing for tool rows ──────────────────────────────────── */
+
+html[data-octm="on"] .octc-row {
+  min-height: 44px;
+}
+
+html[data-octm="on"] .octc-verb,
+html[data-octm="on"] .octc-title {
+  font-size: 14px;
+}
+
+html[data-octm="on"] .octc-detail,
+html[data-octm="on"] .octc-cue,
+html[data-octm="on"] .octc-dur {
+  font-size: 12px;
+}
+
+@keyframes octm-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes octm-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes octm-slide {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-octm="on"] [data-component="session-composer-dock"],
+  .octm-sheet,
+  .octm-scrim,
+  .octm-menu,
+  .octm-jump {
+    animation: none !important;
+    transition: none !important;
+  }
+}

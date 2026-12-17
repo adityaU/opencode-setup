@@ -68,7 +68,7 @@ Use a grouped envelope **only when widgets must be laid out together** (e.g. `gr
 - **form**: `{ callback_id, submit_label?, fields: [{ name, label?, type?: "text"|"textarea"|"number"|"select"|"checkbox", placeholder?, default?, options? }] }`
 - **toggle**: `{ label, checked?: boolean, callback_id, description? }`
 - **tag-group**: `{ callback_id?, tags: [{ label, variant?, selected? }] }`
-- **link**: `{ url, label?, description? }` | **image**: `{ url, alt?, caption? }` | **pdf** / **video** / **audio**: `{ url, title? }` | **avatar**: `{ name?, initials?, src?, size?: "sm"|"md"|"lg" }`
+- **link**: `{ url, label?, description? }` | **image**: `{ url, alt?, caption? }` (for a file on this machine, set `url` to its absolute path, e.g. `/Users/me/shot.png`; never a `file://` or `127.0.0.1` URL) | **pdf** / **video** / **audio**: `{ url, title? }` | **avatar**: `{ name?, initials?, src?, size?: "sm"|"md"|"lg" }`
 - **more widgets & live data**: `gauge`, `sparkline`, `heatmap`, `sankey`, `gantt`, `json`, `log`, `comparison`, `kanban`, `countdown`, `command`, `slider`, `checklist`, `rating`, `datetime`, `wizard` (plus `chart` `scatter`/`histogram`/`stacked: true`, `diff` `view: "split"`, and live API `data.source`/`data.bind` via `ui_sources_list` & `ui_sources_describe`).
 
 Load the `inline-ui` skill for full field schemas, aliases, or live-binding examples.

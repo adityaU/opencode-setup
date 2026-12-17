@@ -2506,6 +2506,17 @@ button.ocui-tag:hover {
   max-width: 100%;
 }
 
+.ocui-img-placeholder {
+  display: grid;
+  place-items: center;
+  min-height: 120px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px dashed var(--ocui-border, rgba(255, 255, 255, 0.12));
+  color: var(--ocui-muted, #9a9aa2);
+  font-size: 12.5px;
+}
+
 .ocui-img-btn:focus-visible {
   outline: 1.5px solid var(--ocui-info);
   outline-offset: 2px;

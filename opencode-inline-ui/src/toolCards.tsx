@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, type JSX } from "sol
 import { Dynamic } from "solid-js/web"
 import { FileLink } from "./fileLinks.js"
 import { classifyTool, MarkdownFilePreview, ToolBodyView, type ToolCategory } from "./toolRenderers.js"
+import { isMobileLayout, openToolSheet } from "./mobileMode.js"
 import { getReasoningRecord, getToolRecord, scriptCallIds, type ReasoningRecord } from "./toolStore.js"
 
 function ToolIcon(props: { readonly category: ToolCategory }): JSX.Element {
@@ -98,6 +99,9 @@ export function ToolCard(props: {
   readonly grouped: boolean
   /** A call drawn inside its Code Mode script's card. */
   readonly nestedCall?: boolean
+  /** Drawn inside the mobile tool sheet, where rows expand in place instead of opening another sheet. */
+  readonly inSheet?: boolean
+  readonly startExpanded?: boolean
 }): JSX.Element {
   const rec = createMemo(() => getToolRecord(props.callId))
   const summary = createMemo(() => {
@@ -105,15 +109,17 @@ export function ToolCard(props: {
     return r ? classifyTool(r) : undefined
   })
 
-  const [expanded, setExpanded] = createSignal(false)
+  const [expanded, setExpanded] = createSignal(props.startExpanded ?? false)
   const [userToggled, setUserToggled] = createSignal(false)
   const [showRaw, setShowRaw] = createSignal(false)
+  // On phones a row opens the tool sheet; nothing expands in the timeline itself.
+  const opensSheet = () => isMobileLayout() && !props.inSheet
 
   // Auto-expand standalone live-running shell/code commands so colored output streams in real time
   createEffect(() => {
     const r = rec()
     const s = summary()
-    if (!r || !s || userToggled()) return
+    if (!r || !s || userToggled() || opensSheet()) return
     const isLive = r.status === "running" || r.status === "streaming"
     if (!props.grouped && isLive && (s.category === "shell" || s.category === "code")) {
       setExpanded(true)
@@ -123,6 +129,7 @@ export function ToolCard(props: {
   })
 
   const toggleExpand = () => {
+    if (opensSheet()) return openToolSheet(props.callId)
     setUserToggled(true)
     setExpanded((v) => !v)
   }
@@ -156,15 +163,17 @@ export function ToolCard(props: {
                   type={s().file ? undefined : "button"}
                   class="octc-row"
                   data-linked={s().file ? "true" : undefined}
-                  aria-expanded={s().file ? undefined : expanded()}
+                  aria-expanded={s().file || opensSheet() ? undefined : expanded()}
+                  aria-haspopup={!s().file && opensSheet() ? "dialog" : undefined}
                   onClick={s().file ? undefined : toggleExpand}
                 >
                   <Show when={s().file}>
                     <button
                       type="button"
                       class="octc-row-toggle"
-                      aria-expanded={expanded()}
-                      aria-label={`${s().verb} ${s().title}: ${expanded() ? "hide" : "show"} details`}
+                      aria-expanded={opensSheet() ? undefined : expanded()}
+                      aria-haspopup={opensSheet() ? "dialog" : undefined}
+                      aria-label={`${s().verb} ${s().title}: ${expanded() && !opensSheet() ? "hide" : "show"} details`}
                       onClick={toggleExpand}
                     />
                   </Show>
@@ -229,7 +238,7 @@ export function ToolCard(props: {
                   </span>
                 </Dynamic>
 
-                <Show when={expanded()}>
+                <Show when={expanded() && !opensSheet()}>
                   <div class="octc-body" data-status={effectiveStatus()}>
                     <ToolBodyView
                       rec={recVal()}
@@ -245,7 +254,7 @@ export function ToolCard(props: {
                 <Show when={s().category === "code" && !props.nestedCall && scriptCallIds(recVal().id).length > 0}>
                   <div class="octc-script-calls">
                     <For each={scriptCallIds(recVal().id)}>
-                      {(id) => <ToolCard callId={id} grouped nestedCall />}
+                      {(id) => <ToolCard callId={id} grouped nestedCall inSheet={props.inSheet} />}
                     </For>
                   </div>
                 </Show>

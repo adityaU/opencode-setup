@@ -110,7 +110,7 @@ Render structured, interactive UI widgets inline in OpenCode (**Desktop and Web*
 
 ### Media & Identity
 - **link**: \`{ url|href, label|text?, description? }\`
-- **image**: \`{ url|src, alt?, caption?, width?, height? }\`
+- **image**: \`{ url|src, alt?, caption?, width?, height? }\`. For a local file, use its absolute path as \`url\`.
 - **pdf**: \`{ url|src, title?, height? }\`
 - **video**: \`{ url|src, poster?, title|caption?, width?, height? }\`
 - **audio**: \`{ url|src, title|label? }\`
