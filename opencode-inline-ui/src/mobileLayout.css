@@ -56,6 +56,21 @@ html[data-octm="on"][data-octm-composer="hidden"] [data-component="session-compo
   pointer-events: none;
 }
 
+/* With the composer away, the timeline uses the space it reserved for it: OpenCode fades the bottom 100px
+   out and leaves a 100px spacer, which would sit empty around the jump arrow. */
+html[data-octm="on"][data-octm-composer="hidden"] [data-slot="session-timeline-scroll"] .scroll-view__viewport {
+  --session-timeline-inset: 0px !important;
+  -webkit-mask-image: linear-gradient(to top, transparent 0, #000 24px) !important;
+  mask-image: linear-gradient(to top, transparent 0, #000 24px) !important;
+}
+
+html[data-octm="on"][data-octm-composer="hidden"]
+  [data-slot="session-timeline-scroll"]
+  .scroll-view__viewport
+  > .shrink-0:last-child {
+  height: 60px !important;
+}
+
 html[data-octm="on"] [data-slot="composer-controls"] {
   min-height: 52px !important;
 }
@@ -224,7 +239,7 @@ html[data-octm="on"] [data-slot="composer-controls"] button[aria-label="Choose m
 .octm-jump {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--octm-tabbar-h) + 14px);
+  bottom: calc(var(--octm-tabbar-h) + 10px);
   z-index: 41;
   width: 44px;
   height: 44px;
