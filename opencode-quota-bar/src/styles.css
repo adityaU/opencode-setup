@@ -36,6 +36,27 @@
   gap: 4px;
 }
 
+/* OpenCode Web's phone title bar: the bar follows the session title, which gives up width to it. */
+header[data-slot="titlebar-v2"] > div:has(> [data-oc-quota-bar-mount]) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+header[data-slot="titlebar-v2"] > div:has(> [data-oc-quota-bar-mount]) > [data-slot="mobile-tabs-trigger"] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@media (pointer: coarse) {
+  header[data-slot="titlebar-v2"] [data-oc-quota-bar-mount] .oc-qb-trigger {
+    height: 36px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+}
+
 .oc-qb-chip {
   display: inline-flex;
   align-items: center;

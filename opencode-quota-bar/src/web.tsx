@@ -98,11 +98,24 @@ interface MountedHeader {
 const mountedByAnchor = new WeakMap<HTMLElement, MountedHeader>()
 const trackedMounts = new Set<MountedHeader>()
 
-function findContextButtons(): HTMLButtonElement[] {
-  const buttons = document.querySelectorAll<HTMLButtonElement>(
-    'button[aria-label="Toggle session context"], button[aria-label="View context usage"]',
+function findContextButtons(): HTMLElement[] {
+  const buttons = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      'button[aria-label="Toggle session context"], button[aria-label="View context usage"]',
+    ),
   )
-  return Array.from(buttons)
+  // OpenCode's phone layout has no context button; the bar sits after the session title instead.
+  const mobileTitle = document.querySelector<HTMLElement>(
+    'header[data-slot="titlebar-v2"] [data-slot="mobile-tabs-trigger"]',
+  )
+  if (mobileTitle && !mobileTitle.closest("header")?.querySelector('button[aria-label*="context" i]')) {
+    buttons.push(mobileTitle)
+  }
+  return buttons
+}
+
+function isCompactAnchor(anchor: HTMLElement): boolean {
+  return anchor.getAttribute("aria-label") === "View context usage" || anchor.dataset.slot === "mobile-tabs-trigger"
 }
 
 function cleanupStale(): void {
@@ -119,7 +132,7 @@ function syncHeaders(): void {
   const anchors = findContextButtons()
 
   for (const anchor of anchors) {
-    const compact = anchor.getAttribute("aria-label") === "View context usage"
+    const compact = isCompactAnchor(anchor)
     const existing = mountedByAnchor.get(anchor)
     if (existing && existing.mountEl.isConnected) {
       existing.setCompact(compact)
