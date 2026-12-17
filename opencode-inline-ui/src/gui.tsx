@@ -1,6 +1,5 @@
 import {
   CodeBlock,
-  CodeBlockAction,
   Command,
   Plugin,
   Style,
@@ -281,47 +280,28 @@ export default Plugin.define({
       render(props) {
         const payload = parseUIPayload(props.code)
         if (!payload) return undefined
-        return (
-          <InlineUIRenderer
-            payload={payload}
-            rc={{
-              ctx,
-              get session() {
-                return props.session
-              },
-              onCallback: (callbackId, data, label) => sendCallback(ctx, callbackId, data, label),
-            }}
-          />
-        )
-      },
-    })
-
-    ctx.add(CodeBlockAction, {
-      id: "inspect-json",
-      languages: LANGUAGES,
-      icon: "code",
-      title: "Inspect UI JSON",
-      order: 10,
-      run(input) {
-        let formatted = input.code
+        let source = props.code
         try {
-          formatted = JSON.stringify(JSON.parse(input.code), null, 2)
+          source = JSON.stringify(JSON.parse(props.code), null, 2)
         } catch {
-          // Keep original source if not valid JSON
+          // Keep the original text
         }
-        ctx.dialogs.open((dialog) => (
-          <ctx.ui.Dialog
-            title="Inline UI JSON"
-            size="large"
-            footer={
-              <ctx.ui.Button variant="neutral" onClick={dialog.close}>
-                Close
-              </ctx.ui.Button>
-            }
-          >
-            <ctx.ui.Code content={formatted} language="json" />
-          </ctx.ui.Dialog>
-        ))
+        // The JSON stays hidden until the reply's source toggle (next to Copy response) shows it.
+        return (
+          <>
+            <InlineUIRenderer
+              payload={payload}
+              rc={{
+                ctx,
+                get session() {
+                  return props.session
+                },
+                onCallback: (callbackId, data, label) => sendCallback(ctx, callbackId, data, label),
+              }}
+            />
+            <pre class="ocui-source">{source}</pre>
+          </>
+        )
       },
     })
 

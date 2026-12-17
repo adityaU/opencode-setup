@@ -1,32 +1,52 @@
 /* ── OpenCode Inline UI (opman A2UI compatible) ──────────────────── */
 
+/* A widget takes the full width of the reply. Its JSON is shown by the reply's source toggle, next to Copy
+   response (sourceToggle.ts), so no column is kept beside each widget for a per-widget switch. */
 [data-component="markdown-code"]:has(> [data-slot="markdown-code-content"] > .ocui-root),
 [data-component="markdown-code"].ocui-web-host {
-  --ocui-source-gutter: 28px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--ocui-source-gutter);
-  column-gap: 4px;
-  align-items: start;
+  display: block;
   border: none !important;
   background: transparent !important;
   padding: 0 !important;
 }
 
 [data-component="markdown-code"] > [data-slot="markdown-code-content"]:has(> .ocui-root) {
-  grid-area: 1 / 1;
   min-width: 0;
   margin: 0;
 }
 
 [data-component="markdown-code"]:has(> [data-slot="markdown-code-content"] > .ocui-root) > [data-slot="markdown-code-toolbar"] {
-  grid-area: 1 / 2;
-  position: static;
-  justify-content: center;
+  display: none !important;
 }
 
-[data-component="markdown-code"]:has(> [data-slot="markdown-code-content"] > .ocui-root) > [data-slot="markdown-code-toolbar"]::before,
-[data-component="markdown-code"]:has(> [data-slot="markdown-code-content"] > .ocui-root) > [data-slot="markdown-code-toolbar"] > :not([data-slot="markdown-code-actions"]) {
+/* Desktop: the CodeBlock renderer draws the widget and a hidden copy of its JSON. */
+.ocui-source {
   display: none;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ocui-border, rgba(255, 255, 255, 0.1));
+  background: var(--ocui-bg, #161616);
+  color: var(--ocui-text, #f5f5f5);
+  font-family: var(--ocui-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow-x: auto;
+  user-select: text;
+}
+
+[data-ocui-source="true"] .ocui-source {
+  display: block;
+}
+
+[data-ocui-source="true"] [data-slot="markdown-code-content"] > .ocui-root {
+  display: none;
+}
+
+.ocui-source-toggle[aria-pressed="true"] {
+  color: var(--v2-icon-icon-base, #f5f5f5);
+  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.08));
 }
 
 [data-component="markdown"] > :first-child > [data-component="markdown-code"]:first-child .ocui-root,

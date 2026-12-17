@@ -32,8 +32,6 @@ interface MountedState {
   source: string
   dispose: () => void
   mountEl: HTMLDivElement
-  toggleBtn: HTMLButtonElement
-  showingRaw: boolean
 }
 
 const mounted = new WeakMap<HTMLElement, MountedState>()
@@ -91,42 +89,17 @@ function upgradeCodeBlock(container: HTMLElement): void {
   if (existing) {
     existing.dispose()
     existing.mountEl.remove()
-    existing.toggleBtn.remove()
     mounted.delete(container)
   }
 
   const mountEl = document.createElement("div")
   mountEl.className = "ocui-web-mount"
 
-  const toggleBtn = document.createElement("button")
-  toggleBtn.type = "button"
-  toggleBtn.className = "ocui-web-raw-btn"
-  toggleBtn.setAttribute("aria-label", "Show widget JSON")
-  toggleBtn.setAttribute("aria-pressed", "false")
-  toggleBtn.innerHTML = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 4.5-3.5 3.5 3.5 3.5m5-7 3.5 3.5-3.5 3.5"/></svg>`
+  // The reply's own source toggle (sourceToggle.ts) swaps this widget for its JSON; no button per widget.
+  const state: MountedState = { source, dispose: () => {}, mountEl }
 
-  const state: MountedState = {
-    source,
-    dispose: () => {},
-    mountEl,
-    toggleBtn,
-    showingRaw: false,
-  }
-
-  toggleBtn.addEventListener("click", () => {
-    state.showingRaw = !state.showingRaw
-    if (state.showingRaw) {
-      container.dataset.ocuiRaw = "true"
-    } else {
-      delete container.dataset.ocuiRaw
-    }
-    toggleBtn.setAttribute("aria-pressed", String(state.showingRaw))
-  })
-
-  delete container.dataset.ocuiRaw
   container.classList.add("ocui-web-host")
   container.appendChild(mountEl)
-  container.appendChild(toggleBtn)
 
   state.dispose = render(() => <InlineUIRenderer payload={payload} rc={rc} />, mountEl)
   mounted.set(container, state)

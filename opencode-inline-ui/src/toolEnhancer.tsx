@@ -3,6 +3,7 @@ import { render } from "solid-js/web"
 import { ThoughtCard, ToolCard } from "./toolCards.js"
 import { ShellOutputPanel } from "./toolRenderers.js"
 import { findShellId, peekReasoningRecord, peekToolRecord, toolStoreVersion } from "./toolStore.js"
+import { enhanceSourceToggles } from "./sourceToggle.js"
 import { enhanceUsagePanels } from "./usagePanel.js"
 
 interface MountedPartCard {
@@ -304,6 +305,7 @@ export function scanTools(root: ParentNode = document): void {
   enhanceTimelineGroups(root)
   enhanceShellEvents(root)
   enhanceUsagePanels(root)
+  enhanceSourceToggles(root)
   const scriptRows = groupScriptRows(root)
   const toolWrappers = root.querySelectorAll<HTMLElement>(
     '[data-component="tool-part-wrapper"][data-timeline-part-id], [data-component="read-tool-group"][data-timeline-part-ids]',
