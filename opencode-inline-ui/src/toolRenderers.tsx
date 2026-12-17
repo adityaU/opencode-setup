@@ -73,7 +73,7 @@ export function shortenPath(fullPath: string): { base: string; dir: string } {
   if (!clean) return { base: "", dir: "" }
   const parts = clean.split("/")
   const base = parts.pop() || clean
-  const dir = parts.join("/").replace(/^\/Users\/[^/]+/, "~")
+  const dir = parts.join("/").replace(/^\/(?:Users|home)\/[^/]+/, "~")
   // Keep only the last 2 directory segments for calm scanning
   const segs = dir.split("/").filter(Boolean)
   const compactDir = segs.length > 2 ? `…/${segs.slice(-2).join("/")}` : dir
@@ -1064,7 +1064,7 @@ export function mcpCallOf(
 
 // ── Shared inline controls & sub-views ────────────────────────────
 
-const homePrefix = (path: string): string => path.replace(/^\/Users\/[^/]+/, "~")
+const homePrefix = (path: string): string => path.replace(/^\/(?:Users|home)\/[^/]+/, "~")
 
 /** A pane's file path, linked to the file viewer when there is one. */
 function PanePath(props: { readonly path: string; readonly fallback: string }): JSX.Element {

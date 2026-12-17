@@ -249,6 +249,7 @@ fn is_allowed_canonical_path(canonical: &Path) -> bool {
         return false;
     };
     s.starts_with("/Users/")
+        || s.starts_with("/home/")
         || s.starts_with("/tmp/")
         || s.starts_with("/private/tmp/")
         || s.starts_with("/Volumes/")

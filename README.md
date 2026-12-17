@@ -82,7 +82,7 @@ OpenCode Desktop ──► loads ./gui-experimental of each local plugin directl
                      (file previews call the proxy at 127.0.0.1:4096 if it's running)
 ```
 
-- **Auth:** the proxy adds no auth of its own. OpenCode's in-app password protects everything. `/_inline-ui/preview` checks the caller against the upstream `/api/config`. Only requests from a loopback peer, addressed to a loopback host and coming from a Desktop (`oc://`, `app://`) or loopback origin skip that check. Previews are limited to paths under `/Users`, `/tmp` and `/Volumes`.
+- **Auth:** the proxy adds no auth of its own. OpenCode's in-app password protects everything. `/_inline-ui/preview` checks the caller against the upstream `/api/config`. Only requests from a loopback peer, addressed to a loopback host and coming from a Desktop (`oc://`, `app://`) or loopback origin skip that check. Previews are limited to paths under `/Users`, `/home`, `/tmp` and `/Volumes`.
 - **Widgets in both clients:** Desktop runs the GUI part, which uses OpenCode's `@opencode/plugin/gui` API. Web has no GUI plugin host, so `src/webAdapter.tsx` mounts the same components onto OpenCode Web's DOM.
 - **Shell color:** a `shell.create.before` hook sets `FORCE_COLOR`, `CLICOLOR`, `CARGO_TERM_COLOR`, `PY_COLORS`, `COLORTERM` and `TERM`. git and ls are deliberately left alone so piped output stays clean. A `tool.execute.after` hook strips ANSI codes from what the model reads and keeps the colored text (capped at 256k) in `metadata.ansiOutput`.
 - **Buttons:** `src/callbackText.ts` turns a button's `callback_id` and payload into a plain sentence. Desktop sends it with `composer.attach` + `composer.send`. Web types it into the composer and presses Enter.
