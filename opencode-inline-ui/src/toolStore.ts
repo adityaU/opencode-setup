@@ -449,27 +449,48 @@ function normalizeScriptCall(call: Record<string, unknown>): { tool: string; inp
   return { tool: call.tool, input }
 }
 
-/** A row OpenCode derives from one call inside an `execute` script; no part of its own exists. */
-function scriptCallRecord(id: string): ToolRecord | undefined {
-  const match = SCRIPT_CALL_ID.exec(id)
-  const parent = match ? records.get(match[1]) : undefined
-  const calls = parent?.metadata.toolCalls
-  if (!match || !parent || !Array.isArray(calls)) return undefined
+interface ScriptCallRow {
+  readonly tool: string
+  readonly input: Record<string, unknown>
+  status: unknown
+  count: number
+}
 
-  // OpenCode merges consecutive identical calls into one row, so count rows the same way.
-  const rows: { tool: string; input: Record<string, unknown>; status: unknown }[] = []
+// OpenCode merges consecutive identical calls into one row, so count rows the same way.
+function scriptCallRows(parent: ToolRecord | undefined): ScriptCallRow[] {
+  const calls = parent?.metadata.toolCalls
+  if (!Array.isArray(calls)) return []
+  const rows: ScriptCallRow[] = []
   let lastKey = ""
   for (const raw of calls) {
     const call = normalizeScriptCall(asObj(raw))
     if (!call) continue
+    const status = asObj(raw).status
     const key = `${call.tool}:${JSON.stringify(call.input)}`
-    if (key === lastKey && rows.length) continue
+    const last = rows[rows.length - 1]
+    if (last && key === lastKey) {
+      last.count += 1
+      last.status = last.status === "error" || status === "error" ? "error" : status
+      continue
+    }
     lastKey = key
-    rows.push({ ...call, status: asObj(raw).status })
+    rows.push({ ...call, status, count: 1 })
   }
-  const row = rows[Number(match[2])]
-  // Tool discovery and namespaced bridge calls keep OpenCode's own compact rows.
-  if (!row || row.tool === "search" || row.tool === "llm" || row.tool.includes(".")) return undefined
+  return rows
+}
+
+/** Ids of the calls a Code Mode script made, one per row as OpenCode counts them (`<script id>:call:<n>`). */
+export function scriptCallIds(parentId: string): string[] {
+  storeVersion()
+  return scriptCallRows(records.get(parentId)).map((_, index) => `${parentId}:call:${index}`)
+}
+
+/** One call inside an `execute` script, built from the script's `metadata.toolCalls`; no part of its own exists. */
+function scriptCallRecord(id: string): ToolRecord | undefined {
+  const match = SCRIPT_CALL_ID.exec(id)
+  const parent = match ? records.get(match[1]) : undefined
+  const row = parent ? scriptCallRows(parent)[Number(match![2])] : undefined
+  if (!parent || !row) return undefined
 
   const status: ToolStatus = row.status === "running" || row.status === "error" ? row.status : "completed"
   return {
@@ -479,7 +500,7 @@ function scriptCallRecord(id: string): ToolRecord | undefined {
     input: row.input,
     textOutput: "",
     files: [],
-    metadata: { fromExecute: true, sourceCallID: parent.id },
+    metadata: { fromExecute: true, sourceCallID: parent.id, ...(row.count > 1 ? { repeatCount: row.count } : {}) },
   }
 }
 

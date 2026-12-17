@@ -21,6 +21,7 @@ export type ToolCategory =
   | "steps"
   | "web"
   | "code"
+  | "mcp"
   | "generic"
 
 export interface ToolSummaryInfo {
@@ -79,6 +80,388 @@ export function shortenPath(fullPath: string): { base: string; dir: string } {
   return { base, dir: compactDir }
 }
 
+function unwrapJsonString(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed === "string") return parsed
+    } catch {
+      // Not a JSON-encoded string
+    }
+  }
+  return raw
+}
+
+function tryParseJson(raw: string): unknown | undefined {
+  const trimmed = raw.trim()
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      return JSON.parse(trimmed) as unknown
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function parseAcpStatusEnvelope(
+  parsed: unknown,
+): { readonly status?: string; readonly title?: string; readonly empty: boolean } | undefined {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+  const obj = parsed as Record<string, unknown>
+  const keys = Object.keys(obj)
+  if (keys.length === 0) return { empty: true }
+  const statusOnlyKeys = new Set(["status", "title", "kind", "toolCallId", "id"])
+  if (!keys.every((k) => statusOnlyKeys.has(k))) return undefined
+  const status = typeof obj.status === "string" ? obj.status : undefined
+  const title = typeof obj.title === "string" ? obj.title : undefined
+  if (!status && !title) return undefined
+  return { status, title, empty: false }
+}
+
+function cleanAcpSearchTitle(title: string): string {
+  let clean = title.trim()
+  clean = clean.replace(/\s+on\s+Web$/i, "").trim()
+  if (clean.length >= 2 && clean.startsWith('"') && clean.endsWith('"')) {
+    clean = clean.slice(1, -1).replace(/\\"/g, '"').trim()
+  }
+  return clean
+}
+
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "")
+  } catch {
+    return ""
+  }
+}
+
+export interface WebSearchResultItem {
+  readonly title: string
+  readonly url: string
+  readonly host: string
+  readonly snippet?: string
+  readonly meta?: string
+}
+
+export type ParsedWebOutput =
+  | { readonly kind: "empty" }
+  | { readonly kind: "results"; readonly items: readonly WebSearchResultItem[]; readonly summary?: string }
+  | { readonly kind: "status"; readonly status: string; readonly query: string; readonly domain?: string }
+  | { readonly kind: "json"; readonly formatted: string; readonly summary: string }
+  | { readonly kind: "markdown"; readonly text: string }
+
+function collectWebResults(raw: unknown): WebSearchResultItem[] {
+  const items: WebSearchResultItem[] = []
+  const seen = new Set<string>()
+  const push = (entry: Record<string, unknown>) => {
+    const url = strVal(entry, "url", "uri", "href", "link")
+    if (!url || seen.has(url)) return
+    seen.add(url)
+    const host = safeHostname(url)
+    const title = strVal(entry, "title", "name", "page_title") || host || url
+    const snippet = strVal(entry, "snippet", "description", "summary", "excerpt", "content", "text")
+    const meta = strVal(entry, "page_age", "age", "date", "published", "publishedDate", "published_date")
+    items.push({
+      title,
+      url,
+      host,
+      snippet: snippet ? snippet.slice(0, 280) : undefined,
+      meta: meta || undefined,
+    })
+  }
+
+  const visitList = (list: unknown) => {
+    if (!Array.isArray(list)) return
+    for (const el of list) {
+      if (typeof el === "string" && isWebUrl(el)) {
+        push({ url: el })
+      } else if (el && typeof el === "object" && !Array.isArray(el)) {
+        push(el as Record<string, unknown>)
+      }
+    }
+  }
+
+  if (Array.isArray(raw)) {
+    visitList(raw)
+  } else if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>
+    visitList(obj.results)
+    visitList(obj.sources)
+    visitList(obj.citations)
+    visitList(obj.items)
+    visitList(obj.urls)
+    visitList(obj.links)
+    visitList(obj.chunks)
+    if (obj.action && typeof obj.action === "object" && !Array.isArray(obj.action)) {
+      const action = obj.action as Record<string, unknown>
+      visitList(action.sources)
+      visitList(action.results)
+      if (typeof action.url === "string" && isWebUrl(action.url)) {
+        push({ url: action.url, title: action.title })
+      }
+    }
+    if (items.length === 0 && typeof obj.url === "string" && isWebUrl(obj.url)) {
+      push(obj)
+    }
+  }
+  return items
+}
+
+export function parseWebToolOutput(rec: ToolRecord): ParsedWebOutput {
+  const unwrapped = unwrapJsonString(rec.textOutput || "")
+  const trimmed = unwrapped.trim()
+  if (!trimmed) return { kind: "empty" }
+
+  const query = strVal(rec.input, "query", "Query", "q")
+  const domain = strVal(rec.input, "domain", "Domain", "site")
+  const parsed = tryParseJson(trimmed)
+
+  if (parsed !== undefined) {
+    const env = parseAcpStatusEnvelope(parsed)
+    if (env) {
+      const envQuery = env.title ? cleanAcpSearchTitle(env.title) : ""
+      return {
+        kind: "status",
+        status: env.status || (rec.status === "error" ? "error" : "completed"),
+        query: query || envQuery,
+        domain: domain || undefined,
+      }
+    }
+
+    const items = collectWebResults(parsed)
+    const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
+    const summary = obj ? strVal(obj, "summary", "answer", "response", "markdown", "body", "text") : ""
+    const action = obj?.action && typeof obj.action === "object" && !Array.isArray(obj.action)
+      ? (obj.action as Record<string, unknown>)
+      : undefined
+
+    if (items.length > 0) {
+      return { kind: "results", items, summary: summary || undefined }
+    }
+    if (summary) {
+      return { kind: "markdown", text: summary }
+    }
+    if (action) {
+      const actionQuery = strVal(action, "query", "url") || query
+      const actionStatus = strVal(obj ?? {}, "status") || rec.status
+      return {
+        kind: "status",
+        status: actionStatus,
+        query: actionQuery,
+        domain: domain || undefined,
+      }
+    }
+
+    const jsonSummary = Array.isArray(parsed)
+      ? `${parsed.length} items`
+      : `${Object.keys(parsed as Record<string, unknown>).length} keys`
+    return {
+      kind: "json",
+      formatted: JSON.stringify(parsed, null, 2),
+      summary: jsonSummary,
+    }
+  }
+
+  const n = normalizedToolName(rec.name)
+  if (!n.includes("fetch") && n !== "open_url") {
+    const items = parseMarkdownSearchResults(unwrapped)
+    if (items.length > 0) return { kind: "results", items }
+  }
+  return { kind: "markdown", text: unwrapped }
+}
+
+/** OpenCode's websearch prints one "## [Title](url)" section per result, with an optional "Published:" line. */
+function parseMarkdownSearchResults(text: string): WebSearchResultItem[] {
+  // Titles can hold brackets of their own ("[[Temp ROOT] Fire TV …]"), so the title ends at "](http".
+  const heading = /^##\s+\[(.+?)\]\((https?:\/\/[^)\s]+)\)\s*$/gm
+  const marks = [...text.matchAll(heading)]
+  if (marks.length === 0 || text.slice(0, marks[0].index).trim()) return []
+  return marks.map((m, i) => {
+    const body = text.slice(m.index + m[0].length, marks[i + 1]?.index ?? text.length)
+    const published = /^Published:\s*(\S+)/m.exec(body)?.[1]
+    const snippet = body
+      .replace(/^Published:.*$/m, "")
+      .replace(/```[\s\S]*?(?:```|$)/g, " ")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|>\s*|\|.*\|\s*$)/gm, "")
+      .replace(/[*_`]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+    return {
+      title: m[1].trim(),
+      url: m[2],
+      host: safeHostname(m[2]),
+      snippet: snippet ? snippet.slice(0, 280) : undefined,
+      meta: published ? published.slice(0, 10) : undefined,
+    }
+  })
+}
+
+export interface SearchEntry {
+  readonly filePath?: string
+  readonly line?: number
+  readonly snippet?: string
+  readonly text?: string
+  readonly isGroupHeader?: boolean
+}
+
+export function parseSearchToolOutput(rec: ToolRecord): {
+  readonly entries: readonly SearchEntry[]
+  readonly totalCount?: number
+  readonly statusMessage?: string
+  readonly note?: string
+} {
+  const unwrapped = unwrapJsonString(rec.textOutput || "")
+  const trimmed = unwrapped.trim()
+  if (!trimmed) return { entries: [] }
+
+  const metaCount = numVal(rec.metadata, "matches", "count", "total")
+
+  const parsed = tryParseJson(trimmed)
+  if (parsed !== undefined) {
+    const env = parseAcpStatusEnvelope(parsed)
+    if (env) {
+      return {
+        entries: [],
+        statusMessage: env.title || (env.status ? `Search ${env.status}` : "Completed"),
+      }
+    }
+    const obj = !Array.isArray(parsed) && typeof parsed === "object" && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : undefined
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : obj
+        ? (Array.isArray(obj.matches)
+            ? obj.matches
+            : Array.isArray(obj.results)
+              ? obj.results
+              : Array.isArray(obj.files)
+                ? obj.files
+                : Array.isArray(obj.entries)
+                  ? obj.entries
+                  : Array.isArray(obj.items)
+                    ? obj.items
+                    : undefined)
+        : undefined
+    if (rawList) {
+      const entries: SearchEntry[] = []
+      for (const item of rawList.slice(0, 200)) {
+        if (typeof item === "string") {
+          entries.push({ filePath: looksLikeFilePath(item) ? item : undefined, text: item })
+        } else if (item && typeof item === "object" && !Array.isArray(item)) {
+          const it = item as Record<string, unknown>
+          const fp = strVal(it, "path", "file", "filePath", "file_path", "filename", "name")
+          const ln = numVal(it, "line", "lineNumber", "line_number")
+          const snip = strVal(it, "text", "content", "snippet", "lineContent", "match", "preview")
+          entries.push({
+            filePath: fp || undefined,
+            line: ln,
+            snippet: snip || undefined,
+            text: !fp && !snip ? JSON.stringify(it) : undefined,
+          })
+        }
+      }
+      return { entries, totalCount: metaCount ?? rawList.length }
+    }
+  }
+
+  if (/^No (?:files|matches|results)(?: found)?\.?$/i.test(trimmed)) {
+    return { entries: [], totalCount: 0, statusMessage: trimmed }
+  }
+
+  const rawLines = unwrapped.replace(/\r\n/g, "\n").split("\n")
+  // Trailing notes like "(Results are truncated: showing first 25 results. ...)" aren't results.
+  let note: string | undefined
+  while (rawLines.length > 0 && !rawLines[rawLines.length - 1].trim()) rawLines.pop()
+  const last = rawLines[rawLines.length - 1]?.trim() ?? ""
+  if (/^\((?:Results are truncated|Results truncated|Some paths were inaccessible)[^)]*\)$/i.test(last)) {
+    note = last.slice(1, -1)
+    rawLines.pop()
+  }
+  let parsedHeaderCount: number | undefined
+  let startIdx = 0
+  if (rawLines.length > 0) {
+    const hm = /^Found\s+(\d+)\s+match(?:es)?(?:\b|$)/i.exec(rawLines[0].trim())
+    if (hm) {
+      parsedHeaderCount = Number.parseInt(hm[1], 10)
+      startIdx = 1
+    }
+  }
+
+  const entries: SearchEntry[] = []
+  let currentFile: string | undefined
+  let matchCount = 0
+
+  for (let i = startIdx; i < rawLines.length && entries.length < 200; i++) {
+    const line = rawLines[i]
+    const t = line.trim()
+    if (!t) continue
+
+    // OpenCode grouped grep: "  Line 274:   const series = ..."
+    const groupedLine = /^\s+Line\s+(\d+):\s*(.*)$/i.exec(line)
+    if (groupedLine && currentFile) {
+      matchCount++
+      entries.push({
+        filePath: currentFile,
+        line: Number.parseInt(groupedLine[1], 10),
+        snippet: groupedLine[2].trim(),
+      })
+      continue
+    }
+
+    // Standard ripgrep / grep: "path/to/file.ts:42:code..."
+    const rg = /^([^:\s][^:]*):(\d+):(.*)$/.exec(line)
+    if (rg && (rg[1].includes("/") || rg[1].includes("."))) {
+      currentFile = rg[1]
+      matchCount++
+      entries.push({
+        filePath: rg[1],
+        line: Number.parseInt(rg[2], 10),
+        snippet: rg[3].trim(),
+      })
+      continue
+    }
+
+    // Grouped file header: "/abs/path/to/file.ts:"
+    if (t.endsWith(":") && looksLikeFilePath(t.slice(0, -1))) {
+      currentFile = t.slice(0, -1)
+      // Look ahead: if next non-empty line is "  Line N:", skip emitting a duplicate header row
+      let nextNonEmpty = ""
+      for (let j = i + 1; j < rawLines.length; j++) {
+        if (rawLines[j].trim()) {
+          nextNonEmpty = rawLines[j]
+          break
+        }
+      }
+      if (/^\s+Line\s+\d+:/i.test(nextNonEmpty)) continue
+      entries.push({ filePath: currentFile, text: currentFile, isGroupHeader: true })
+      continue
+    }
+
+    currentFile = undefined
+    const candidate = t.replace(/:$/, "")
+    entries.push({
+      filePath: looksLikeFilePath(candidate) ? candidate : undefined,
+      text: line,
+    })
+  }
+
+  return {
+    entries,
+    totalCount: metaCount ?? parsedHeaderCount ?? (matchCount > 0 ? matchCount : entries.length),
+    note,
+  }
+}
+
 /** Unwrap ACP JSON shell envelopes and boilerplate headers while extracting real exit code. */
 export function extractShellOutput(rec: ToolRecord): {
   readonly text: string
@@ -98,10 +481,10 @@ export function extractShellOutput(rec: ToolRecord): {
     }
   }
 
-  let text = raw
+  let text = unwrapJsonString(raw)
   let exitCode = metaExit
 
-  const trimmed = raw.trim()
+  const trimmed = text.trim()
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>
@@ -109,6 +492,8 @@ export function extractShellOutput(rec: ToolRecord): {
         text = parsed.output
       } else if (typeof parsed.stdout === "string" || typeof parsed.stderr === "string") {
         text = [parsed.stdout, parsed.stderr].filter((s) => typeof s === "string" && s).join("\n")
+      } else if (parseAcpStatusEnvelope(parsed)) {
+        text = ""
       }
       if (exitCode === undefined) {
         exitCode = numVal(parsed, "exit_code", "exitCode", "exit")
@@ -138,13 +523,21 @@ export function extractReadContent(rec: ToolRecord): {
   readonly filePath: string
   readonly text: string
   readonly startLine: number
+  readonly endLine?: number
   readonly totalLines?: number
   readonly isBinaryPlaceholder: boolean
   readonly isPartial: boolean
 } {
   let filePath = strVal(rec.input, "Path", "filePath", "path", "file_path", "file")
   let startLine = numVal(rec.input, "StartLine", "offset", "start_line") ?? 1
-  let text = rec.textOutput || ""
+  let text = unwrapJsonString(rec.textOutput || "")
+  const parsedObj = tryParseJson(text)
+  if (parsedObj && typeof parsedObj === "object" && !Array.isArray(parsedObj)) {
+    const obj = parsedObj as Record<string, unknown>
+    const inner = strVal(obj, "content", "text", "output")
+    if (inner) text = inner
+    else if (parseAcpStatusEnvelope(obj)) text = ""
+  }
   let totalLines: number | undefined
   let isPartial = Boolean(
     numVal(rec.input, "StartLine", "EndLine", "offset", "limit") !== undefined,
@@ -187,6 +580,15 @@ export function extractReadContent(rec: ToolRecord): {
       totalLines = Number.parseInt(showingMatch[3], 10)
       if (startLine > 1 || endLine < totalLines) isPartial = true
       text = text.slice(showingMatch[0].length)
+    } else {
+      const readFileMatch = /^Read file [^\n]+?(?:,\s*lines (\d+)-(\d+))?\n/.exec(text)
+      if (readFileMatch) {
+        if (readFileMatch[1]) {
+          startLine = Number.parseInt(readFileMatch[1], 10)
+          isPartial = true
+        }
+        text = text.slice(readFileMatch[0].length)
+      }
     }
   }
 
@@ -209,7 +611,47 @@ export function extractReadContent(rec: ToolRecord): {
   }
 
   text = text.replace(/\n?\(End of file[^)]*\)\s*$/, "")
-  return { filePath, text, startLine, totalLines, isBinaryPlaceholder: false, isPartial }
+  // OpenCode V2 ends a cut-off read with "[Output truncated. Continue reading with offset: N]".
+  const truncated = /\n*[[(](?:Output truncated|File has more lines)[^\])]*[\])]\s*$/.exec(text)
+  if (truncated) {
+    text = text.slice(0, truncated.index)
+    isPartial = true
+  }
+  const endLine = text ? startLine + text.replace(/\n$/, "").split("\n").length - 1 : undefined
+  return { filePath, text, startLine, endLine, totalLines, isBinaryPlaceholder: false, isPartial }
+}
+
+/**
+ * Drops the Index/====/---/+++ lines that open each file in a unified diff, since the pane bar
+ * already names the file. A diff touching several files keeps one linked file row per file.
+ */
+function stripDiffFileHeaders(lines: readonly string[]): string[] {
+  const starts = (i: number) =>
+    /^(?:Index:\s|diff --git\s)/.test(lines[i]) ||
+    (lines[i].startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && lines[i + 2]?.startsWith("@@"))
+  const out: string[] = []
+  const fileRows = new Set<number>()
+  let file: string | undefined
+  let inHeader = false
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]
+    if (!inHeader && starts(i)) inHeader = true
+    if (inHeader) {
+      if (!l.startsWith("@@")) {
+        const named = /^Index:\s+(.+)$/.exec(l) ?? /^\+\+\+ (?:b\/)?([^\t]+)/.exec(l)
+        if (named && !file) file = named[1].trim()
+        continue
+      }
+      inHeader = false
+      if (file) {
+        fileRows.add(out.length)
+        out.push(`*** Update File: ${file}`)
+      }
+      file = undefined
+    }
+    out.push(l)
+  }
+  return fileRows.size > 1 ? out : out.filter((_, i) => !fileRows.has(i))
 }
 
 export function extractEditDiff(rec: ToolRecord): {
@@ -219,12 +661,21 @@ export function extractEditDiff(rec: ToolRecord): {
   readonly deletions: number
 } {
   let filePath = strVal(rec.input, "Path", "filePath", "path", "file_path", "file")
-  const metaDiff = strVal(rec.metadata, "diff")
+  let metaDiff = strVal(rec.metadata, "diff")
+  if (!metaDiff && Array.isArray(rec.metadata.files)) {
+    const patches = (rec.metadata.files as Array<Record<string, unknown>>)
+      .map((f) => {
+        if (!filePath && typeof f?.file === "string" && f.file.trim()) filePath = f.file.trim()
+        return typeof f?.patch === "string" ? f.patch : typeof f?.diff === "string" ? f.diff : ""
+      })
+      .filter(Boolean)
+    if (patches.length > 0) metaDiff = patches.join("\n")
+  }
   const patchText = strVal(rec.input, "patchText", "patch", "diff")
 
   let lines: string[] = []
   if (metaDiff) {
-    lines = metaDiff.replace(/\r\n/g, "\n").split("\n")
+    lines = stripDiffFileHeaders(metaDiff.replace(/\r\n/g, "\n").split("\n"))
   } else if (patchText) {
     lines = patchText.replace(/\r\n/g, "\n").split("\n")
     if (!filePath) {
@@ -290,10 +741,12 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
     const isLive = rec.status === "running" || rec.status === "streaming"
     const failedExit = !isLive && shell.exitCode !== undefined && shell.exitCode !== 0
 
+    // Every provider names the command; only some add a summary, so it goes in the muted detail.
     return {
       category: "shell",
       verb: "Shell",
-      title: summary || firstCmd || "Run command",
+      title: firstCmd || summary || "Run command",
+      detail: firstCmd && summary ? summary : undefined,
       cue: isLive ? "Running" : failedExit ? `exit ${shell.exitCode}` : undefined,
       cueTone: isLive ? "info" : failedExit ? "error" : "muted",
       exitCode: shell.exitCode,
@@ -301,22 +754,28 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
     }
   }
 
-  if (n === "read" || n === "acp_read_file" || n === "read_file" || n === "view_file") {
+  if (n === "read" || n === "acp_read_file" || n === "read_file" || n === "view_file" || n === "view_image") {
     const fp = strVal(rec.input, "Path", "filePath", "path", "file_path", "file")
     const info = classifyFilePath(fp)
     const { base, dir } = shortenPath(fp)
     const start = numVal(rec.input, "StartLine", "offset")
     const end = numVal(rec.input, "EndLine")
     const limit = numVal(rec.input, "limit")
+    // Prefer the lines the tool actually returned, which every provider reports the same way.
+    const read = rec.textOutput ? extractReadContent(rec) : undefined
     const range =
-      start !== undefined && end !== undefined
-        ? `L${start}–${end}`
-        : start !== undefined && limit !== undefined
-          ? `L${start}–${start + limit - 1}`
+      read?.endLine !== undefined
+        ? read.isPartial
+          ? `L${read.startLine}–${read.endLine}`
           : undefined
+        : start !== undefined && end !== undefined
+          ? `L${start}–${end}`
+          : start !== undefined && limit !== undefined
+            ? `L${start}–${start + limit - 1}`
+            : undefined
     return {
       category: "read",
-      verb: "Read",
+      verb: n === "view_image" ? "View" : "Read",
       title: base || "file",
       detail: dir || undefined,
       file: fp || undefined,
@@ -333,7 +792,14 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
     n === "patch" ||
     n === "apply_patch" ||
     n === "multi_edit" ||
-    n === "multiedit"
+    n === "multiedit" ||
+    n === "replace_file_content" ||
+    n === "multi_replace_file_content" ||
+    n === "acp_replace_file_content" ||
+    n === "acp_multi_replace_file_content" ||
+    n === "notebookedit" ||
+    n === "notebook_edit" ||
+    n === "text_editor_code_execution"
   ) {
     const diff = extractEditDiff(rec)
     const { base, dir } = shortenPath(diff.filePath)
@@ -349,7 +815,7 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
     }
   }
 
-  if (n === "write" || n === "acp_write_file" || n === "write_file") {
+  if (n === "write" || n === "acp_write_file" || n === "write_file" || n === "write_to_file" || n === "acp_write_to_file") {
     const fp = strVal(rec.input, "Path", "filePath", "path", "file_path", "file")
     const info = classifyFilePath(fp)
     const { base, dir } = shortenPath(fp)
@@ -369,35 +835,48 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
 
   if (
     n === "grep" ||
+    n === "grep_search" ||
     n === "glob" ||
     n === "find" ||
+    n === "find_by_name" ||
     n === "ls" ||
+    n === "list" ||
     n === "list_dir" ||
+    n === "file_search" ||
+    n === "file_search_call" ||
     n === "acp_grep" ||
+    n === "acp_grep_search" ||
     n === "acp_glob" ||
     n === "acp_find_by_name" ||
     n === "acp_list_dir"
   ) {
     const pat = strVal(rec.input, "pattern", "query", "Pattern", "Query", "path", "Path", "directory")
-    const lines = rec.textOutput
-      ? rec.textOutput.split("\n").filter((l) => l.trim().length > 0).length
-      : 0
+    const parsedSearch = parseSearchToolOutput(rec)
+    const count = parsedSearch.totalCount ?? parsedSearch.entries.length
     return {
       category: "search",
-      verb: n.includes("glob") || n.includes("find") || n.includes("list") ? "Find" : "Search",
+      verb: n.includes("glob") || n.includes("find") || n.includes("list") || n === "ls" ? "Find" : "Search",
       title: pat || n.replace(/^acp_/, ""),
-      cue: lines ? `${lines}` : undefined,
+      cue: count ? `${count}` : undefined,
       cueTone: "muted",
       duration,
     }
   }
 
-  if (n === "todowrite" || n === "acp_update_steps" || n === "update_steps") {
+  if (
+    n === "todowrite" ||
+    n === "todoread" ||
+    n === "acp_update_steps" ||
+    n === "update_steps" ||
+    n === "update_plan"
+  ) {
     const list = Array.isArray(rec.input.steps)
       ? rec.input.steps
       : Array.isArray(rec.input.todos)
         ? rec.input.todos
-        : []
+        : Array.isArray(rec.input.plan)
+          ? rec.input.plan
+          : []
     const done = list.filter((it) => {
       const s = String((it as Record<string, unknown>)?.status ?? "").toLowerCase()
       return s === "done" || s === "completed"
@@ -413,26 +892,119 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
   if (
     n === "web_search" ||
     n === "web_search_preview" ||
+    n === "web_search_call" ||
     n === "web_fetch" ||
+    n === "fetch_url" ||
+    n === "open_url" ||
     n.includes("websearch") ||
     n.includes("search_web") ||
-    n.includes("webfetch")
+    n.includes("webfetch") ||
+    n.includes("web_fetch")
   ) {
-    const q = strVal(rec.input, "query", "url", "Query", "Url")
+    const q = strVal(rec.input, "query", "url", "Query", "Url", "q")
+    const domain = strVal(rec.input, "domain", "Domain", "site")
+    const isFetch = n.includes("fetch") || n === "open_url"
+    const webParsed = parseWebToolOutput(rec)
+    const cue = webParsed.kind === "results" ? `${webParsed.items.length}` : undefined
     return {
       category: "web",
-      verb: n.includes("fetch") ? "Fetch" : "Search",
-      title: q || n,
+      verb: isFetch ? "Fetch" : "Search",
+      title: q || (webParsed.kind === "status" && webParsed.query ? webParsed.query : n.replace(/^acp_/, "")),
+      detail: domain || (isFetch && q ? safeHostname(q) : undefined) || undefined,
+      cue,
+      cueTone: "muted",
       duration,
     }
   }
 
-  if (n === "execute" || n === "oc_execute" || n === "code_interpreter" || n === "code_execution") {
-    const code = strVal(rec.input, "code", "script")
+  if (
+    n === "execute" ||
+    n === "oc_execute" ||
+    n === "code_interpreter" ||
+    n === "code_interpreter_call" ||
+    n === "code_execution" ||
+    n === "run_workflow" ||
+    n === "acp_run_workflow"
+  ) {
+    const code = strVal(rec.input, "code", "script", "Script", "Description")
+    // Name what the script called (its MCP servers and tools) and how many calls it made.
+    const calls = scriptCalls(rec)
+    const total = calls.reduce((sum, call) => sum + call.count, 0)
+    const sources = [...new Set(calls.map((call) => call.namespace ?? call.name))]
     return {
       category: "code",
       verb: "Run",
       title: code.split("\n")[0]?.slice(0, 72) || "script",
+      detail: sources.length ? sources.slice(0, 3).join(", ") + (sources.length > 3 ? ` +${sources.length - 3}` : "") : undefined,
+      cue: total ? `${total} ${total === 1 ? "call" : "calls"}` : undefined,
+      cueTone: calls.some((call) => call.status === "error") ? "error" : calls.some((call) => call.status === "running") ? "info" : "muted",
+      duration,
+    }
+  }
+
+  if (n === "skill") {
+    const id = strVal(rec.input, "id", "name", "skill") || strVal(rec.metadata, "name")
+    return {
+      category: "generic",
+      verb: "Skill",
+      title: id || "Load skill",
+      duration,
+    }
+  }
+
+  if (n === "question" || n === "ask_question" || n === "acp_ask_question" || n === "askuserquestion") {
+    const qs = Array.isArray(rec.input.questions) ? (rec.input.questions as Array<Record<string, unknown>>) : []
+    const first = qs[0]
+    const label = first ? strVal(first, "header", "question") : strVal(rec.input, "question")
+    return {
+      category: "generic",
+      verb: "Question",
+      title: label || (qs.length ? `${qs.length} questions` : "Ask user"),
+      cue: qs.length > 1 ? `${qs.length}` : undefined,
+      cueTone: "muted",
+      duration,
+    }
+  }
+
+  if (
+    n === "subagent" ||
+    n === "task" ||
+    n === "agent" ||
+    n === "invoke_subagent" ||
+    n === "acp_invoke_subagent"
+  ) {
+    const desc = strVal(rec.input, "description", "Role", "agent", "TypeName", "subagent_type")
+    const role = strVal(rec.input, "agent", "TypeName")
+    return {
+      category: "generic",
+      verb: "Subagent",
+      title: desc || "Background task",
+      detail: role && role !== desc ? role : undefined,
+      duration,
+    }
+  }
+
+  const mcp = mcpCallOf(rec)
+  if (mcp) {
+    return {
+      category: "mcp",
+      verb: mcp.builtin ? "Call" : "MCP",
+      title: mcp.tool || "Call tool",
+      detail: mcp.server || undefined,
+      cue: rec.status === "error" ? "error" : repeatCue(rec),
+      cueTone: rec.status === "error" ? "error" : "muted",
+      duration,
+    }
+  }
+
+  // Code Mode's own helpers, when a script calls them.
+  if (rec.metadata.fromExecute && (n === "search" || n === "llm")) {
+    return {
+      category: "generic",
+      verb: n === "search" ? "Find tools" : "LLM",
+      title: strVal(rec.input, "query", "prompt").split("\n")[0]?.slice(0, 72) ?? "",
+      cue: repeatCue(rec),
+      cueTone: "muted",
       duration,
     }
   }
@@ -451,10 +1023,43 @@ export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
     title: filePart?.base ?? (firstArg ? String(firstArg[1]).slice(0, 72) : ""),
     detail: filePart?.dir || undefined,
     file,
-    cue: rec.status === "error" ? "error" : undefined,
+    cue: rec.status === "error" ? "error" : repeatCue(rec),
     cueTone: rec.status === "error" ? "error" : "muted",
     duration,
   }
+}
+
+/** "×3" when a Code Mode loop made the same call several times in a row. */
+function repeatCue(rec: ToolRecord): string | undefined {
+  const count = numVal(rec.metadata, "repeatCount")
+  return count && count > 1 ? `×${count}` : undefined
+}
+
+// Code Mode namespaces that belong to OpenCode itself rather than to an MCP server.
+const BUILTIN_NAMESPACES = new Set(["opencode", "automation"])
+
+/**
+ * An MCP call, drawn the same way wherever it ran: from a Code Mode script (`server.tool`) or directly by a provider
+ * (Antigravity's `call_mcp_tool`).
+ */
+export function mcpCallOf(
+  rec: ToolRecord,
+): { server: string; tool: string; args: Record<string, unknown>; builtin: boolean } | undefined {
+  const n = normalizedToolName(rec.name)
+  if (n === "acp_call_mcp_tool" || n === "call_mcp_tool") {
+    const args = rec.input.Arguments ?? rec.input.arguments ?? rec.input.args
+    return {
+      server: strVal(rec.input, "ServerName", "server", "serverName"),
+      tool: strVal(rec.input, "ToolName", "tool", "toolName"),
+      args: args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {},
+      builtin: false,
+    }
+  }
+  const name = rec.name.replace(/^(?:functions[.:]+|oc:)/i, "")
+  const dot = name.indexOf(".")
+  if (dot <= 0 || dot === name.length - 1) return undefined
+  const server = name.slice(0, dot)
+  return { server, tool: name.slice(dot + 1), args: rec.input, builtin: BUILTIN_NAMESPACES.has(server) }
 }
 
 // ── Shared inline controls & sub-views ────────────────────────────
@@ -1239,7 +1844,16 @@ function EditDiffView(props: { readonly rec: ToolRecord } & RawControlProps): JS
       </div>
       <Show
         when={diff().lines.length > 0}
-        fallback={<div class="octc-empty">{props.rec.textOutput || "Patch applied"}</div>}
+        fallback={
+          <div class="octc-empty">
+            {(() => {
+              const t = unwrapJsonString(props.rec.textOutput || "").trim()
+              const parsed = tryParseJson(t)
+              if (!t || (parsed !== undefined && parseAcpStatusEnvelope(parsed))) return "Patch applied"
+              return t
+            })()}
+          </div>
+        }
       >
         <pre class="octc-diff-pre">
           <For each={diff().lines.slice(0, 400)}>
@@ -1279,18 +1893,20 @@ function SearchResultsView(props: { readonly rec: ToolRecord } & RawControlProps
   // Directory listings print names relative to a folder (and folders themselves), so only search
   // and find results link their lines.
   const listsFiles = () => !/(?:^|_)(?:ls|list_dir|list)$/.test(normalizedToolName(props.rec.name))
-  const lines = createMemo(() =>
-    props.rec.textOutput
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .filter((l) => l.trim().length > 0)
-      .slice(0, 200),
-  )
+  const parsed = createMemo(() => parseSearchToolOutput(props.rec))
+  const countLabel = () => {
+    const n = parsed().totalCount ?? parsed().entries.length
+    return `${n} ${n === 1 ? "result" : "results"}`
+  }
+
   return (
     <div class="octc-pane">
       <div class="octc-pane-bar">
-        <span class="octc-pane-meta">{`${lines().length} results`}</span>
+        <span class="octc-pane-meta">{countLabel()}</span>
         <div class="octc-pane-actions">
+          <Show when={props.rec.textOutput}>
+            <CopyAction text={unwrapJsonString(props.rec.textOutput)} />
+          </Show>
           <TextActionBtn
             label={props.showRaw ? "Pretty" : "Raw"}
             active={props.showRaw}
@@ -1298,40 +1914,60 @@ function SearchResultsView(props: { readonly rec: ToolRecord } & RawControlProps
           />
         </div>
       </div>
-      <Show when={lines().length > 0} fallback={<div class="octc-empty">No matches</div>}>
+      <Show
+        when={parsed().entries.length > 0}
+        fallback={<div class="octc-empty">{parsed().statusMessage || "No matches"}</div>}
+      >
         <ul class="octc-search-list">
-          <For each={lines()}>
-            {(line) => {
-              const m = /^([^:\s]+):(\d+):(.*)$/.exec(line)
-              if (m) {
-                const { base, dir } = shortenPath(m[1])
+          <For each={parsed().entries}>
+            {(entry) => {
+              if (entry.filePath && entry.line !== undefined) {
+                const { base, dir } = shortenPath(entry.filePath)
                 return (
                   <li class="octc-search-row">
-                    <FileLink path={m[1]} class="octc-search-file">
+                    <FileLink path={entry.filePath} class="octc-search-file">
                       {dir ? `${dir}/` : ""}
-                      <strong>{base}</strong>:{m[2]}
+                      <strong>{base}</strong>:{entry.line}
                     </FileLink>
-                    <code class="octc-search-snip">{m[3].trim()}</code>
+                    <Show when={entry.snippet}>
+                      {(snip) => <code class="octc-search-snip">{snip()}</code>}
+                    </Show>
                   </li>
                 )
               }
-              // Glob results list one path per line; grep groups matches under a "path:" line.
-              const path = line.trim().replace(/:$/, "")
+              if (entry.filePath && entry.snippet) {
+                const { base, dir } = shortenPath(entry.filePath)
+                return (
+                  <li class="octc-search-row">
+                    <FileLink path={entry.filePath} class="octc-search-file">
+                      {dir ? `${dir}/` : ""}
+                      <strong>{base}</strong>
+                    </FileLink>
+                    <code class="octc-search-snip">{entry.snippet}</code>
+                  </li>
+                )
+              }
+              const display = entry.text ?? entry.filePath ?? ""
               return (
                 <li class="octc-search-row">
                   <Show
-                    when={listsFiles() && looksLikeFilePath(path)}
-                    fallback={<span class="octc-search-file">{homePrefix(line)}</span>}
+                    when={listsFiles() && entry.filePath}
+                    fallback={<span class="octc-search-file">{homePrefix(display)}</span>}
                   >
-                    <FileLink path={path} class="octc-search-file">
-                      {homePrefix(line)}
-                    </FileLink>
+                    {(fp) => (
+                      <FileLink path={fp()} class="octc-search-file">
+                        {homePrefix(display)}
+                      </FileLink>
+                    )}
                   </Show>
                 </li>
               )
             }}
           </For>
         </ul>
+      </Show>
+      <Show when={parsed().note}>
+        {(note) => <div class="octc-trunc-note">{note()}</div>}
       </Show>
     </div>
   )
@@ -1343,12 +1979,14 @@ function StepsToolView(props: { readonly rec: ToolRecord } & RawControlProps): J
       ? props.rec.input.steps
       : Array.isArray(props.rec.input.todos)
         ? props.rec.input.todos
-        : []
+        : Array.isArray(props.rec.input.plan)
+          ? props.rec.input.plan
+          : []
     return raw.map((it) => {
       const o = (it ?? {}) as Record<string, unknown>
       const st = String(o.status ?? "pending").toLowerCase()
       return {
-        title: String(o.title ?? o.content ?? o.label ?? ""),
+        title: String(o.title ?? o.step ?? o.content ?? o.label ?? ""),
         status: st === "completed" ? "done" : st === "in_progress" ? "active" : st,
       }
     })
@@ -1388,29 +2026,500 @@ function StepsToolView(props: { readonly rec: ToolRecord } & RawControlProps): J
   )
 }
 
-function GenericToolView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
-  const entries = createMemo(() => Object.entries(props.rec.input))
-  const formattedOut = createMemo(() => {
-    const t = props.rec.textOutput.trim()
-    if (!t) return { kind: "empty" as const, text: "" }
-    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
-      try {
-        return { kind: "json" as const, text: JSON.stringify(JSON.parse(t), null, 2) }
-      } catch {
-        // Fall through
+function WebToolView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
+  const parsed = createMemo(() => parseWebToolOutput(props.rec))
+  const url = () => strVal(props.rec.input, "url", "Url")
+  const query = () => strVal(props.rec.input, "query", "Query", "q")
+  const domain = () => strVal(props.rec.input, "domain", "Domain", "site")
+
+  const copyPayload = () => {
+    const p = parsed()
+    if (p.kind === "results") {
+      const links = p.items.map((it) => `- ${it.title} (${it.url})`).join("\n")
+      return p.summary ? `${p.summary}\n\n${links}` : links
+    }
+    if (p.kind === "markdown") return p.text
+    if (p.kind === "json") return p.formatted
+    if (p.kind === "status") return p.query
+    return props.rec.textOutput
+  }
+
+  const headerMeta = () => {
+    const p = parsed()
+    if (p.kind === "results") return `${p.items.length} ${p.items.length === 1 ? "source" : "sources"}`
+    if (p.kind === "json") return p.summary
+    if (p.kind === "status") {
+      return p.status === "completed" ? "Completed" : p.status
+    }
+    return undefined
+  }
+
+  return (
+    <div class="octc-pane">
+      <div class="octc-pane-bar">
+        <Show
+          when={url()}
+          fallback={
+            <span class="octc-pane-path">
+              {query() || (parsed().kind === "status" ? (parsed() as { query: string }).query : "") || "Web"}
+            </span>
+          }
+        >
+          {(u) => (
+            <a
+              class="octc-md-link octc-pane-path"
+              href={isSafeUrl(u()) ? u() : undefined}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {u()}
+            </a>
+          )}
+        </Show>
+        <div class="octc-pane-actions">
+          <Show when={headerMeta()}>
+            {(m) => <span class="octc-pane-meta">{m()}</span>}
+          </Show>
+          <Show when={copyPayload()}>
+            {(txt) => <CopyAction text={txt()} />}
+          </Show>
+          <TextActionBtn
+            label={props.showRaw ? "Pretty" : "Raw"}
+            active={props.showRaw}
+            onClick={props.onToggleRaw}
+          />
+        </div>
+      </div>
+
+      {(() => {
+        const p = parsed()
+        if (p.kind === "empty") {
+          return (
+            <div class="octc-empty">
+              {props.rec.metadata.fromExecute
+                ? "This request ran inside a Code Mode script. OpenCode keeps only the script's result, not each response."
+                : props.rec.status === "completed" || props.rec.status === "error"
+                  ? "No output"
+                  : "Searching…"}
+            </div>
+          )
+        }
+        if (p.kind === "status") {
+          return (
+            <div class="octc-web-status">
+              <div class="octc-web-status-query">{p.query || "Web search"}</div>
+              <div class="octc-web-status-meta">
+                <Show when={p.domain || domain()}>
+                  {(d) => <span class="octc-web-domain">{d()}</span>}
+                </Show>
+                <span>
+                  {p.status === "error"
+                    ? "Search did not complete."
+                    : "Search completed — results were returned directly to the model."}
+                </span>
+              </div>
+            </div>
+          )
+        }
+        if (p.kind === "results") {
+          return (
+            <>
+              <Show when={p.summary}>
+                {(sum) => (
+                  <div class="octc-web-summary">
+                    <MarkdownFilePreview text={sum().slice(0, 8000)} />
+                  </div>
+                )}
+              </Show>
+              <ul class="octc-web-results">
+                <For each={p.items.slice(0, 50)}>
+                  {(item) => (
+                    <li class="octc-web-result">
+                      <div class="octc-web-result-head">
+                        <Show
+                          when={isSafeUrl(item.url)}
+                          fallback={<span class="octc-web-result-title">{item.title}</span>}
+                        >
+                          <a
+                            class="octc-web-result-title"
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {item.title}
+                          </a>
+                        </Show>
+                        <Show when={item.host || item.meta}>
+                          <span class="octc-web-result-meta">
+                            {[item.host, item.meta].filter(Boolean).join(" · ")}
+                          </span>
+                        </Show>
+                      </div>
+                      <Show when={item.snippet}>
+                        {(snip) => <div class="octc-web-result-snippet">{snip()}</div>}
+                      </Show>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </>
+          )
+        }
+        if (p.kind === "json") {
+          return <SyntaxCodeView code={p.formatted} language="json" startLine={1} />
+        }
+        return <MarkdownFilePreview text={p.text.slice(0, 12000)} />
+      })()}
+    </div>
+  )
+}
+
+export interface ScriptCall {
+  /** The MCP server or tool namespace, e.g. `chrome-devtools` for `chrome-devtools.list_pages`. */
+  readonly namespace?: string
+  readonly name: string
+  readonly status: "running" | "completed" | "error"
+  readonly input: Record<string, unknown>
+  readonly summary: string
+  /** Consecutive identical calls (a loop) collapse into one row. */
+  readonly count: number
+}
+
+function scriptCallSummary(tool: string, input: Record<string, unknown>): string {
+  if (tool === "fetch") return [strVal(input, "method"), strVal(input, "url")].filter(Boolean).join(" ")
+  const primary = strVal(input, "url", "path", "filePath", "query", "command", "pattern", "directory", "name", "id")
+  if (primary) return primary
+  return Object.entries(input)
+    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
+    .join("  ")
+    .replace(/\s+/g, " ")
+}
+
+/** The tools a Code Mode script called, in order, from OpenCode's `metadata.toolCalls`. */
+export function scriptCalls(rec: ToolRecord): ScriptCall[] {
+  const raw = rec.metadata.toolCalls
+  if (!Array.isArray(raw)) return []
+  const calls: ScriptCall[] = []
+  let lastKey = ""
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const call = item as Record<string, unknown>
+    const tool = typeof call.tool === "string" ? call.tool.trim() : ""
+    if (!tool) continue
+    const input =
+      call.input && typeof call.input === "object" && !Array.isArray(call.input)
+        ? (call.input as Record<string, unknown>)
+        : {}
+    const status = call.status === "running" || call.status === "error" ? call.status : "completed"
+    const key = `${tool}:${JSON.stringify(input)}`
+    const last = calls[calls.length - 1]
+    if (last && key === lastKey) {
+      calls[calls.length - 1] = {
+        ...last,
+        count: last.count + 1,
+        status: last.status === "error" || status === "error" ? "error" : status,
+      }
+      continue
+    }
+    lastKey = key
+    const dot = tool.lastIndexOf(".")
+    calls.push({
+      namespace: dot > 0 ? tool.slice(0, dot) : undefined,
+      name: dot > 0 ? tool.slice(dot + 1) : tool,
+      status,
+      input,
+      summary: scriptCallSummary(tool, input),
+      count: 1,
+    })
+  }
+  return calls
+}
+
+function CodeToolView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
+  const code = () => strVal(props.rec.input, "code", "script", "Script")
+  const calls = createMemo(() => scriptCalls(props.rec))
+  const callTotal = () => calls().reduce((sum, call) => sum + call.count, 0)
+  const lang = () =>
+    ["code_interpreter", "code_interpreter_call", "code_execution", "run_workflow", "acp_run_workflow"].includes(
+      normalizedToolName(props.rec.name),
+    )
+      ? "python"
+      : "js"
+  const outputView = createMemo(() => {
+    const raw = unwrapJsonString(props.rec.textOutput || "")
+    const trimmed = raw.trim()
+    if (!trimmed) return { kind: "empty" as const, text: "" }
+    if (props.rec.status !== "running") {
+      const parsed = tryParseJson(trimmed)
+      if (parsed !== undefined) {
+        const env = parseAcpStatusEnvelope(parsed)
+        if (env) return { kind: "empty" as const, text: "" }
+        return { kind: "json" as const, text: JSON.stringify(parsed, null, 2) }
       }
     }
-    if (hasAnsiCodes(t)) return { kind: "ansi" as const, text: props.rec.textOutput }
-    return { kind: "text" as const, text: props.rec.textOutput }
+    return { kind: "ansi" as const, text: raw }
   })
 
   return (
     <div class="octc-pane">
       <div class="octc-pane-bar">
-        <span class="octc-pane-meta">{props.rec.name}</span>
+        <span class="octc-pane-meta">
+          {callTotal() ? `Execute · ${callTotal()} ${callTotal() === 1 ? "call" : "calls"}` : "Execute"}
+        </span>
         <div class="octc-pane-actions">
-          <Show when={props.rec.textOutput}>
-            <CopyAction text={props.rec.textOutput} />
+          <Show when={outputView().text || code()}>
+            <CopyAction text={outputView().text || code()} />
+          </Show>
+          <TextActionBtn
+            label={props.showRaw ? "Pretty" : "Raw"}
+            active={props.showRaw}
+            onClick={props.onToggleRaw}
+          />
+        </div>
+      </div>
+      <Show when={code()}>
+        {(src) => <SyntaxCodeView code={src()} language={lang()} />}
+      </Show>
+      <Show when={outputView().kind === "json"}>
+        <div class="octc-code-out">
+          <SyntaxCodeView code={outputView().text} language="json" />
+        </div>
+      </Show>
+      <Show when={outputView().kind === "ansi"}>
+        <div class="octc-code-out">
+          <AnsiOutput text={outputView().text} live={props.rec.status === "running"} />
+        </div>
+      </Show>
+    </div>
+  )
+}
+
+function SkillToolView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
+  const skillName = () => strVal(props.rec.input, "id", "name", "skill") || strVal(props.rec.metadata, "name") || "skill"
+  const body = createMemo(() => {
+    let text = unwrapJsonString(props.rec.textOutput || "").trim()
+    const tag = /^<skill_content\b[^>]*>\n?([\s\S]*?)(?:\n?<\/skill_content>)?\s*$/i.exec(text)
+    if (tag) text = tag[1].trim()
+    return text
+  })
+
+  return (
+    <div class="octc-pane">
+      <div class="octc-pane-bar">
+        <span class="octc-pane-meta">{skillName()}</span>
+        <div class="octc-pane-actions">
+          <Show when={body()}>
+            <CopyAction text={body()} />
+          </Show>
+          <TextActionBtn
+            label={props.showRaw ? "Pretty" : "Raw"}
+            active={props.showRaw}
+            onClick={props.onToggleRaw}
+          />
+        </div>
+      </div>
+      <Show when={body()} fallback={<div class="octc-empty">Skill loaded</div>}>
+        <MarkdownFilePreview text={body().slice(0, 12000)} />
+      </Show>
+    </div>
+  )
+}
+
+function QuestionToolView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
+  const questions = createMemo(() => {
+    const raw = Array.isArray(props.rec.input.questions) ? props.rec.input.questions : []
+    return raw
+      .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+      .map((q) => {
+        const opts = Array.isArray(q.options)
+          ? q.options
+              .map((o) =>
+                typeof o === "string"
+                  ? o
+                  : o && typeof o === "object"
+                    ? strVal(o as Record<string, unknown>, "label", "title", "value")
+                    : "",
+              )
+              .filter(Boolean)
+          : []
+        return {
+          header: strVal(q, "header"),
+          prompt: strVal(q, "question", "prompt", "text"),
+          options: opts,
+        }
+      })
+  })
+
+  const answerText = createMemo(() => {
+    const raw = unwrapJsonString(props.rec.textOutput || "").trim()
+    const parsed = tryParseJson(raw)
+    if (parsed !== undefined && parseAcpStatusEnvelope(parsed)) return ""
+    return raw.replace(/^User has answered your questions:\s*/i, "").replace(/\.\s*You can now continue[\s\S]*$/i, "").trim()
+  })
+
+  return (
+    <div class="octc-pane">
+      <div class="octc-pane-bar">
+        <span class="octc-pane-meta">
+          {questions().length === 1 ? "1 question" : `${questions().length || 1} questions`}
+        </span>
+        <div class="octc-pane-actions">
+          <TextActionBtn
+            label={props.showRaw ? "Pretty" : "Raw"}
+            active={props.showRaw}
+            onClick={props.onToggleRaw}
+          />
+        </div>
+      </div>
+      <div class="octc-qa-list">
+        <For each={questions()}>
+          {(q) => (
+            <div class="octc-qa-item">
+              <div class="octc-qa-prompt">{q.prompt || q.header}</div>
+              <Show when={q.options.length > 0}>
+                <div class="octc-qa-options">
+                  <For each={q.options}>
+                    {(opt) => <span class="octc-qa-opt">{opt}</span>}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          )}
+        </For>
+        <Show when={answerText()}>
+          {(ans) => (
+            <div class="octc-qa-answer">
+              <span class="octc-qa-answer-label">Answer</span>
+              <span>{ans()}</span>
+            </div>
+          )}
+        </Show>
+      </div>
+    </div>
+  )
+}
+
+function SubagentToolView(props: { readonly rec: ToolRecord } & RawControlProps): JSX.Element {
+  const role = () => strVal(props.rec.input, "agent", "TypeName", "Role", "subagent_type") || "subagent"
+  const prompt = () => strVal(props.rec.input, "prompt", "Prompt")
+  const output = createMemo(() => {
+    const raw = unwrapJsonString(props.rec.textOutput || "").trim()
+    const parsed = tryParseJson(raw)
+    if (parsed !== undefined) {
+      const env = parseAcpStatusEnvelope(parsed)
+      if (env) return env.title || ""
+    }
+    return raw
+  })
+
+  return (
+    <div class="octc-pane">
+      <div class="octc-pane-bar">
+        <span class="octc-pane-meta">{role()}</span>
+        <div class="octc-pane-actions">
+          <Show when={output() || prompt()}>
+            <CopyAction text={output() || prompt()} />
+          </Show>
+          <TextActionBtn
+            label={props.showRaw ? "Pretty" : "Raw"}
+            active={props.showRaw}
+            onClick={props.onToggleRaw}
+          />
+        </div>
+      </div>
+      <Show when={prompt()}>
+        {(p) => (
+          <div class="octc-subagent-prompt">
+            {p().length > 320 ? `${p().slice(0, 319)}…` : p()}
+          </div>
+        )}
+      </Show>
+      <Show when={output()} fallback={<div class="octc-empty">Running in background</div>}>
+        {(out) => <MarkdownFilePreview text={out().slice(0, 12000)} />}
+      </Show>
+    </div>
+  )
+}
+
+function formatInputValue(v: unknown): string {
+  if (typeof v === "string") return v.length > 260 ? `${v.slice(0, 259)}…` : v
+  if (typeof v === "number" || typeof v === "boolean") return String(v)
+  if (v === null || v === undefined) return "—"
+  if (Array.isArray(v)) {
+    if (v.length === 0) return "[]"
+    if (v.every((x) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")) {
+      const joined = v.map(String).join(", ")
+      return joined.length > 240 ? `${joined.slice(0, 239)}…` : joined
+    }
+    return `${v.length} ${v.length === 1 ? "item" : "items"}`
+  }
+  if (typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>)
+    if (entries.length === 0) return "{}"
+    if (
+      entries.length <= 4 &&
+      entries.every(([, val]) => typeof val === "string" || typeof val === "number" || typeof val === "boolean")
+    ) {
+      return entries.map(([k, val]) => `${k}: ${String(val)}`).join(" · ").slice(0, 240)
+    }
+    return `${entries.length} fields`
+  }
+  return String(v)
+}
+
+function isFlatPrimitiveObject(v: unknown): v is Record<string, string | number | boolean | null> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false
+  const entries = Object.entries(v as Record<string, unknown>)
+  if (entries.length === 0 || entries.length > 12) return false
+  return entries.every(
+    ([, val]) => val === null || typeof val === "string" || typeof val === "number" || typeof val === "boolean",
+  )
+}
+
+function GenericToolView(
+  props: {
+    readonly rec: ToolRecord
+    /** Overrides for tools whose real arguments sit inside their input, as an MCP call's do. */
+    readonly label?: string
+    readonly args?: Record<string, unknown>
+  } & RawControlProps,
+): JSX.Element {
+  const entries = createMemo(() => Object.entries(props.args ?? props.rec.input))
+  const formattedOut = createMemo(() => {
+    const raw = unwrapJsonString(props.rec.textOutput || "")
+    const t = raw.trim()
+    if (!t) return { kind: "empty" as const, text: "" }
+    const parsed = tryParseJson(t)
+    if (parsed !== undefined) {
+      const env = parseAcpStatusEnvelope(parsed)
+      if (env) {
+        if (env.empty) return { kind: "empty" as const, text: "" }
+        const label = env.status === "completed" ? "Completed" : env.status || env.title || "Completed"
+        return { kind: "status" as const, text: label }
+      }
+      if (isFlatPrimitiveObject(parsed)) {
+        return {
+          kind: "kv" as const,
+          text: JSON.stringify(parsed, null, 2),
+          pairs: Object.entries(parsed),
+        }
+      }
+      return { kind: "json" as const, text: JSON.stringify(parsed, null, 2) }
+    }
+    if (hasAnsiCodes(t)) return { kind: "ansi" as const, text: raw }
+    if (/^(?:#{1,4}\s+|[-*]\s+|\*\*)/m.test(t) && t.includes("\n")) {
+      return { kind: "markdown" as const, text: raw }
+    }
+    return { kind: "text" as const, text: raw }
+  })
+
+  return (
+    <div class="octc-pane">
+      <div class="octc-pane-bar">
+        <span class="octc-pane-meta">{props.label ?? props.rec.name}</span>
+        <div class="octc-pane-actions">
+          <Show when={formattedOut().text}>
+            <CopyAction text={formattedOut().text} />
           </Show>
           <TextActionBtn
             label={props.showRaw ? "Pretty" : "Raw"}
@@ -1425,9 +2534,27 @@ function GenericToolView(props: { readonly rec: ToolRecord } & RawControlProps):
             {([k, v]) => (
               <div class="octc-kv-row">
                 <span class="octc-kv-k">{k}</span>
-                <span class="octc-kv-v">
-                  {typeof v === "string" ? v.slice(0, 300) : JSON.stringify(v).slice(0, 300)}
-                </span>
+                <span class="octc-kv-v">{formatInputValue(v)}</span>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+      <Show when={formattedOut().kind === "status"}>
+        <div class="octc-empty">{formattedOut().text}</div>
+      </Show>
+      <Show when={formattedOut().kind === "empty" && props.rec.metadata.fromExecute}>
+        <div class="octc-empty">
+          This call ran inside a Code Mode script. OpenCode keeps only the script's result, not each call's.
+        </div>
+      </Show>
+      <Show when={formattedOut().kind === "kv"}>
+        <div class="octc-kv-list octc-kv-output">
+          <For each={(formattedOut() as { pairs: [string, unknown][] }).pairs}>
+            {([k, v]) => (
+              <div class="octc-kv-row">
+                <span class="octc-kv-k">{k}</span>
+                <span class="octc-kv-v">{formatInputValue(v)}</span>
               </div>
             )}
           </For>
@@ -1438,6 +2565,9 @@ function GenericToolView(props: { readonly rec: ToolRecord } & RawControlProps):
       </Show>
       <Show when={formattedOut().kind === "ansi"}>
         <AnsiOutput text={formattedOut().text} />
+      </Show>
+      <Show when={formattedOut().kind === "markdown"}>
+        <MarkdownFilePreview text={formattedOut().text.slice(0, 12000)} />
       </Show>
       <Show when={formattedOut().kind === "text"}>
         <pre class="octc-plain-out">{formattedOut().text.slice(0, 8000)}</pre>
@@ -1507,7 +2637,14 @@ export function ToolBodyView(
       ) : props.category === "write" ? (
         <FilePreviewRenderer
           filePath={strVal(props.rec.input, "Path", "filePath", "path", "file_path", "file")}
-          text={strVal(props.rec.input, "Content", "content") || props.rec.textOutput}
+          text={(() => {
+            const c = strVal(props.rec.input, "Content", "content")
+            if (c) return c
+            const out = unwrapJsonString(props.rec.textOutput || "").trim()
+            const parsed = tryParseJson(out)
+            if (parsed !== undefined && parseAcpStatusEnvelope(parsed)) return ""
+            return out
+          })()}
           startLine={1}
           files={props.rec.files}
           showRaw={props.showRaw}
@@ -1520,77 +2657,35 @@ export function ToolBodyView(
       ) : props.category === "steps" ? (
         <StepsToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
       ) : props.category === "web" ? (
-        <div class="octc-pane">
-          <div class="octc-pane-bar">
-            <Show
-              when={strVal(props.rec.input, "url", "Url")}
-              fallback={<span class="octc-pane-meta">{strVal(props.rec.input, "query", "Query") || "Web"}</span>}
-            >
-              {(u) => (
-                <a
-                  class="octc-md-link octc-pane-path"
-                  href={isSafeUrl(u()) ? u() : undefined}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {u()}
-                </a>
-              )}
-            </Show>
-            <div class="octc-pane-actions">
-              <TextActionBtn
-                label={props.showRaw ? "Pretty" : "Raw"}
-                active={props.showRaw}
-                onClick={props.onToggleRaw}
-              />
-            </div>
-          </div>
-          <Show
-            when={props.rec.textOutput}
-            fallback={
-              <div class="octc-empty">
-                {props.rec.metadata.fromExecute
-                  ? "This request ran inside a Code Mode script. OpenCode keeps only the script's result, not each response."
-                  : props.rec.status === "completed" || props.rec.status === "error"
-                    ? "No output"
-                    : "Loading…"}
-              </div>
-            }
-          >
-            {props.rec.executed && /^\s*(?:\{|\[)/.test(props.rec.textOutput) ? (
-              <SyntaxCodeView code={props.rec.textOutput} language="json" />
-            ) : (
-              <MarkdownFilePreview text={props.rec.textOutput.slice(0, 12000)} />
-            )}
-          </Show>
-        </div>
+        <WebToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
       ) : props.category === "code" ? (
-        <div class="octc-pane">
-          <div class="octc-pane-bar">
-            <span class="octc-pane-meta">Execute</span>
-            <div class="octc-pane-actions">
-              <TextActionBtn
-                label={props.showRaw ? "Pretty" : "Raw"}
-                active={props.showRaw}
-                onClick={props.onToggleRaw}
-              />
-            </div>
-          </div>
-          <Show when={strVal(props.rec.input, "code", "script")}>
-            {(code) => (
-              <SyntaxCodeView
-                code={code()}
-                language={["code_interpreter", "code_execution"].includes(normalizedToolName(props.rec.name)) ? "python" : "js"}
-              />
-            )}
-          </Show>
-          <Show when={props.rec.textOutput}>
-            <AnsiOutput text={props.rec.textOutput} live={props.rec.status === "running"} />
-          </Show>
-        </div>
-      ) : (
-        <GenericToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
-      )}
+        <CodeToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
+      ) : props.category === "mcp" ? (
+        (() => {
+          const call = mcpCallOf(props.rec)
+          return (
+            <GenericToolView
+              rec={props.rec}
+              label={call ? [call.server, call.tool].filter(Boolean).join(" · ") : undefined}
+              args={call?.args}
+              showRaw={props.showRaw}
+              onToggleRaw={props.onToggleRaw}
+            />
+          )
+        })()
+      ) : (() => {
+        const n = normalizedToolName(props.rec.name)
+        if (n === "skill") {
+          return <SkillToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
+        }
+        if (n === "question" || n === "ask_question" || n === "acp_ask_question" || n === "askuserquestion") {
+          return <QuestionToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
+        }
+        if (n === "subagent" || n === "task" || n === "agent" || n === "invoke_subagent" || n === "acp_invoke_subagent") {
+          return <SubagentToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
+        }
+        return <GenericToolView rec={props.rec} showRaw={props.showRaw} onToggleRaw={props.onToggleRaw} />
+      })()}
       <Show when={props.category !== "read" && props.category !== "write" && props.rec.files.length}>
         <ul class="octc-search-list">
           <For each={props.rec.files}>

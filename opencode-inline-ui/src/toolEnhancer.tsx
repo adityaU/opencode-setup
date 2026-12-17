@@ -267,14 +267,49 @@ function enhanceTimelineGroups(root: ParentNode): void {
   }
 }
 
+// OpenCode's "New Code Mode timeline" splits a script into one row per call, with ids like `<script id>:call:2`.
+const SCRIPT_ROW_ID = /^(.+?):(?:call:\d+|error)$/
+const hiddenScriptRows = new Set<HTMLElement>()
+
+/**
+ * Folds a script's split-out rows back into one Code Mode card: the script's first row shows the card (its code, calls
+ * and output) and the rest are hidden. Returns the row wrappers it handled so the generic pass leaves them alone.
+ */
+function groupScriptRows(root: ParentNode): Set<HTMLElement> {
+  const handled = new Set<HTMLElement>()
+  const hidden = new Set<HTMLElement>()
+  const anchored = new Set<string>()
+  for (const wrapper of root.querySelectorAll<HTMLElement>('[data-component="tool-part-wrapper"][data-timeline-part-id]')) {
+    const scriptId = SCRIPT_ROW_ID.exec(wrapper.dataset.timelinePartId ?? "")?.[1]
+    if (!scriptId || !peekToolRecord(scriptId)) continue
+    handled.add(wrapper)
+    if (!anchored.has(scriptId)) {
+      anchored.add(scriptId)
+      enhancePart(wrapper, "tool", [scriptId])
+      continue
+    }
+    const row = wrapper.closest<HTMLElement>('[data-slot="context-tool-group-item"]') ?? wrapper
+    row.dataset.octcScriptHidden = "true"
+    hidden.add(row)
+  }
+  for (const row of hiddenScriptRows) {
+    if (!hidden.has(row)) delete row.dataset.octcScriptHidden
+  }
+  hiddenScriptRows.clear()
+  for (const row of hidden) hiddenScriptRows.add(row)
+  return handled
+}
+
 export function scanTools(root: ParentNode = document): void {
   enhanceTimelineGroups(root)
   enhanceShellEvents(root)
   enhanceUsagePanels(root)
+  const scriptRows = groupScriptRows(root)
   const toolWrappers = root.querySelectorAll<HTMLElement>(
     '[data-component="tool-part-wrapper"][data-timeline-part-id], [data-component="read-tool-group"][data-timeline-part-ids]',
   )
   for (const w of toolWrappers) {
+    if (scriptRows.has(w)) continue
     const hasNestedTools = w.dataset.component === "read-tool-group" && w.querySelector('[data-component="tool-part-wrapper"]')
     enhancePart(w, "tool", hasNestedTools ? [] : timelinePartIds(w))
   }

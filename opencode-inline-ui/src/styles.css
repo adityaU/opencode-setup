@@ -1387,6 +1387,10 @@
   flex: 1;
 }
 
+.ocui-flex-item:has(> .ocui-blocks > .ocui-btn-row) {
+  flex: 0 1 auto;
+}
+
 /* ── Tabs ────────────────────────────────────────────────────────── */
 
 .ocui-tabs {
@@ -1497,6 +1501,12 @@
 .ocui-root [data-component="button-v2"] {
   --ocui-btn-tone: var(--v2-text-text-base);
   --ocui-btn-tint: 0%;
+  height: auto;
+  min-height: 28px;
+  padding-block: 5px;
+  line-height: 1.35;
+  white-space: normal;
+  text-align: center;
   background-color: color-mix(in srgb, var(--ocui-btn-tone) var(--ocui-btn-tint), var(--v2-background-bg-button-neutral, var(--v2-background-bg-layer-02)));
   background-image: none;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ocui-btn-tone) 22%, transparent);

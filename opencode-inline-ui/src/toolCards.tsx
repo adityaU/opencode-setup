@@ -1,8 +1,8 @@
-import { Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { FileLink } from "./fileLinks.js"
 import { classifyTool, MarkdownFilePreview, ToolBodyView, type ToolCategory } from "./toolRenderers.js"
-import { getReasoningRecord, getToolRecord, type ReasoningRecord } from "./toolStore.js"
+import { getReasoningRecord, getToolRecord, scriptCallIds, type ReasoningRecord } from "./toolStore.js"
 
 function ToolIcon(props: { readonly category: ToolCategory }): JSX.Element {
   const base = {
@@ -68,6 +68,15 @@ function ToolIcon(props: { readonly category: ToolCategory }): JSX.Element {
           <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
         </svg>
       )
+    case "mcp":
+      return (
+        <svg {...base}>
+          <path d="M9 2v6" />
+          <path d="M15 2v6" />
+          <path d="M6 8h12v3a6 6 0 0 1-12 0z" />
+          <path d="M12 17v5" />
+        </svg>
+      )
     case "code":
       return (
         <svg {...base}>
@@ -87,6 +96,8 @@ function ToolIcon(props: { readonly category: ToolCategory }): JSX.Element {
 export function ToolCard(props: {
   readonly callId: string
   readonly grouped: boolean
+  /** A call drawn inside its Code Mode script's card. */
+  readonly nestedCall?: boolean
 }): JSX.Element {
   const rec = createMemo(() => getToolRecord(props.callId))
   const summary = createMemo(() => {
@@ -226,6 +237,16 @@ export function ToolCard(props: {
                       showRaw={showRaw()}
                       onToggleRaw={toggleRaw}
                     />
+                  </div>
+                </Show>
+
+                {/* A Code Mode script's calls, each drawn as the same card it gets when called directly, nested under
+                    the script and visible whether or not the script is open. */}
+                <Show when={s().category === "code" && !props.nestedCall && scriptCallIds(recVal().id).length > 0}>
+                  <div class="octc-script-calls">
+                    <For each={scriptCallIds(recVal().id)}>
+                      {(id) => <ToolCard callId={id} grouped nestedCall />}
+                    </For>
                   </div>
                 </Show>
               </div>
