@@ -42,6 +42,17 @@ html[data-octm="on"][data-octm-tabs="on"] #root {
   padding-bottom: var(--octm-tabbar-h) !important;
 }
 
+/* The chat panel runs straight into the tab bar: no gap below it and square bottom corners, and the tab bar
+   takes the panel's colour so the two read as one surface. */
+html[data-octm="on"][data-octm-tabs="on"] div:has(> div > [data-slot="session-chat-panel"]) {
+  padding-bottom: 0 !important;
+}
+
+html[data-octm="on"][data-octm-tabs="on"] [data-slot="session-chat-panel"] > div:has([data-slot="session-timeline-scroll"]) {
+  border-bottom-left-radius: 0 !important;
+  border-bottom-right-radius: 0 !important;
+}
+
 /* ── Composer: one row ───────────────────────────────────────────── */
 
 html[data-octm="on"] [data-component="session-composer-dock"] {
@@ -201,7 +212,7 @@ html[data-octm="on"] [data-slot="composer-controls"] button[aria-label="Choose m
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
-  background: var(--octm-bg);
+  background: var(--v2-background-bg-base, #161616);
   border-top: 1px solid var(--octm-line);
 }
 
