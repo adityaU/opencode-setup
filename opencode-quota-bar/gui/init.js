@@ -373,9 +373,10 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // Phones show no session header, so the indicator goes in the title bar: one gauge in the
-    // worst provider's health color, opening the details as a dialog. Web only: Desktop's title
-    // bar is left alone.
-    if (web) ctx.AddSlot({
+    // worst provider's health color, opening the details as a dialog. Web only, and only while the
+    // window is narrow: any `titlebar.end` slot, even an empty one, makes the wide layout with side
+    // tabs keep a title bar row of its own above the content.
+    const titleSlot = {
         id: "quota-title",
         at: "titlebar.end",
         render(view) {
@@ -400,7 +401,29 @@ module.exports = plugin.defineWindow((ctx) => {
                 );
             });
         },
-    });
+    };
+    let titleItem = null;
+    function syncTitleItem() {
+        const narrow = Layout.Narrow();
+        if (narrow && !titleItem) {
+            titleItem = ctx.AddSlot(titleSlot);
+        } else if (!narrow && titleItem) {
+            titleItem.Withdraw();
+            titleItem = null;
+        }
+    }
+    if (web) {
+        syncTitleItem();
+        // Layout has no change signal; the overlay renders again whenever the window resizes
+        ctx.AddSlot({
+            id: "quota-title-watch",
+            at: "window.overlay",
+            render() {
+                syncTitleItem();
+                return null;
+            },
+        });
+    }
 
     ctx.AddSlot({
         id: "quota-bar",
