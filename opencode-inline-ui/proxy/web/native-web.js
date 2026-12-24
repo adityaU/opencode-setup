@@ -1,3 +1,4 @@
+
 // Inline-UI proxy: phone layout for OpenCode Web (the wasm app), loaded before the app boots.
 //
 // The app draws itself on one canvas, with an accessibility tree of positioned elements over it
@@ -18,17 +19,23 @@
 // the accessibility tree (its `theme-bridge` slot), since page elements can't ask the app. Until
 // that node is there (plugin off or not enabled yet) the bars stay out of the way.
 //
-// The app's own layout comes back on wide windows and on pages without the session tabs. While one
-// of its menus or dialogs is open the bars stay and dim, and hand taps through to its backdrop.
+// Desktop browsers never get it. On phones the app's own layout comes back on wide windows and on
+// pages without the session tabs. While one of its menus or dialogs is open the bars stay and dim,
+// and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 8
+  const VERSION = 9
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
   const SETTINGS_KEY = "opencode.global.dat:settings.v3"
   const MIGRATED_KEY = "inline-ui:mobile-nav"
   const NARROW_MAX = 768
+
+  // Phones only: a touch screen that is phone-sized. Desktop browsers keep OpenCode's own layout
+  // at any window size, so nothing below runs there (asked before anything here changes the answers).
+  const touch = navigator.maxTouchPoints > 0 || window.matchMedia("(pointer: coarse)").matches
+  if (!touch || Math.min(window.screen.width, window.screen.height) >= NARROW_MAX) return
   const BAR_HEIGHT = 60
   const KEYBOARD_GAP = 120
   /** How recent a touch or wheel must be for a timeline move to count as the reader scrolling. */
@@ -59,8 +66,6 @@
   // separate row under it. It decides from the touch point count and the pointer and hover media
   // queries, so phones are told they have a fine pointer that hovers: the composer keeps those
   // controls inside itself, as on a laptop. Touch input itself still arrives as touch pointer events.
-  // Every screen: the size isn't known yet this early (the viewport tag comes later), and desktop
-  // browsers already answer this way.
   {
     for (const target of [Navigator.prototype, navigator]) {
       try {

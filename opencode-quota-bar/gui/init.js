@@ -11,9 +11,10 @@ const ANCHOR_KEY = "quota-bar-trigger";
 // Host-owned anchor at the right end of the session header (used by OpenCode's own header popovers).
 const SESSION_HEADER_ANCHOR = "session-header-anchor";
 
-const HEALTH_GOOD = ui.hex("#22c55e");
-const HEALTH_WARN = ui.hex("#f59e0b");
-const HEALTH_LOW = ui.hex("#ef4444");
+// The theme's own status colors, so the bar matches the rest of the app
+const HEALTH_GOOD = "status-success";
+const HEALTH_WARN = "status-warning";
+const HEALTH_LOW = "status-danger";
 
 const PROVIDER_ICON_COLOR = {
     claude: ui.hex("#d97757"),
@@ -216,6 +217,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     const Layout = ctx.GetService("Layout");
+    const web = ctx.GetService("App").Platform === "web";
     const Dialog = ctx.GetService("Dialog");
 
     // The quota details: a popover under the session header, or a dialog on phones, where the
@@ -371,8 +373,9 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // Phones show no session header, so the indicator goes in the title bar: one gauge in the
-    // worst provider's health color, opening the details as a dialog.
-    ctx.AddSlot({
+    // worst provider's health color, opening the details as a dialog. Web only: Desktop's title
+    // bar is left alone.
+    if (web) ctx.AddSlot({
         id: "quota-title",
         at: "titlebar.end",
         render(view) {

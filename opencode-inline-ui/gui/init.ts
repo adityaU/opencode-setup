@@ -91,7 +91,8 @@ export default plugin.defineWindow((ctx) => {
 
   // The Web proxy's phone bars (`proxy/web/native-web.js`) are page elements outside the canvas, so
   // they can't ask the theme. This invisible node hands them its colors through the accessibility tree.
-  ctx.AddSlot({
+  // Web only: Desktop has no such page.
+  if (ctx.GetService("App").Platform === "web") ctx.AddSlot({
     id: "theme-bridge",
     at: "window.overlay",
     render(view) {

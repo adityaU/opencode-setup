@@ -65,6 +65,8 @@ export default plugin.defineWindow((ctx) => {
   const Images = ctx.GetService("Images")
   const Workspace = ctx.GetService("Workspace")
   const Layout = ctx.GetService("Layout")
+  // The phone layout (bottom drawer) is Web's: Desktop windows keep cards expanding in place
+  const web = ctx.GetService("App").Platform === "web"
 
   let Sessions: SessionsService | null = null
   try {
@@ -439,7 +441,7 @@ export default plugin.defineWindow((ctx) => {
 
   function isNarrow(): boolean {
     try {
-      return Layout.Narrow()
+      return web && Layout.Narrow()
     } catch {
       return false
     }

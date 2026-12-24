@@ -31,6 +31,7 @@ export default plugin.defineWindow((ctx) => {
   const Toast = ctx.GetService("Toast")
   const Store = ctx.GetService("Store")
   const Layout = ctx.GetService("Layout")
+  const web = ctx.GetService("App").Platform === "web"
 
   const changed = ctx.CreateSignal()
   /** The Neovim the user touched last, per session. */
@@ -403,7 +404,7 @@ export default plugin.defineWindow((ctx) => {
       changed.Version()
       const sessionID = props.sessionId
       // Phones have no Neovim pane to jump to, so the pill would only take composer room
-      if (!sessionID || Layout.Narrow()) return null
+      if (!sessionID || (web && Layout.Narrow())) return null
       load(sessionID)
       const target = attached.get(sessionID)
       if (!target) return null
