@@ -850,11 +850,47 @@ async fn rewrite_messages_response(
     Response::from_parts(parts, full_body(out_bytes))
 }
 
+/// The event stream's own credentials, for reading a session's history on its behalf.
+struct HistoryAccess {
+    config: Arc<ProxyConfig>,
+    authorization: Option<HeaderValue>,
+    cookie: Option<HeaderValue>,
+}
+
+impl HistoryAccess {
+    /// Upstream's newest `/message` page for `session`, as the client's first page asks for it.
+    async fn fetch(&self, session: &str) -> Option<Bytes> {
+        let stream = TcpStream::connect(self.config.upstream_addr).await.ok()?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/session/{session}/message?limit=120&order=desc"))
+            .header(HOST, &self.config.upstream_authority)
+            .header(ACCEPT_ENCODING, "identity")
+            .header("x-opencode-capabilities", "experimental-media-uri");
+        if let Some(auth) = &self.authorization {
+            req = req.header(AUTHORIZATION, auth);
+        }
+        if let Some(cookie) = &self.cookie {
+            req = req.header(COOKIE, cookie);
+        }
+        let res = sender.send_request(req.body(full_body(Bytes::new())).ok()?).await.ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        Some(res.into_body().collect().await.ok()?.to_bytes())
+    }
+}
+
 fn rewrite_sse_response(
     upstream_res: Response<Incoming>,
     client_origin: Option<HeaderValue>,
     upstream_origin: &str,
     client: Client,
+    history: HistoryAccess,
 ) -> Response<ProxyBody> {
     let (mut parts, mut body) = upstream_res.into_parts();
     parts.headers.remove(CONTENT_LENGTH);
@@ -867,7 +903,13 @@ fn rewrite_sse_response(
             match next {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
-                        let rewritten = rewriter.push_chunk(&data);
+                        let mut rewritten = rewriter.push_chunk(&data);
+                        // A session seen busy for the first time: continue from its history
+                        while let Some(session) = rewriter.take_history_request() {
+                            let page = history.fetch(&session).await;
+                            rewriter.seed(&session, page.as_deref());
+                            rewritten.extend(rewriter.push_chunk(&[]));
+                        }
                         if !rewritten.is_empty()
                             && tx
                                 .send(Ok(Frame::data(Bytes::from(rewritten))))
@@ -941,6 +983,13 @@ pub async fn handle_request(
         && *req.method() == Method::GET
         && tool_cards::is_event_stream_path(req.uri().path());
     let client = client_kind(req.headers());
+    // The event stream reads busy sessions' history with its own credentials (header values
+    // share their bytes, so these copies are cheap)
+    let history = wants_sse.then(|| HistoryAccess {
+        config: Arc::clone(&config),
+        authorization: req.headers().get(AUTHORIZATION).cloned(),
+        cookie: req.headers().get(COOKIE).cloned(),
+    });
 
     let Ok(stream) = TcpStream::connect(config.upstream_addr).await else {
         return Ok(plain_response(
@@ -1023,12 +1072,17 @@ pub async fn handle_request(
         .await);
     }
 
-    if wants_sse && upstream_res.status() == StatusCode::OK && is_sse && is_uncompressed {
+    if let Some(history) = history
+        && upstream_res.status() == StatusCode::OK
+        && is_sse
+        && is_uncompressed
+    {
         return Ok(rewrite_sse_response(
             upstream_res,
             client_origin,
             &config.upstream_origin,
             client,
+            history,
         ));
     }
 

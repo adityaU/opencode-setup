@@ -879,6 +879,15 @@ pub struct SseCardRewriter {
     client: Client,
     card_anchors: HashMap<String, String>,
     shell_rows: HashMap<String, ShellRow>,
+    /// Sessions whose running turn this stream has picked up from history.
+    seeded: HashSet<String>,
+    history_request: Option<String>,
+}
+
+/// Whether a frame went through, or waits for its session's history.
+enum Flow {
+    Done,
+    NeedsHistory,
 }
 
 impl SseCardRewriter {
@@ -897,13 +906,116 @@ impl SseCardRewriter {
 
         while let Some(end_idx) = find_frame_boundary(&self.pending) {
             let frame_bytes: Vec<u8> = self.pending.drain(..end_idx).collect();
-            if let Ok(frame_str) = std::str::from_utf8(&frame_bytes) {
-                self.process_frame(frame_str, &mut out);
-            } else {
+            let Ok(frame_str) = std::str::from_utf8(&frame_bytes) else {
                 out.extend_from_slice(&frame_bytes);
+                continue;
+            };
+            if let Flow::NeedsHistory = self.process_frame(frame_str, &mut out) {
+                // Hold this frame and the rest until `seed` has run
+                let rest = std::mem::replace(&mut self.pending, frame_bytes);
+                self.pending.extend_from_slice(&rest);
+                break;
             }
         }
         out
+    }
+
+    /// The session whose history the stream needs before it can go on, once per request.
+    /// Fetch it and pass it to [`Self::seed`], then call `push_chunk(&[])` to continue.
+    pub fn take_history_request(&mut self) -> Option<String> {
+        self.history_request.take()
+    }
+
+    /// Continues the cards the client already has from `history` (that session's newest
+    /// `/message` page, as upstream sent it). `None` when it couldn't be read: the stream then
+    /// goes on without it.
+    pub fn seed(&mut self, session_id: &str, history: Option<&[u8]>) {
+        if self.seeded.len() >= MAX_TRACKED_MESSAGES {
+            self.seeded.clear();
+        }
+        self.seeded.insert(session_id.to_owned());
+        let Some(raw) = history else {
+            return;
+        };
+        // What the client drew: the same rewrite its history page went through
+        let rewritten = rewrite_messages_json(raw, self.client);
+        let Ok(view) = serde_json::from_slice::<Value>(rewritten.as_deref().unwrap_or(raw)) else {
+            return;
+        };
+        let Some(messages) = view.get("data").and_then(Value::as_array).or_else(|| view.as_array()) else {
+            return;
+        };
+        let mut ordered: Vec<&Value> = messages.iter().collect();
+        if let (Some(first), Some(last)) = (
+            ordered.first().and_then(|m| message_created(m)),
+            ordered.last().and_then(|m| message_created(m)),
+        ) && first > last
+        {
+            ordered.reverse();
+        }
+        // The running turn: everything after the last user message or turn boundary
+        let start = ordered
+            .iter()
+            .rposition(|m| {
+                matches!(
+                    m.get("type").and_then(Value::as_str),
+                    Some("user" | "idle" | "compaction" | "model-switched" | "agent-switched")
+                )
+            })
+            .map_or(0, |index| index.saturating_add(1));
+        let mut open: Option<(&str, u64)> = None;
+        for message in ordered.get(start..).unwrap_or_default() {
+            if message.get("type").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let (Some(msg_id), Some(parts)) = (
+                message.get("id").and_then(Value::as_str),
+                message.get("content").and_then(Value::as_array),
+            ) else {
+                continue;
+            };
+            let mut ordinal = 0u64;
+            for part in parts {
+                let Some(text) = part.get("text").and_then(Value::as_str) else {
+                    open = None;
+                    continue;
+                };
+                let this = ordinal;
+                ordinal = ordinal.saturating_add(1);
+                let Some(body) = native_card_body(text) else {
+                    if !text.trim().is_empty() {
+                        open = None;
+                    }
+                    continue;
+                };
+                for (shell, tool_id) in shell_rows(body) {
+                    self.remember_shell_row(&shell, ShellRow {
+                        session: session_id.to_owned(),
+                        message: msg_id.to_owned(),
+                        ordinal: this,
+                        tool_id,
+                    });
+                }
+                let state = self.state_for(session_id, msg_id);
+                state.closed_cards.insert(this, text.to_owned());
+                open = Some((msg_id, this));
+            }
+            let state = self.state_for(session_id, msg_id);
+            state.next_text_ordinal = state.next_text_ordinal.max(ordinal);
+            state.next_card_index = state.next_card_index.max(ordinal);
+        }
+        // The last card with no reply after it is still collecting this turn's steps
+        if let Some((msg_id, ordinal)) = open {
+            let state = self.state_for(session_id, msg_id);
+            if let Some(mut card) = state.closed_cards.remove(&ordinal) {
+                if let Some(open) = card.strip_suffix(FENCE_CLOSE).map(str::len) {
+                    card.truncate(open);
+                }
+                state.open_card_buf = card;
+                state.open_card_ordinal = Some(ordinal);
+                self.card_anchors.insert(session_id.to_owned(), msg_id.to_owned());
+            }
+        }
     }
 
     /// Flushes any trailing incomplete buffer when upstream closes.
@@ -1476,7 +1588,7 @@ impl SseCardRewriter {
         true
     }
 
-    fn process_frame(&mut self, frame: &str, out: &mut Vec<u8>) {
+    fn process_frame(&mut self, frame: &str, out: &mut Vec<u8>) -> Flow {
         let mut data_lines: Vec<&str> = Vec::new();
         for line in frame.lines() {
             if let Some(rest) = line.strip_prefix("data:") {
@@ -1485,21 +1597,21 @@ impl SseCardRewriter {
         }
         if data_lines.is_empty() {
             out.extend_from_slice(frame.as_bytes());
-            return;
+            return Flow::Done;
         }
         let joined = data_lines.join("\n");
         let Ok(mut evt) = serde_json::from_str::<Value>(&joined) else {
             out.extend_from_slice(frame.as_bytes());
-            return;
+            return Flow::Done;
         };
         let Some(evt_obj) = evt.as_object() else {
             out.extend_from_slice(frame.as_bytes());
-            return;
+            return Flow::Done;
         };
         let evt_type = evt_obj.get("type").and_then(Value::as_str).unwrap_or("");
         let Some(data_obj) = evt_obj.get("data").and_then(Value::as_object) else {
             out.extend_from_slice(frame.as_bytes());
-            return;
+            return Flow::Done;
         };
         let session_id = data_obj
             .get("sessionID")
@@ -1513,7 +1625,13 @@ impl SseCardRewriter {
 
         if session_id.is_empty() {
             out.extend_from_slice(frame.as_bytes());
-            return;
+            return Flow::Done;
+        }
+        // A Rune client that connected while this session was busy already shows its cards
+        // from history. Pick those up first, or its events would start new cards.
+        if self.client.rune() && !msg_id.is_empty() && !self.seeded.contains(session_id) {
+            self.history_request = Some(session_id.to_owned());
+            return Flow::NeedsHistory;
         }
 
         let ctx = SseEventCtx {
@@ -1526,11 +1644,11 @@ impl SseCardRewriter {
             created,
         };
         if self.client.rune() && evt_type == "session.inbox.enqueued" && self.fold_shell_result(&ctx, out) {
-            return;
+            return Flow::Done;
         }
         if self.finish_activity_on_event(&ctx, out) || msg_id.is_empty() {
             out.extend_from_slice(frame.as_bytes());
-            return;
+            return Flow::Done;
         }
 
         if evt_type.starts_with("session.reasoning.") {
@@ -1570,6 +1688,7 @@ impl SseCardRewriter {
         } else {
             out.extend_from_slice(frame.as_bytes());
         }
+        Flow::Done
     }
 }
 
@@ -1596,6 +1715,66 @@ fn find_frame_boundary(buf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds a stream that started with its sessions idle: history requests get no page.
+    fn feed(rewriter: &mut SseCardRewriter, chunk: &[u8]) -> Vec<u8> {
+        let mut out = rewriter.push_chunk(chunk);
+        while let Some(session) = rewriter.take_history_request() {
+            rewriter.seed(&session, None);
+            out.extend(rewriter.push_chunk(&[]));
+        }
+        out
+    }
+
+    fn sse_events(out: &[u8]) -> Vec<Value> {
+        String::from_utf8_lossy(out)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    #[test]
+    fn stream_joining_a_busy_turn_continues_its_history_card() -> Result<(), String> {
+        // The client loaded history while m1's shell ran, then m2 started: both belong in
+        // m1's card, as they would have on a stream that saw the whole turn
+        let history = json!({ "data": [
+            { "id": "msg_u", "type": "user", "time": { "created": 1 }, "text": "go" },
+            { "id": "m1", "type": "assistant", "time": { "created": 2 }, "content": [{
+                "type": "tool", "id": "c1", "name": "shell",
+                "state": { "status": "running", "input": { "command": "sleep 5" } }
+            }] }
+        ] });
+        let raw = serde_json::to_vec(&history).map_err(|e| e.to_string())?;
+        let mut rewriter = SseCardRewriter::new(Client::Browser);
+        let mut out = Vec::new();
+        for event in [
+            json!({"type":"session.tool.success","data":{"sessionID":"s","assistantMessageID":"m1","id":"c1","content":[{"type":"text","text":"done"}]}}),
+            json!({"type":"session.step.ended","data":{"sessionID":"s","assistantMessageID":"m1"}}),
+            json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m2","id":"c2","name":"read"}}),
+            json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m2","id":"c2","input":{"path":"a"}}}),
+        ] {
+            out.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
+            while let Some(session) = rewriter.take_history_request() {
+                assert_eq!(session, "s");
+                rewriter.seed(&session, Some(&raw));
+                out.extend(rewriter.push_chunk(&[]));
+            }
+        }
+        let events = sse_events(&out);
+        let kinds: Vec<&str> = events.iter().filter_map(|e| e.get("type").and_then(Value::as_str)).collect();
+        assert!(!kinds.contains(&"session.text.started"), "{kinds:?}");
+        let last = events
+            .iter()
+            .rfind(|e| e.get("type").and_then(Value::as_str) == Some("session.text.ended"))
+            .ok_or("no snapshot")?;
+        assert_eq!(last.pointer("/data/assistantMessageID").and_then(Value::as_str), Some("m1"));
+        assert_eq!(last.pointer("/data/ordinal").and_then(Value::as_u64), Some(0));
+        let text = last.pointer("/data/text").and_then(Value::as_str).ok_or("no text")?;
+        assert!(text.contains(r#""k":"tc""#) && text.contains("m1:t:c1") && text.contains(r#""k":"tr""#), "{text}");
+        assert!(text.contains("m2:t:c2") && text.ends_with(FENCE_CLOSE), "{text}");
+        Ok(())
+    }
 
     #[test]
     fn browser_widget_fences_match_in_history_and_settled_events() -> Result<(), serde_json::Error> {
@@ -1627,7 +1806,7 @@ mod tests {
             SseCardRewriter::new(Client::Other).push_chunk(input.as_bytes()),
             input.as_bytes()
         );
-        let output = SseCardRewriter::new(Client::Browser).push_chunk(input.as_bytes());
+        let output = feed(&mut SseCardRewriter::new(Client::Browser), input.as_bytes());
         let web_event: Value = serde_json::from_slice(output.strip_prefix(b"data: ").unwrap_or(&output))?;
         assert_eq!(web_event.get("id").and_then(Value::as_str), Some("original"));
         assert_eq!(web_event.pointer("/data/text").and_then(Value::as_str), Some(routed));
@@ -1897,7 +2076,7 @@ mod tests {
         let mut rewriter = SseCardRewriter::new(Client::Desktop);
         let mut output = Vec::new();
         for event in events {
-            output.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
+            output.extend(feed(&mut rewriter, format!("data: {event}\n\n").as_bytes()));
         }
         let output = String::from_utf8(output).unwrap_or_default();
         let emitted: Vec<Value> = output.lines()
@@ -1927,7 +2106,7 @@ mod tests {
         let mut rewriter = SseCardRewriter::new(Client::Browser);
         let mut output = Vec::new();
         for event in events {
-            output.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
+            output.extend(feed(&mut rewriter, format!("data: {event}\n\n").as_bytes()));
         }
         let output = String::from_utf8(output).unwrap_or_default();
         let emitted: Vec<Value> = output.lines()
