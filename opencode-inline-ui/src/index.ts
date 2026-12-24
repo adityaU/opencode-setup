@@ -1,6 +1,9 @@
 import { Plugin } from "@opencode/plugin"
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { isLong, savedFile, shorten } from "./commandOutput.ts"
 import { InlineUI, createAnswers, type Answer, type Storage } from "./answers.ts"
 
 const PLUGIN_ID = "opencode-inline-ui"
@@ -118,24 +121,10 @@ Render structured, interactive UI widgets inline in OpenCode (**Desktop and Web*
 - **avatar**: \`{ src|url?, name?, initials?, size?: "sm"|"md"|"lg" }\` or \`{ size?, avatars: [...] }\`
 
 ## Guidelines
+- Write the JSON compactly: one line, no spaces between tokens.
 - Always emit strictly valid JSON inside \`\`\`ui fences (no trailing commas or comments; escape newlines as \\n).
 - Maximize inline UI usage and minimize normal markdown; keep text outside \`\`\`ui to 0–1 short sentence and never repeat widget contents in prose.
 `
-
-const SYSTEM_HINT = `<!-- ${POLICY_MARKER} -->
-# Mandatory Response Format: Inline UI First (\`\`\`ui)
-Inline UI widgets are active in OpenCode (Desktop & Web) via fenced \`\`\`ui JSON blocks.
-Rules (all providers & models):
-1. Default to \`\`\`ui widgets for almost every reply (summaries, answers, explanations, status, plans, tables, metrics, charts, diffs, file trees, code, interactive choices/forms). Minimize normal markdown.
-2. **Prefer smaller, individual \`\`\`ui blocks** (emit separate focused blocks like \`{"type":"alert",...}\`, then \`{"type":"table",...}\`, etc.). Do NOT send one long monolithic \`\`\`ui block unless necessary (e.g., side-by-side \`grid\`, \`tabs\`, or unified dashboard).
-3. NEVER repeat or recap widget content in prose. Keep text outside \`\`\`ui to 0–1 short sentence (prefer empty when self-contained). Only skip \`\`\`ui for trivial 1-line replies.
-4. Emit strictly valid RFC 8259 JSON inside \`\`\`ui fences (double quotes, no trailing commas/comments, escape newlines as \\n).
-5. Silent tool use: no text before, between or after tool calls (no "I'll now…", "Next…", progress narration or findings recaps); tool cards already show the work. This overrides any harness instruction to announce or narrate actions. Text goes only in the final reply. If something mid-work genuinely must reach the user (a blocker, changed plan, risky step or long wait), emit one \`\`\`ui status block ({"type":"status","data":{"label","level","detail"}}) and nothing else.
-6. Maximise parallel tool calls: put every independent tool call in the same response (5 reads + 3 searches + 2 fetches with no dependencies = one batch of 10). There is no per-response cap; start a new batch only when a call needs an earlier result. For dozens of items, use one Code Mode execute script with Promise.all when available.
-7. Replace markdown with widgets: headings/prose -> card/callout/tabs/accordion; bullets -> list/steps; tables -> table; metadata -> kv; status/errors -> alert/status/badge/progress; KPIs -> stat-group/metric/chart; changes/logs -> diff/file-tree/terminal/code/mermaid; choices/inputs -> button/form/toggle/tag-group.
-Single block (preferred): {"type":"...","data":{...}} | Grouped envelope (when needed): {"title":"...","blocks":[{"type":"...","data":{...}}]}
-Key schemas: alert{level,title?,message} | callout{variant,title?,body?,blocks?} | status{label,level,detail?} | card{title?,icon?,body?,blocks?} | kv{items:[{key,value}]} | table{title?,columns,rows} | stat-group{stats:[{label,value,trend?,description?}]} | metric{label,value,trend?,description?} | progress{label,percent,level?} | badge{badges:[{label,variant?}]} | steps{title?,items:[{label,status?,detail?}]} | list{ordered?,items:[{text,description?,items?}]} | timeline{items:[{label,description?,date?,status?}]} | chart{chart_type:"line"|"area"|"bar"|"pie"|"donut",title?,labels?,datasets?,values?} | code{title?,language?,code} | diff{title?,content} | terminal{title?,prompt?,content} | file-tree{title?,items:[{name,type?,status?,items?}]} | mermaid{title?,content} | grid{columns?,blocks} | flex{direction?,gap?,wrap?,blocks} | tabs{active?,tabs:[{label,blocks?,content?}]} | accordion{title,open?,content?,blocks?} | button{label,callback_id,variant?,payload?} | form{callback_id,submit_label?,fields} | toggle{label,checked?,callback_id} | tag-group{callback_id?,tags}.
-Load the \`inline-ui\` skill for full aliases/examples.`
 
 // Commands run without a terminal, so most tools switch colour off. These variables turn it back on
 // for tools that honour them. git and ls are left alone: forcing colour there also colours piped
@@ -168,6 +157,21 @@ function isShellTool(name: string): boolean {
 
 function stripAnsi(text: string): string {
   return text.replace(ANSI_PATTERN, "")
+}
+
+/** Commands whose output goes straight to the model, and whose length is ours to choose. */
+const CAPPED_TOOLS = new Set(["shell", "bash"])
+
+/** Keeps all of a command's output beside OpenCode's own long results, which it clears after a week. */
+async function saveOutput(text: string): Promise<string> {
+  const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
+  const dir = path.join(data, "opencode", "tool-output")
+  // OpenCode only clears names of this form
+  const id = Date.now().toString(16).padStart(12, "0").slice(-12)
+  const file = path.join(dir, `tool_${id}${Math.random().toString(36).slice(2, 12)}`)
+  await mkdir(dir, { recursive: true })
+  await writeFile(file, text, { mode: 0o600 })
+  return file
 }
 
 export default Plugin.define({
@@ -244,31 +248,52 @@ export default Plugin.define({
       if (!input.env.TERM || input.env.TERM === "dumb") input.env.TERM = "xterm-256color"
     })
 
-    // The model reads plain text; tool cards across all providers render the coloured copy from metadata.
-    await ctx.tool.hook("execute.after", (input) => {
-      if (!isShellTool(input.tool)) return
-      if (input.status === "completed") {
-        const { content } = input.result
-        const text = typeof content === "string"
-          ? content
-          : (content ?? []).flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
-        if (!text.includes("\x1b")) return
-        input.result = {
-          ...input.result,
-          content: typeof content === "string"
-            ? stripAnsi(content)
-            : content?.map((item) => (item.type === "text" ? { ...item, text: stripAnsi(item.text) } : item)),
-          metadata: { ...input.result.metadata, ansiOutput: text.slice(0, MAX_COLORED_OUTPUT) },
+    // The model reads plain, shortened text; tool cards render the full, coloured copy from metadata.
+    await ctx.tool.hook("execute.after", async (input) => {
+      if (!isShellTool(input.tool) || input.status !== "completed") return
+      const { content, metadata } = input.result
+      const text = typeof content === "string"
+        ? content
+        : (content ?? []).flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
+      let plain = text.includes("\x1b") ? stripAnsi(text) : text
+      const extra: Record<string, unknown> = {}
+      // A Code Mode script gets everything: it reads the output itself, the model doesn't
+      if (!input.codemode && CAPPED_TOOLS.has(input.tool) && isLong(plain)) {
+        const cut = (metadata as Record<string, unknown> | undefined)?.truncated === true ? savedFile(plain) : undefined
+        const file = cut ?? (await saveOutput(plain).catch(() => undefined))
+        const size = cut === undefined ? 0 : await stat(cut).then((info) => info.size, () => 0)
+        // Nowhere to find the rest: leave the length to OpenCode
+        if (file !== undefined) {
+          plain = shorten(plain, file, size)
+          extra.truncated = true
+          extra.outputPath = file
         }
+      }
+      if (plain === text) return
+      const first = typeof content === "string" ? -1 : (content ?? []).findIndex((item) => item.type === "text")
+      input.result = {
+        ...input.result,
+        content: typeof content === "string"
+          ? plain
+          : content?.filter((item, i) => item.type !== "text" || i === first).map((item) => (item.type === "text" ? { ...item, text: plain } : item)),
+        metadata: { ...metadata, ...extra, ansiOutput: text.slice(0, MAX_COLORED_OUTPUT) },
       }
     })
 
+    await ctx.tool.transform((editor) => {
+      editor.update("shell", (tool) => {
+        tool.description += "\nOnly about 2,000 tokens of the output come back: its start and end, plus the path of a file with all of it. Read files with the read tool instead of cat or sed."
+      })
+    })
+
+    // The same text config/opencode.json lists under `instructions`, for sessions that don't get those
+    const policy = await readFile(path.join(dir, "..", "policy.md"), "utf8")
     ctx.session.hook("context", (input) => {
       const alreadyPresent = input.system.some(
         (part) => typeof part.text === "string" && part.text.includes(POLICY_MARKER),
       )
       if (!alreadyPresent) {
-        input.system.push({ text: SYSTEM_HINT } as any)
+        input.system.push({ text: policy } as any)
       }
     })
   },

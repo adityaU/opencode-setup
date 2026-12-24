@@ -12,12 +12,13 @@
     "src",
     "gui",
     "dist",
+    "policy.md",
     "README.md"
   ],
   "scripts": {
     "build:web": "vite build --config vite.web.config.ts",
     "typecheck": "tsc --noEmit && tsc -p gui --noEmit",
-    "test": "node --test test/answers.test.ts"
+    "test": "node --test test/*.test.ts"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.4.0",
