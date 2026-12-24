@@ -34,6 +34,7 @@
     "file://__OPENCODE_SETUP_DIR__/opencode-quota-bar",
     "file://__OPENCODE_SETUP_DIR__/opencode-tool-ui",
     "file://__OPENCODE_SETUP_DIR__/opencode-nvim",
+    "file://__OPENCODE_SETUP_DIR__/opencode-model-fallback",
     {
       "package": "@plannotator/opencode@latest",
       "options": {

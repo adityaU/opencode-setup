@@ -1,0 +1,16 @@
+{
+  "name": "opencode-model-fallback",
+  "version": "0.1.0",
+  "description": "When the selected model's provider fails, the turn carries on with the next of your primary, secondary and tertiary models.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["src", "gui"],
+  "scripts": {
+    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit",
+    "test": "node --test test/policy.test.ts"
+  }
+}

@@ -1,0 +1,8 @@
+#:schema /Applications/OpenCode.app/Contents/Resources/plugin-types/plugin.schema.json
+id = "opencode-model-fallback"
+name = "Model fallback"
+version = "0.1.0"
+contract = "1.23"
+entry = "init.ts"
+capabilities = ["server-rpc", "server-write"]
+description = "Picks your primary, secondary and tertiary models. When the one in use fails, the turn carries on with the next."
