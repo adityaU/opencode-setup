@@ -477,7 +477,7 @@ export function titled(heading: string, trailing: Child[], body: Child[], extra?
   const head = heading || trailing.some(Boolean)
     ? ui.row({ w: "full", gap: 8, align: "center" }, [
         // It gives way to the controls, which would otherwise run past the card
-        ui.box({ grow: 1, shrink: true, minW: 0 }, [title(heading)]),
+        heading ? ui.text(plain(heading), TITLE, { wrap: true, size: 13.5, grow: 1, shrink: true, minW: 0 }) : ui.spacer(),
         ...trailing,
       ])
     : null
