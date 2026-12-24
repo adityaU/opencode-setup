@@ -26,7 +26,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 12
+  const VERSION = 13
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -391,10 +391,14 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         const second = times.filter(([at]) => now - at <= 1000)
         const spent = second.reduce((sum, [, d]) => sum + d, 0)
         const fps = spent > 0 ? Math.round((second.length * 1000) / spent) : 0
-        const slow = second.filter(([, d]) => d > 16.7).length
+        // The screen's rate from the usual frame; a frame over 1.5 of those missed at least one
+        const sorted = times.map(([, d]) => d).sort((a, b) => a - b)
+        const usual = sorted.length ? sorted[sorted.length >> 1] : 16.7
+        const hz = Math.round(1000 / usual)
+        const slow = second.filter(([, d]) => d > usual * 1.5).length
         const stutter = second.filter(([, d]) => d > 50).length
-        const worst = Math.round(times.reduce((m, [, d]) => Math.max(m, d), 0))
-        meter.textContent = `${fps} fps  slow ${slow}  stutter ${stutter}\nworst ${worst} ms  ${dprCap().toFixed(2)}x of ${REAL_DPR.toFixed(2)}x`
+        const worst = Math.round(sorted.length ? sorted[sorted.length - 1] : 0)
+        meter.textContent = `${fps} fps of ${hz} Hz  missed ${slow}  stutter ${stutter}\nworst ${worst} ms  ${dprCap().toFixed(2)}x of ${REAL_DPR.toFixed(2)}x`
       }
       meterFrame = requestAnimationFrame(tick)
     }
@@ -470,6 +474,12 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       const now = performance.now()
       if (now - lastFrame >= FRAME_MIN_MS) {
         lastFrame = now
+        // The copy plays only until its new frame is shown: a playing video on the page can lead
+        // the phone to run its screen at a video's rate instead of its fastest
+        if (typeof video.requestVideoFrameCallback === "function") {
+          void video.play().catch(() => {})
+          video.requestVideoFrameCallback(() => video.pause())
+        }
         track.requestFrame()
         return
       }
@@ -797,11 +807,13 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       const cbox = c?.getBoundingClientRect()
       mirror = Boolean(stream && video.videoWidth > 0 && cbox)
       title.classList.toggle("ocx-text", !mirror)
-      // Sized by the copied frame, not the canvas: while the canvas resizes (the composer sliding),
-      // the last frame keeps its scale until a new one comes
-      if (mirror) {
-        const dpr = window.devicePixelRatio || 1
-        setStyle(video, `width:${Math.round(video.videoWidth / dpr)}px;height:${Math.round(video.videoHeight / dpr)}px`)
+      // Scaled so the copied frame is as wide as the canvas, and its height from the frame itself:
+      // while the canvas resizes (the composer going), the last frame keeps its scale until a new
+      // one comes. Not from the pixel density: with the resolution capped, and on phones that copy
+      // the canvas at their own size, frame pixels aren't density pixels.
+      if (mirror && cbox) {
+        const scale = cbox.width / video.videoWidth
+        setStyle(video, `width:${Math.round(cbox.width)}px;height:${Math.round(video.videoHeight * scale)}px`)
       }
       const spans = titleBtn.querySelectorAll("span")
       const name = (spans[0]?.textContent || titleBtn.textContent || "").trim()
