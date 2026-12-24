@@ -24,7 +24,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 9
+  const VERSION = 10
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -552,6 +552,9 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     function popupOpen() {
       const sel = '[role="dialog"], [role="menu"], [role="listbox"], [aria-modal="true"]'
       for (const el of document.querySelectorAll(sel)) if (!el.closest("[data-ocx]")) return true
+      // Tool UI's bottom sheet: plugin nodes can't take a dialog role, so it is a named region
+      // (a `<section>` in the accessibility tree)
+      if (document.querySelector('section[aria-label="Tool details"]')) return true
       if (nativeTitle()?.getAttribute("aria-expanded") === "true") return true
       return Boolean(document.querySelector('#narrow-view-tabs [aria-expanded="true"]'))
     }
@@ -667,7 +670,9 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         lastTimelineBottom = null
       }
       root.classList.toggle("ocx-hidden", hidden)
-      setVar("--ocx-hide", hidden ? `${composerBlock}px` : "0px")
+      // A hidden composer lets the canvas run on under the tab bar. A popup drawn at the canvas's
+      // bottom, such as Tool UI's sheet, would then go under it too, so it gets the room back.
+      setVar("--ocx-hide", hidden && !popup ? `${composerBlock}px` : "0px")
 
       // A framed + square over the composer's own +, as the old layout had it, opening our menu.
       // As large as fits before the agent picker, centred on the app's button.

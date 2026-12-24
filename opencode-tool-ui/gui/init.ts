@@ -8,6 +8,7 @@ import ui from "@opencode/ui"
 import { parseToolCardsNdjson } from "./ndjson"
 import { renderToolRow, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
 import { createFilePreviews } from "./previews"
+import type { ToolRecord } from "./classify"
 import { groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
 
 type InlineMode = "auto" | "always" | "off"
@@ -433,6 +434,9 @@ export default plugin.defineWindow((ctx) => {
 
   interface ToolSheet {
     readonly toolId: string
+    // In-place `tool-cards` blocks carry their calls themselves, not in the store, so the sheet
+    // keeps the tapped one. Only that one: holding every block's calls ran Web out of memory.
+    readonly rec: ToolRecord
     readonly scope: string
     readonly sessionId?: string
     readonly directory?: string
@@ -532,8 +536,8 @@ export default plugin.defineWindow((ctx) => {
         bumpScope(scope)
       },
       narrow: isNarrow(),
-      openSheet(toolId, scopeKey) {
-        sheet = { toolId, scope: scopeKey, sessionId, directory }
+      openSheet(rec, scopeKey) {
+        sheet = { toolId: rec.id, rec, scope: scopeKey, sessionId, directory }
         changed.Fire()
       },
       filePreview(path) {
@@ -826,6 +830,11 @@ export default plugin.defineWindow((ctx) => {
 
       const sessionId = props?.sessionId || activeSessionId()
       const scope = `cb:${JSON.stringify([sessionId, parsed.blockKey])}`
+      // A running call in the sheet follows its block's new parses
+      if (sheet && sheet.scope === scope) {
+        const fresh = parsed.tools.get(sheet.toolId)
+        if (fresh && fresh !== sheet.rec) sheet = { ...sheet, rec: fresh }
+      }
       const uiV = getScopeVersion(scope)
       const memoKey = `${parsed.revision}:${isNarrow() ? 1 : 0}:${props?.streaming ? 1 : 0}:${uiV}:${prefsV}:${view.dark ? 1 : 0}:${themeV}`
 
@@ -886,7 +895,7 @@ export default plugin.defineWindow((ctx) => {
         sheet = null
         return null
       }
-      const rec = store.tools.get(open.toolId)
+      const rec = store.tools.get(open.toolId) ?? open.rec
       if (!rec) return null
 
       const scope = "sheet"
@@ -897,39 +906,56 @@ export default plugin.defineWindow((ctx) => {
         ...base,
         narrow: false,
         openSheet: undefined,
+        fullHeight: true,
         isExpanded: (key, defaultOpen) => base.isExpanded(key, key === topKey || defaultOpen),
         toggleExpanded: (key, defaultOpen) => base.toggleExpanded(key, key === topKey || defaultOpen),
       }
       const height = props?.height ?? 800
+      const maxH = Math.round(height * 0.86)
+      const bodyH = maxH - 36
       const close = view.Handler(closeSheet)
 
+      // The press target only fills the space above the sheet: under the sheet it took the sheet's
+      // own presses, so a tap on the sheet closed it. The dimming under it takes none.
       return ui.box({ w: "full", h: "full" }, [
-        ui.box({ w: "full", h: "full", fill: "#0000008c", role: "button", label: "Close tool details", onPress: close }),
-        ui.col(
-          {
-            pin: { left: 0, right: 0, bottom: 0 },
-            maxH: Math.round(height * 0.86),
-            fill: "bg-base",
-            border: "border-weak",
-            corners: [18, 18, 0, 0],
-            shadow: "overlay",
-            role: "region",
-            label: "Tool details",
-          },
-          [
-            ui.row({ w: "full", h: 36, align: "center", px: 6 }, [
-              ui.spacer(),
-              ui.box({ w: 36, h: 4, radius: 2, fill: "border-weak" }),
-              ui.spacer(),
-            ]),
-            ui.box({ pin: { right: 6, top: 2 } }, [
-              ui.iconButton({ icon: "close", label: "Close", variant: "ghost", onPress: close }),
-            ]),
-            ui.box({ w: "full", shrink: true, minH: 0, scrollY: true, pb: 16 }, [
-              renderToolRow(host, rec, open.scope, false, false),
-            ]),
-          ],
-        ),
+        ui.box({ pin: { left: 0, top: 0, right: 0, bottom: 0 }, fill: "#0000008c", enter: "fade", exit: "fade" }),
+        ui.col({ w: "full", h: "full" }, [
+          ui.box({ w: "full", grow: 1, role: "button", label: "Close tool details", onPress: close }),
+          ui.col(
+            {
+              w: "full",
+              maxH,
+              enter: "slide-up spring:0.35",
+              exit: "slide-down",
+              fill: "bg-base",
+              border: "border-weak",
+              corners: [18, 18, 0, 0],
+              shadow: "overlay",
+              role: "region",
+              label: "Tool details",
+            },
+            [
+              ui.row({ w: "full", h: 36, align: "center", px: 6 }, [
+                ui.spacer(),
+                ui.box({ w: 36, h: 4, radius: 2, fill: "border-weak" }),
+                ui.spacer(),
+              ]),
+              ui.box({ pin: { right: 6, top: 2 } }, [
+                ui.iconButton({ icon: "close", label: "Close", variant: "ghost", onPress: close }),
+              ]),
+              // A one-row virtual list, not a scroll box: on Web a touch drag scrolls the host's
+              // lists, but not a plugin's scroll box outside the timeline
+              ui.virtualList({
+                w: "full",
+                maxH: bodyH,
+                count: 1,
+                estimatedRowHeight: 600,
+                version: `${rec.id}:${rec.status}:${changed.Version()}`,
+                renderRow: () => ui.col({ w: "full", pb: 16 }, [renderToolRow(host, rec, open.scope, false, false)]),
+              }),
+            ],
+          ),
+        ]),
       ])
     },
   })

@@ -63,7 +63,20 @@ export interface RenderHost {
   /** A phone-sized window: tool rows open their details in a bottom sheet instead of in place. */
   readonly narrow?: boolean
   /** Opens the bottom sheet with one tool call's details (narrow windows only). */
-  openSheet?(toolId: string, scopeKey: string): void
+  openSheet?(rec: ToolRecord, scopeKey: string): void
+  /** Outputs at full height, with no scroll areas of their own: the bottom sheet scrolls them as
+   * one, since a touch drag on Web doesn't scroll a nested scroll area. */
+  readonly fullHeight?: boolean
+}
+
+/** A capped output's scroll area, or none at full height. */
+function scrollCap(host: RenderHost, maxH: number): UiBoxProps {
+  return host.fullHeight ? {} : { maxH, scrollY: true }
+}
+
+/** A code view's line cap, or none at full height. */
+function lineCap(host: RenderHost, maxLines: number): number | undefined {
+  return host.fullHeight ? undefined : maxLines
 }
 
 // ── Frozen Shared Styles (decoded once by Rune) ───────────────────
@@ -353,8 +366,7 @@ function ansiView(host: RenderHost, stateKey: string, raw: string, live: boolean
         px: 14,
         py: 10,
         gap: 1,
-        maxH: 360,
-        scrollY: true,
+        ...scrollCap(host, 360),
         stickBottom: live,
       },
       kids.length ? kids : [ui.text(live ? "Running…" : "No output", EMPTY_TEXT)],
@@ -389,7 +401,7 @@ function renderRawView(host: RenderHost, rec: ToolRecord, stateKey: string): UiN
         paneAction(host, "Pretty", () => host.toggleRaw(stateKey), true),
       ],
     ),
-    ui.code({ content: jsonText, language: "json", lineNumbers: true, w: "full", maxLines: 17 }),
+    ui.code({ content: jsonText, language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 17) }),
   ])
 }
 
@@ -540,7 +552,7 @@ function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string)
             renderLineText(l),
           ])
     bodyNode = ui.col(
-      { w: "full", py: 4, maxH: 360, scrollY: true, scrollX: !wrap },
+      { w: "full", py: 4, ...scrollCap(host, 360), scrollX: !wrap },
       pairs.map((p, idx) =>
         p.full
           ? ui.row({ key: `ds-${idx}`, w: "full", px: 12, py: 2, fill: fillOf(p.full.kind) }, [renderLineText(p.full)])
@@ -552,7 +564,7 @@ function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string)
     )
   } else {
     bodyNode = ui.col(
-      { w: "full", py: 4, maxH: 360, scrollY: true, scrollX: !wrap },
+      { w: "full", py: 4, ...scrollCap(host, 360), scrollX: !wrap },
       visibleLines.map((l, idx) =>
         l.kind === "hunk" || l.kind === "file"
           ? ui.row({ key: `du-${idx}`, w: "full", px: 12, py: 2, fill: fillOf(l.kind) }, [renderLineText(l)])
@@ -702,7 +714,7 @@ function renderFilePreviewView(
         : "Binary or empty file",
     )
   } else if (mode === "preview" && info.previewKind === "markdown") {
-    body = ui.box({ w: "full", px: 14, py: 10, maxH: 360, scrollY: true }, [
+    body = ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 360) }, [
       ui.markdown({ source: effectiveText.slice(0, 32000), size: 12.5, lineHeight: 19, w: "full" }),
     ])
   } else if (mode === "preview" && info.previewKind === "csv") {
@@ -743,20 +755,20 @@ function renderFilePreviewView(
       )
       body = ui.box({ w: "full", pad: 8 }, [
         ui.col(
-          { w: "full", radius: 7, border: "border-weak", clip: true, gap: 0, maxH: 360, scrollY: true, scrollX: wide },
+          { w: "full", radius: 7, border: "border-weak", clip: true, gap: 0, ...scrollCap(host, 360), scrollX: wide },
           [headRow, ...dataRows],
         ),
       ])
     } else {
-      body = ui.code({ content: effectiveText.slice(0, 24000), language: "text", lineNumbers: true, w: "full", maxLines: 16 })
+      body = ui.code({ content: effectiveText.slice(0, 24000), language: "text", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
     }
   } else if (mode === "preview" && info.previewKind === "json" && prettyJson) {
-    body = ui.code({ content: prettyJson.formatted.slice(0, 24000), language: "json", lineNumbers: true, w: "full", maxLines: 16 })
+    body = ui.code({ content: prettyJson.formatted.slice(0, 24000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
   } else if (info.previewKind === "log" && hasAnsiCodes(effectiveText)) {
     body = ansiView(host, stateKey, effectiveText, false)
   } else {
     const clipped = effectiveText.replace(/\r\n/g, "\n").split("\n").slice(0, 3000).join("\n")
-    body = ui.code({ content: clipped, language: info.language || "text", lineNumbers: true, w: "full", maxLines: 16 })
+    body = ui.code({ content: clipped, language: info.language || "text", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
   }
 
   return ui.col(FULL_COL, [
@@ -831,7 +843,7 @@ function renderSearchView(host: RenderHost, rec: ToolRecord, stateKey: string): 
       ],
     ),
     rows.length > 0
-      ? ui.col({ w: "full", py: 3, maxH: 300, scrollY: true }, rows)
+      ? ui.col({ w: "full", py: 3, ...scrollCap(host, 300) }, rows)
       : emptyRow(parsed.statusMessage || "No matches"),
   ])
 }
@@ -980,11 +992,11 @@ function renderWebView(host: RenderHost, rec: ToolRecord, stateKey: string): UiN
         ]),
       )
     }
-    body = ui.col({ w: "full", maxH: 340, scrollY: true }, kids)
+    body = ui.col({ w: "full", ...scrollCap(host, 340) }, kids)
   } else if (parsed.kind === "json") {
-    body = ui.code({ content: parsed.formatted.slice(0, 20000), language: "json", lineNumbers: true, w: "full", maxLines: 16 })
+    body = ui.code({ content: parsed.formatted.slice(0, 20000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
   } else {
-    body = ui.box({ w: "full", px: 14, py: 10, maxH: 340, scrollY: true }, [
+    body = ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 340) }, [
       renderRichBody(parsed.text.slice(0, 12000), 12, 18),
     ])
   }
@@ -1064,12 +1076,12 @@ function renderCodeView(host: RenderHost, rec: ToolRecord, stateKey: string): Ui
       ],
     ),
     code
-      ? ui.code({ content: code, language: lang, lineNumbers: true, w: "full", maxLines: 10 })
+      ? ui.code({ content: code, language: lang, lineNumbers: true, w: "full", maxLines: lineCap(host, 10) })
       : null,
     outKind === "json"
       ? ui.col(FULL_COL, [
           ui.box(HAIRLINE),
-          ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", maxLines: 11 }),
+          ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 11) }),
         ])
       : outKind === "ansi"
         ? ui.col(FULL_COL, [
@@ -1097,7 +1109,7 @@ function renderSkillView(host: RenderHost, rec: ToolRecord, stateKey: string): U
       ],
     ),
     body
-      ? ui.box({ w: "full", px: 14, py: 10, maxH: 320, scrollY: true }, [
+      ? ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 320) }, [
           renderRichBody(body.slice(0, 12000), 12, 18),
         ])
       : emptyRow("Skill loaded"),
@@ -1193,7 +1205,7 @@ function renderSubagentView(host: RenderHost, rec: ToolRecord, stateKey: string)
         ])
       : null,
     output
-      ? ui.box({ w: "full", px: 14, py: 10, maxH: 320, scrollY: true }, [
+      ? ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 320) }, [
           renderRichBody(output.slice(0, 12000), 12, 18),
         ])
       : emptyRow("Running in background"),
@@ -1299,15 +1311,15 @@ function renderGenericView(
   } else if (outKind === "kv") {
     outNode = renderKvList(kvPairs)
   } else if (outKind === "json") {
-    outNode = ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", maxLines: 14 })
+    outNode = ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 14) })
   } else if (outKind === "ansi") {
     outNode = ansiView(host, stateKey, outText, false)
   } else if (outKind === "markdown") {
-    outNode = ui.box({ w: "full", px: 14, py: 10, maxH: 300, scrollY: true }, [
+    outNode = ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 300) }, [
       renderRichBody(outText.slice(0, 12000), 12, 18),
     ])
   } else if (outKind === "text") {
-    outNode = ui.box({ w: "full", px: 14, py: 10, maxH: 300, scrollY: true }, [
+    outNode = ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 300) }, [
       ui.text(outText.slice(0, 8000), MONO_LINE, { color: "text-base", selectable: true, wrap: true }),
     ])
   }
@@ -1451,7 +1463,7 @@ export function renderToolRow(
   const expanded = openSheet ? false : host.isExpanded(stateKey, defaultOpen)
 
   const onToggle = host.view.Handler(() =>
-    openSheet ? openSheet(rec.id, scopeKey) : host.toggleExpanded(stateKey, defaultOpen),
+    openSheet ? openSheet(rec, scopeKey) : host.toggleExpanded(stateKey, defaultOpen),
   )
 
   const trailingKids: Child[] = [
@@ -1627,7 +1639,7 @@ export function renderThoughtRow(
         isLive ? "running" : "completed",
         ui.col(FULL_COL, [
           paneBar([ui.text("Reasoning", PANE_META_TEXT)], [paneAction(host, "Copy", () => host.copy(text))]),
-          ui.box({ w: "full", px: 14, py: 10, maxH: 300, scrollY: true }, [
+          ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 300) }, [
             renderRichBody(text.slice(0, 16000), 12, 18),
           ]),
         ]),
