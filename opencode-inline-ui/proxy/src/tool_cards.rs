@@ -1,0 +1,1990 @@
+//! Read-only HTTP/SSE view rewriter that converts native `OpenCode` `tool` and `reasoning`
+//! parts across ALL providers (Claude Agent, ChatGPT/OpenAI, Copilot, Anthropic, Gemini,
+//! Antigravity ACP, and saved history) into live streaming ```` ```tool-cards ```` NDJSON blocks
+//! rendered in-place by `opencode-tool-ui`'s `AddCodeBlock("tool-cards")` widget.
+//!
+//! Because this runs strictly on outbound HTTP/SSE responses, `OpenCode`'s database,
+//! tool execution, permissions, approvals, compaction, and model switching stay untouched.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use serde_json::{Map, Value, json};
+
+use crate::assistant_widgets;
+
+const MAX_OUTPUT_CHARS: usize = 32_768;
+const MAX_REASONING_CHARS: usize = 24_576;
+const MAX_INPUT_STR_CHARS: usize = 24_576;
+const MAX_TRACKED_MESSAGES: usize = 256;
+const FENCE_OPEN: &str = "\n```tool-cards\n";
+const FENCE_CLOSE: &str = "```\n\n";
+
+/// Who reads a history page or event stream, decided once from the request headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Client {
+    /// The Rune Web app in a browser.
+    Browser,
+    /// The Rune Desktop app's own HTTP client.
+    Desktop,
+    /// CLI, TUI and script clients.
+    #[default]
+    Other,
+}
+
+impl Client {
+    /// Rune clients share one reducer: converted history, card snapshots, folded notices.
+    const fn rune(self) -> bool {
+        matches!(self, Self::Browser | Self::Desktop)
+    }
+
+    /// Only the browser build lets Rune's own `ui` renderer win, so only it needs `opman-ui`.
+    const fn routes_widgets(self) -> bool {
+        matches!(self, Self::Browser)
+    }
+}
+
+/// Returns true for `GET /api/session/<id>/message`.
+pub fn is_messages_path(path: &str) -> bool {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let Some(rest) = trimmed.strip_prefix("/api/session/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix("/message") else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/')
+}
+
+/// Returns true for `GET /api/event` (or legacy `/event`).
+pub fn is_event_stream_path(path: &str) -> bool {
+    matches!(path, "/api/event" | "/event")
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        } else {
+            return out;
+        }
+    }
+    let remaining = chars.count();
+    if remaining > 0 {
+        let _ = write!(out, "\n… [truncated {remaining} chars]");
+    }
+    out
+}
+
+fn compact_value(val: &Value, depth: u8) -> Value {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+        Value::String(s) => Value::String(truncate_str(s, MAX_INPUT_STR_CHARS)),
+        Value::Array(items) => {
+            if depth >= 5 {
+                return Value::String("[nested]".to_owned());
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .take(80)
+                    .map(|item| compact_value(item, depth.saturating_add(1)))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= 5 {
+                return Value::String("[nested]".to_owned());
+            }
+            let mut out = Map::with_capacity(map.len().min(60));
+            for (k, v) in map.iter().take(60) {
+                out.insert(k.clone(), compact_value(v, depth.saturating_add(1)));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn encode_card_line(obj: &Value) -> String {
+    let raw = serde_json::to_string(obj).unwrap_or_else(|_| "{}".to_owned());
+    let mut safe = raw.replace("```", "\\u0060\\u0060\\u0060");
+    safe.push('\n');
+    safe
+}
+
+fn card_marker(id: &str) -> String {
+    encode_card_line(&json!({"k": "block", "id": id}))
+}
+
+fn card_opening(message_id: &str, index: u64) -> String {
+    let marker = card_marker(&format!("native:{message_id}:{index}"));
+    format!("{FENCE_OPEN}{marker}")
+}
+
+/// Older assistant replies stored tool-card events without a block identity.
+/// Add one per occurrence for Web without changing the stored transcript.
+fn stamp_embedded_cards(value: &mut Value, owner: &str) -> bool {
+    let Some(text) = value.as_str().filter(|text| text.contains("tool-cards")) else {
+        return false;
+    };
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut index = 0;
+    assistant_widgets::visit_fences(text, |fence| {
+        if fence.info != "tool-cards" {
+            return;
+        }
+        let id = format!("{owner}:{index}");
+        index += 1;
+        let first = fence.body.trim_start().lines().next();
+        let event = first.and_then(|line| serde_json::from_str::<Value>(line).ok());
+        let kind = event
+            .as_ref()
+            .and_then(|event| event.get("k"))
+            .and_then(Value::as_str);
+        if matches!(kind, Some("r" | "tc" | "tp" | "tr"))
+            && let Some(before) = text.get(copied..fence.body_start)
+        {
+            output.push_str(before);
+            output.push_str(&card_marker(&id));
+            copied = fence.body_start;
+        }
+    });
+    if output.is_empty() {
+        return false;
+    }
+    if let Some(after) = text.get(copied..) {
+        output.push_str(after);
+    }
+    *value = Value::String(output);
+    true
+}
+
+fn extract_content_and_files(content: Option<&Value>) -> (String, Vec<Value>) {
+    let Some(val) = content else {
+        return (String::new(), Vec::new());
+    };
+    if let Some(s) = val.as_str() {
+        return (truncate_str(s, MAX_OUTPUT_CHARS), Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return (String::new(), Vec::new());
+    };
+    let mut texts: Vec<&str> = Vec::new();
+    let mut files: Vec<Value> = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                    texts.push(t);
+                }
+            }
+            Some("file") => {
+                if let Some(uri) = obj.get("uri").and_then(Value::as_str) {
+                    let mut f = Map::new();
+                    f.insert("uri".to_owned(), Value::String(uri.to_owned()));
+                    if let Some(mime) = obj.get("mime").and_then(Value::as_str) {
+                        f.insert("mime".to_owned(), Value::String(mime.to_owned()));
+                    }
+                    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                        f.insert("name".to_owned(), Value::String(name.to_owned()));
+                    }
+                    files.push(Value::Object(f));
+                }
+            }
+            _ => {}
+        }
+    }
+    (truncate_str(&texts.join("\n"), MAX_OUTPUT_CHARS), files)
+}
+
+fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
+    let map = raw_meta.and_then(Value::as_object)?;
+    if map.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    for (k, v) in map {
+        match k.as_str() {
+            "ansiOutput" | "diff" | "output" | "stdout" | "stderr" => {
+                if let Some(s) = v.as_str() {
+                    out.insert(k.clone(), Value::String(truncate_str(s, MAX_OUTPUT_CHARS)));
+                }
+            }
+            "exit" | "exitCode" | "exit_code" | "shellID" | "shellId" | "name" | "matches"
+            | "count" | "total" | "fromExecute" | "sourceCallID" | "repeatCount" => {
+                out.insert(k.clone(), v.clone());
+            }
+            "files" | "toolCalls" => {
+                out.insert(k.clone(), compact_value(v, 0));
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn is_interactive_live_question(part: &Map<String, Value>) -> bool {
+    let name = part
+        .get("name")
+        .or_else(|| part.get("tool"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "question" | "ask_question" | "askuserquestion"
+    ) {
+        return false;
+    }
+    let status = part
+        .get("state")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    matches!(status, "running" | "streaming" | "pending")
+}
+
+fn parse_tool_input(raw: Option<&Value>) -> Value {
+    let Some(val) = raw else {
+        return Value::Object(Map::new());
+    };
+    if val.is_object() {
+        return compact_value(val, 0);
+    }
+    if let Some(s) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+        && parsed.is_object()
+    {
+        return compact_value(&parsed, 0);
+    }
+    Value::Object(Map::new())
+}
+
+fn extract_error_message(state: &Map<String, Value>) -> Option<String> {
+    let err = state.get("error")?;
+    if let Some(s) = err.as_str() {
+        return Some(truncate_str(s, 4096));
+    }
+    err.as_object()
+        .and_then(|o| o.get("message"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_str(s, 4096))
+}
+
+fn append_reasoning_ndjson(
+    part: &Map<String, Value>,
+    msg_id: &str,
+    reasoning_idx: &mut usize,
+    buf: &mut String,
+) {
+    let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+    let time = part.get("time").and_then(Value::as_object);
+    let t0 = time.and_then(|t| t.get("created")).and_then(Value::as_i64);
+    let t1 = time
+        .and_then(|t| t.get("completed"))
+        .and_then(Value::as_i64);
+    let st = if t1.is_some() || !text.is_empty() {
+        "done"
+    } else {
+        "running"
+    };
+    let idx = *reasoning_idx;
+    *reasoning_idx = reasoning_idx.saturating_add(1);
+    let mut ev = Map::new();
+    ev.insert("k".to_owned(), Value::String("r".to_owned()));
+    ev.insert("id".to_owned(), Value::String(format!("{msg_id}:r:{idx}")));
+    ev.insert("st".to_owned(), Value::String(st.to_owned()));
+    if let Some(v) = t0 {
+        ev.insert("t0".to_owned(), json!(v));
+    }
+    if let Some(v) = t1 {
+        ev.insert("t1".to_owned(), json!(v));
+    }
+    if !text.is_empty() {
+        ev.insert(
+            "text".to_owned(),
+            Value::String(truncate_str(text, MAX_REASONING_CHARS)),
+        );
+    }
+    buf.push_str(&encode_card_line(&Value::Object(ev)));
+}
+
+fn append_tool_ndjson(part: &Map<String, Value>, msg_id: &str, buf: &mut String) -> bool {
+    if is_interactive_live_question(part) {
+        return false;
+    }
+    let id = part
+        .get("id")
+        .or_else(|| part.get("callID"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if id.is_empty() {
+        return false;
+    }
+    let name = part
+        .get("name")
+        .or_else(|| part.get("tool"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let state = part.get("state").and_then(Value::as_object);
+    let status = state
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let input = parse_tool_input(state.and_then(|s| s.get("input")));
+    let time = part.get("time").and_then(Value::as_object);
+    let state_time = state
+        .and_then(|s| s.get("time"))
+        .and_then(Value::as_object);
+    let t0 = time
+        .and_then(|t| t.get("ran").or_else(|| t.get("created")))
+        .or_else(|| state_time.and_then(|t| t.get("start")))
+        .and_then(Value::as_i64);
+    let t1 = time
+        .and_then(|t| t.get("completed"))
+        .or_else(|| state_time.and_then(|t| t.get("end")))
+        .and_then(Value::as_i64);
+    let meta = pick_relevant_metadata(state.and_then(|s| s.get("metadata")));
+
+    let mut tc = Map::new();
+    tc.insert("k".to_owned(), Value::String("tc".to_owned()));
+    tc.insert("id".to_owned(), Value::String(format!("{msg_id}:t:{id}")));
+    tc.insert("name".to_owned(), Value::String(name.to_owned()));
+    tc.insert("in".to_owned(), input);
+    if let Some(v) = t0 {
+        tc.insert("t0".to_owned(), json!(v));
+    }
+    if matches!(status, "running" | "streaming" | "pending") {
+        if let Some(m) = meta {
+            tc.insert("meta".to_owned(), m);
+        }
+        buf.push_str(&encode_card_line(&Value::Object(tc)));
+        return true;
+    }
+    buf.push_str(&encode_card_line(&Value::Object(tc)));
+
+    let is_error = status == "error";
+    let (out_text, files) = extract_content_and_files(
+        state.and_then(|s| s.get("content").or_else(|| s.get("output"))),
+    );
+    let err_msg = state.and_then(extract_error_message);
+    let mut tr = Map::new();
+    tr.insert("k".to_owned(), Value::String("tr".to_owned()));
+    tr.insert("id".to_owned(), Value::String(format!("{msg_id}:t:{id}")));
+    tr.insert(
+        "st".to_owned(),
+        Value::String(if is_error { "error" } else { "done" }.to_owned()),
+    );
+    tr.insert("out".to_owned(), Value::String(out_text));
+    tr.insert("err".to_owned(), Value::Bool(is_error));
+    if let Some(v) = t1 {
+        tr.insert("t1".to_owned(), json!(v));
+    }
+    if let Some(m) = meta {
+        tr.insert("meta".to_owned(), m);
+    }
+    if !files.is_empty() {
+        tr.insert("files".to_owned(), Value::Array(files));
+    }
+    if let Some(em) = err_msg {
+        tr.insert("errMsg".to_owned(), Value::String(em));
+    }
+    buf.push_str(&encode_card_line(&Value::Object(tr)));
+    true
+}
+
+fn append_part_ndjson(
+    part: &Map<String, Value>,
+    msg_id: &str,
+    reasoning_idx: &mut usize,
+    buf: &mut String,
+) -> bool {
+    match part.get("type").and_then(Value::as_str) {
+        Some("reasoning") => {
+            append_reasoning_ndjson(part, msg_id, reasoning_idx, buf);
+            true
+        }
+        Some("tool") => append_tool_ndjson(part, msg_id, buf),
+        _ => false,
+    }
+}
+
+fn embedded_tool_ids(parts: &[Value]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let texts = parts.iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .filter(|text| text.contains("tool-cards"))
+        });
+    for text in texts {
+        assistant_widgets::visit_fences(text, |fence| {
+            if fence.info == "tool-cards" {
+                ids.extend(fence.body.lines().filter_map(|line| {
+                    let event = serde_json::from_str::<Value>(line).ok()?;
+                    let kind = event.get("k").and_then(Value::as_str)?;
+                    if matches!(kind, "tc" | "tr") {
+                        return event.get("id")?.as_str().map(str::to_owned);
+                    }
+                    None
+                }));
+            }
+        });
+    }
+    ids
+}
+
+fn rewrite_message(msg: &mut Map<String, Value>, client: Client) -> bool {
+    let native_v2 = msg.get("type").and_then(Value::as_str) == Some("assistant");
+    let role = msg
+        .get("role")
+        .or_else(|| {
+            msg.get("info")
+                .and_then(Value::as_object)
+                .and_then(|i| i.get("role"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !(role == "assistant" || (client.rune() && native_v2)) {
+        return false;
+    }
+
+    let msg_id = msg
+        .get("id")
+        .or_else(|| {
+            msg.get("info")
+                .and_then(Value::as_object)
+                .and_then(|i| i.get("id"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("msg")
+        .to_owned();
+
+    let field_name = if msg.get("content").is_some_and(Value::is_array) {
+        "content"
+    } else if msg.get("parts").is_some_and(Value::is_array) {
+        "parts"
+    } else {
+        return false;
+    };
+
+    let Some(parts) = msg.get(field_name).and_then(Value::as_array) else {
+        return false;
+    };
+
+    let has_convertible = parts
+        .iter()
+        .filter_map(Value::as_object)
+        .any(|part| match part.get("type").and_then(Value::as_str) {
+            Some("tool") => !is_interactive_live_question(part),
+            Some("reasoning") => true,
+            _ => false,
+        });
+    if !has_convertible {
+        return false;
+    }
+    let embedded_ids = embedded_tool_ids(parts);
+    let Some(Value::Array(parts)) = msg.remove(field_name) else {
+        return false;
+    };
+
+    let mut next_parts: Vec<Value> = Vec::with_capacity(parts.len());
+    let mut card_buf = String::new();
+    let mut reasoning_idx = 0usize;
+    let mut card_index = 0;
+
+    let mut flush_cards = |buf: &mut String, out: &mut Vec<Value>| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut full = card_opening(&msg_id, card_index);
+        card_index += 1;
+        full.push_str(buf);
+        full.push_str(FENCE_CLOSE);
+        buf.clear();
+        let mut text_part = Map::new();
+        text_part.insert("type".to_owned(), Value::String("text".to_owned()));
+        text_part.insert("text".to_owned(), Value::String(full));
+        out.push(Value::Object(text_part));
+    };
+
+    for p in parts {
+        if let Some(obj) = p.as_object() {
+            // Some ACP archives have both representations for the same provider call.
+            let already_embedded = obj.get("type").and_then(Value::as_str) == Some("tool")
+                && obj.get("executed").and_then(Value::as_bool) != Some(false)
+                && obj
+                    .get("id")
+                    .or_else(|| obj.get("callID"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| embedded_ids.contains(id));
+            if already_embedded
+                || append_part_ndjson(obj, &msg_id, &mut reasoning_idx, &mut card_buf)
+            {
+                continue;
+            }
+        }
+        flush_cards(&mut card_buf, &mut next_parts);
+        next_parts.push(p);
+    }
+    flush_cards(&mut card_buf, &mut next_parts);
+
+    msg.insert(field_name.to_owned(), Value::Array(next_parts));
+    true
+}
+
+/// A background shell finished. Its output belongs on the shell row that started it.
+struct ShellResult<'a> {
+    shell_id: &'a str,
+    command: &'a str,
+    output: &'a str,
+    exit: Option<i64>,
+    failed: bool,
+}
+
+impl<'a> ShellResult<'a> {
+    /// Reads a stored `synthetic` message or a live inbox payload; both share these fields.
+    fn from_payload(payload: &'a Value) -> Option<Self> {
+        let meta = payload.get("metadata")?;
+        if meta.get("source").and_then(Value::as_str) != Some("shell") {
+            return None;
+        }
+        let shell_id = meta.get("shellID").and_then(Value::as_str)?;
+        let text = payload.get("text").and_then(Value::as_str)?;
+        let body = text.split_once('\n').map_or("", |(_, rest)| rest);
+        let output = body
+            .rsplit_once("</background-result>")
+            .map_or(body, |(output, _)| output)
+            .trim_end();
+        let exit = meta.get("exit").and_then(Value::as_i64);
+        let completed = meta.get("state").and_then(Value::as_str) == Some("completed");
+        Some(Self {
+            shell_id,
+            command: payload.get("description").and_then(Value::as_str).unwrap_or_default(),
+            output,
+            exit,
+            failed: !completed || exit.is_some_and(|code| code != 0),
+        })
+    }
+
+    /// Settles `tool_id`'s row, or adds a row of its own when that call is out of view.
+    fn card_lines(&self, tool_id: Option<&str>) -> String {
+        let fallback;
+        let id = if let Some(id) = tool_id {
+            id
+        } else {
+            fallback = format!("bg:{}", self.shell_id);
+            fallback.as_str()
+        };
+        let mut lines = String::new();
+        if tool_id.is_none() {
+            lines.push_str(&encode_card_line(&json!({
+                "k": "tc",
+                "id": id,
+                "name": "shell",
+                "in": { "command": self.command, "background": true },
+            })));
+        }
+        let output = truncate_str(self.output, MAX_OUTPUT_CHARS);
+        let mut meta = json!({ "shellID": self.shell_id, "output": &output });
+        if let (Some(exit), Some(map)) = (self.exit, meta.as_object_mut()) {
+            map.insert("exit".to_owned(), json!(exit));
+        }
+        lines.push_str(&encode_card_line(&json!({
+            "k": "tr",
+            "id": id,
+            "st": if self.failed { "error" } else { "done" },
+            "out": output,
+            "err": self.failed,
+            "meta": meta,
+        })));
+        lines
+    }
+}
+
+/// History entries Rune draws outside the cards, folded into them for Rune clients.
+enum Folded<'a> {
+    Shell(ShellResult<'a>),
+    /// The service changed the agent's instructions.
+    Notice { id: &'a str, sources: Vec<&'a str>, text: &'a str },
+}
+
+impl<'a> Folded<'a> {
+    fn from_message(message: &'a Value) -> Option<Self> {
+        match message.get("type").and_then(Value::as_str)? {
+            "synthetic" => ShellResult::from_payload(message).map(Self::Shell),
+            "system" => {
+                let meta = message.get("metadata")?;
+                if meta.get("notice").and_then(Value::as_str) != Some("instructions") {
+                    return None;
+                }
+                let sources = meta
+                    .get("instructionSources")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                Some(Self::Notice {
+                    id: message.get("id").and_then(Value::as_str)?,
+                    sources,
+                    text: message.get("text").and_then(Value::as_str).unwrap_or_default(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn shell_id(&self) -> Option<&'a str> {
+        match self {
+            Self::Shell(result) => Some(result.shell_id),
+            Self::Notice { .. } => None,
+        }
+    }
+
+    fn card_lines(&self, tool_id: Option<&str>) -> String {
+        match self {
+            Self::Shell(result) => result.card_lines(tool_id),
+            Self::Notice { id, sources, text } => {
+                let id = format!("notice:{id}");
+                let mut lines = encode_card_line(&json!({
+                    "k": "tc",
+                    "id": &id,
+                    "name": "notice",
+                    "in": { "title": "Instructions updated", "sources": sources.join(", ") },
+                }));
+                lines.push_str(&encode_card_line(&json!({
+                    "k": "tr",
+                    "id": &id,
+                    "st": "done",
+                    "out": truncate_str(text, MAX_OUTPUT_CHARS),
+                })));
+                lines
+            }
+        }
+    }
+}
+
+/// Appends NDJSON records inside a closed native card fence.
+fn append_card_body(card: &mut String, body: &str) {
+    if let Some(open) = card.strip_suffix(FENCE_CLOSE) {
+        card.truncate(open.len());
+    }
+    card.push_str(body);
+    card.push_str(FENCE_CLOSE);
+}
+
+/// `(shellID, tool row id)` for each background shell started in a card body.
+fn shell_rows(body: &str) -> Vec<(String, String)> {
+    body.lines()
+        .filter(|line| line.contains("shellID"))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|event| {
+            let shell = event.pointer("/meta/shellID").and_then(Value::as_str)?;
+            let id = event.get("id").and_then(Value::as_str)?;
+            Some((shell.to_owned(), id.to_owned()))
+        })
+        .collect()
+}
+
+/// Keep one card for consecutive native steps, anchored to the first message that
+/// contributed tools. Real replies and embedded ACP cards keep their own boundaries.
+/// Background shell results and instruction notices join the card instead of drawing
+/// their own rows; folded messages become `null` for the caller to drop.
+fn coalesce_history<'a>(messages: impl Iterator<Item = &'a mut Value>) {
+    let mut cards: Vec<&'a mut String> = Vec::new();
+    let mut anchor: Option<usize> = None;
+    let mut shells: HashMap<String, (usize, String)> = HashMap::new();
+    for message in messages {
+        match message.get("type").and_then(Value::as_str) {
+            Some("assistant") => {}
+            Some("synthetic" | "system") => {
+                let folded = Folded::from_message(message).and_then(|folded| {
+                    let row = folded.shell_id().and_then(|shell| shells.get(shell));
+                    let (index, tool_id) = row
+                        .map(|(index, id)| (*index, Some(id.as_str())))
+                        .or_else(|| anchor.map(|index| (index, None)))?;
+                    Some((index, folded.card_lines(tool_id)))
+                });
+                if let Some((index, lines)) = folded
+                    && let Some(card) = cards.get_mut(index)
+                {
+                    append_card_body(card, &lines);
+                    *message = Value::Null;
+                }
+                continue;
+            }
+            Some("user" | "idle" | "compaction" | "model-switched" | "agent-switched") => {
+                anchor = None;
+                continue;
+            }
+            _ => continue,
+        }
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let Some(Value::String(text)) = part.get_mut("text") else {
+                anchor = None;
+                continue;
+            };
+            let Some(body) = native_card_body(text) else {
+                if !text.trim().is_empty() {
+                    anchor = None;
+                }
+                continue;
+            };
+            let index = anchor.unwrap_or(cards.len());
+            shells.extend(shell_rows(body).into_iter().map(|(shell, id)| (shell, (index, id))));
+            if let Some(card) = anchor.and_then(|index| cards.get_mut(index)) {
+                append_card_body(card, body);
+                text.clear();
+            } else {
+                anchor = Some(cards.len());
+                cards.push(text);
+            }
+        }
+    }
+}
+
+fn native_card_body(text: &str) -> Option<&str> {
+    let (first, body) = text
+        .strip_prefix(FENCE_OPEN)?
+        .strip_suffix(FENCE_CLOSE)?
+        .split_once('\n')?;
+    let marker = serde_json::from_str::<Value>(first).ok()?;
+    let id = marker.get("id").and_then(Value::as_str)?;
+    (marker.get("k").and_then(Value::as_str) == Some("block") && id.starts_with("native:"))
+        .then_some(body)
+}
+
+fn message_created(message: &Value) -> Option<i64> {
+    message.pointer("/time/created").and_then(Value::as_i64)
+}
+
+/// Adapts tool output and browser widget fences in `/api/session/:id/message` responses.
+/// Returns `Some(rewritten_bytes)` only when at least one message changed.
+pub fn rewrite_messages_json(bytes: &[u8], client: Client) -> Option<Vec<u8>> {
+    let mut root: Value = serde_json::from_slice(bytes).ok()?;
+    let messages = if root.is_array() {
+        root.as_array_mut()?
+    } else {
+        root.get_mut("data")?.as_array_mut()?
+    };
+    let mut changed = false;
+    for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+        if client.rune() && message.get("type").and_then(Value::as_str) == Some("assistant") {
+            let owner = message
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| format!("history:{id}"));
+            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                let texts = parts
+                    .iter_mut()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"));
+                for (ordinal, part) in texts.enumerate() {
+                    if let Some(text) = part.get_mut("text") {
+                        if client.routes_widgets() {
+                            changed |= assistant_widgets::rewrite_text(text);
+                        }
+                        if let Some(owner) = &owner {
+                            changed |= stamp_embedded_cards(text, &format!("{owner}:{ordinal}"));
+                        }
+                    }
+                }
+            }
+        }
+        changed |= rewrite_message(message, client);
+    }
+
+    if !changed {
+        return None;
+    }
+    if client.rune() {
+        let ascending = matches!(
+            (messages.first().and_then(message_created), messages.last().and_then(message_created)),
+            (Some(first), Some(last)) if first < last
+        );
+        if ascending {
+            coalesce_history(messages.iter_mut());
+        } else {
+            coalesce_history(messages.iter_mut().rev());
+        }
+        messages.retain(|message| !message.is_null());
+    }
+    serde_json::to_vec(&root).ok()
+}
+
+// ── Live SSE Event Stream Rewriter (`/api/event`) ──────────────────────────
+
+#[derive(Default)]
+struct MessageStreamState {
+    next_text_ordinal: u64,
+    next_card_index: u64,
+    orig_to_out_ordinal: HashMap<u64, u64>,
+    open_card_ordinal: Option<u64>,
+    open_card_buf: String,
+    tool_names: HashMap<String, String>,
+    passthrough_tools: HashSet<String>,
+    reasoning_bufs: HashMap<u64, (i64, String)>,
+    /// Settled card text by ordinal, so a late background shell result can update it.
+    closed_cards: HashMap<u64, String>,
+}
+
+/// Where a background shell's row lives in the stream.
+struct ShellRow {
+    session: String,
+    message: String,
+    ordinal: u64,
+    tool_id: String,
+}
+
+/// Stateful per-SSE-connection rewriter that translates `session.tool.*` and
+/// `session.reasoning.*` events into live `session.text.*` ```` ```tool-cards ````
+/// events with contiguous `ordinal` numbers matching `OpenCode`'s frontend reducer.
+#[derive(Default)]
+pub struct SseCardRewriter {
+    pending: Vec<u8>,
+    messages: HashMap<(String, String), MessageStreamState>,
+    order: VecDeque<(String, String)>,
+    event_seq: u64,
+    client: Client,
+    card_anchors: HashMap<String, String>,
+    shell_rows: HashMap<String, ShellRow>,
+}
+
+impl SseCardRewriter {
+    pub fn new(client: Client) -> Self {
+        Self {
+            client,
+            ..Self::default()
+        }
+    }
+
+    /// Feeds an incoming byte chunk from upstream `/api/event` and returns any
+    /// complete SSE frames ready to forward downstream.
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(chunk.len());
+
+        while let Some(end_idx) = find_frame_boundary(&self.pending) {
+            let frame_bytes: Vec<u8> = self.pending.drain(..end_idx).collect();
+            if let Ok(frame_str) = std::str::from_utf8(&frame_bytes) {
+                self.process_frame(frame_str, &mut out);
+            } else {
+                out.extend_from_slice(&frame_bytes);
+            }
+        }
+        out
+    }
+
+    /// Flushes any trailing incomplete buffer when upstream closes.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+
+    fn state_for(&mut self, session_id: &str, msg_id: &str) -> &mut MessageStreamState {
+        let key = (session_id.to_owned(), msg_id.to_owned());
+        if !self.messages.contains_key(&key) {
+            if self.order.len() >= MAX_TRACKED_MESSAGES
+                && let Some(index) = self.order.iter().position(|(sid, mid)| {
+                    self.card_anchors.get(sid) != Some(mid)
+                })
+                && let Some(oldest) = self.order.remove(index)
+            {
+                self.messages.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+            self.messages
+                .insert(key.clone(), MessageStreamState::default());
+        }
+        // Safe because we just inserted if missing
+        self.messages.entry(key).or_default()
+    }
+
+    fn next_synth_id(&mut self) -> String {
+        self.event_seq = self.event_seq.saturating_add(1);
+        format!("evt_octc_{}", self.event_seq)
+    }
+
+    fn emit_sse_event(out: &mut Vec<u8>, evt: &Value) {
+        if let Ok(serialized) = serde_json::to_string(evt) {
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(serialized.as_bytes());
+            out.extend_from_slice(b"\n\n");
+        }
+    }
+
+    fn make_envelope(
+        &mut self,
+        template: &Map<String, Value>,
+        evt_type: &str,
+        data: Map<String, Value>,
+    ) -> Value {
+        let mut env = Map::new();
+        env.insert("id".to_owned(), Value::String(self.next_synth_id()));
+        env.insert("type".to_owned(), Value::String(evt_type.to_owned()));
+        if let Some(created) = template.get("created") {
+            env.insert("created".to_owned(), created.clone());
+        }
+        if let Some(loc) = template.get("location") {
+            env.insert("location".to_owned(), loc.clone());
+        }
+        env.insert("data".to_owned(), Value::Object(data));
+        Value::Object(env)
+    }
+
+    fn ensure_card_open(
+        &mut self,
+        template: &Map<String, Value>,
+        session_id: &str,
+        msg_id: &str,
+        out: &mut Vec<u8>,
+    ) -> u64 {
+        let existing = self
+            .messages
+            .get(&(session_id.to_owned(), msg_id.to_owned()))
+            .and_then(|s| s.open_card_ordinal);
+        if let Some(ord) = existing {
+            return ord;
+        }
+        let (ord, opening) = {
+            let st = self.state_for(session_id, msg_id);
+            let ord = st.next_text_ordinal;
+            st.next_text_ordinal = st.next_text_ordinal.saturating_add(1);
+            let opening = card_opening(msg_id, st.next_card_index);
+            st.next_card_index = st.next_card_index.saturating_add(1);
+            st.open_card_ordinal = Some(ord);
+            st.open_card_buf.clear();
+            st.open_card_buf.push_str(&opening);
+            (ord, opening)
+        };
+
+        let mut start_data = Map::new();
+        start_data.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+        start_data.insert(
+            "assistantMessageID".to_owned(),
+            Value::String(msg_id.to_owned()),
+        );
+        start_data.insert("ordinal".to_owned(), json!(ord));
+        let start_evt = self.make_envelope(template, "session.text.started", start_data);
+        Self::emit_sse_event(out, &start_evt);
+
+        if self.client.rune() {
+            return ord;
+        }
+
+        let mut delta_data = Map::new();
+        delta_data.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+        delta_data.insert(
+            "assistantMessageID".to_owned(),
+            Value::String(msg_id.to_owned()),
+        );
+        delta_data.insert("ordinal".to_owned(), json!(ord));
+        delta_data.insert("delta".to_owned(), Value::String(opening));
+        let delta_evt = self.make_envelope(template, "session.text.delta", delta_data);
+        Self::emit_sse_event(out, &delta_evt);
+
+        ord
+    }
+
+    fn push_card_line(
+        &mut self,
+        template: &Map<String, Value>,
+        session_id: &str,
+        msg_id: &str,
+        line_obj: &Value,
+        out: &mut Vec<u8>,
+    ) {
+        let previous_anchor = self.card_anchors.remove(session_id);
+        let anchor = previous_anchor.as_deref().unwrap_or(msg_id);
+        let ord = self.ensure_card_open(template, session_id, anchor, out);
+        let line = encode_card_line(line_obj);
+        let rune = self.client.rune();
+        let buf = &mut self.state_for(session_id, anchor).open_card_buf;
+        buf.push_str(&line);
+
+        if rune {
+            // A history refresh can replace the client's open text part with an
+            // already-closed fence. Appending records then displays them as prose.
+            // Replace the slot with a complete fence; per-tool status is still live.
+            let mut text = String::with_capacity(buf.len() + FENCE_CLOSE.len());
+            text.push_str(buf);
+            text.push_str(FENCE_CLOSE);
+            self.emit_card_snapshot(template, session_id, anchor, ord, &text, out);
+            if let (Some(shell), Some(tool_id)) = (
+                line_obj.pointer("/meta/shellID").and_then(Value::as_str),
+                line_obj.get("id").and_then(Value::as_str),
+            ) {
+                self.remember_shell_row(shell, ShellRow {
+                    session: session_id.to_owned(),
+                    message: anchor.to_owned(),
+                    ordinal: ord,
+                    tool_id: tool_id.to_owned(),
+                });
+            }
+            self.card_anchors.insert(
+                session_id.to_owned(),
+                previous_anchor.unwrap_or_else(|| msg_id.to_owned()),
+            );
+            return;
+        }
+
+        let mut delta_data = Map::new();
+        delta_data.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+        delta_data.insert(
+            "assistantMessageID".to_owned(),
+            Value::String(anchor.to_owned()),
+        );
+        delta_data.insert("ordinal".to_owned(), json!(ord));
+        delta_data.insert("delta".to_owned(), Value::String(line));
+        let delta_evt = self.make_envelope(template, "session.text.delta", delta_data);
+        Self::emit_sse_event(out, &delta_evt);
+    }
+
+    fn close_card_if_open(
+        &mut self,
+        template: &Map<String, Value>,
+        session_id: &str,
+        msg_id: &str,
+        out: &mut Vec<u8>,
+    ) {
+        let Some((ord, full_text)) = self
+            .messages
+            .get_mut(&(session_id.to_owned(), msg_id.to_owned()))
+            .and_then(|st| {
+                let ord = st.open_card_ordinal.take()?;
+                st.open_card_buf.push_str(FENCE_CLOSE);
+                let full = std::mem::take(&mut st.open_card_buf);
+                Some((ord, full))
+            })
+        else {
+            return;
+        };
+
+        let mut delta_data = Map::new();
+        delta_data.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
+        delta_data.insert(
+            "assistantMessageID".to_owned(),
+            Value::String(msg_id.to_owned()),
+        );
+        delta_data.insert("ordinal".to_owned(), json!(ord));
+        delta_data.insert("delta".to_owned(), Value::String(FENCE_CLOSE.to_owned()));
+        let delta_evt = self.make_envelope(template, "session.text.delta", delta_data);
+        Self::emit_sse_event(out, &delta_evt);
+
+        self.emit_card_snapshot(template, session_id, msg_id, ord, &full_text, out);
+    }
+
+    fn emit_card_snapshot(
+        &mut self,
+        template: &Map<String, Value>,
+        session_id: &str,
+        msg_id: &str,
+        ordinal: u64,
+        text: &str,
+        out: &mut Vec<u8>,
+    ) {
+        let data = Map::from_iter([
+            ("sessionID".to_owned(), json!(session_id)),
+            ("assistantMessageID".to_owned(), json!(msg_id)),
+            ("ordinal".to_owned(), json!(ordinal)),
+            ("text".to_owned(), json!(text)),
+        ]);
+        let end_evt = self.make_envelope(template, "session.text.ended", data);
+        Self::emit_sse_event(out, &end_evt);
+    }
+
+    fn remember_shell_row(&mut self, shell: &str, row: ShellRow) {
+        if self.shell_rows.len() >= MAX_TRACKED_MESSAGES.saturating_mul(4) {
+            let tracked: HashSet<(&str, &str)> = self
+                .messages
+                .keys()
+                .map(|(session, message)| (session.as_str(), message.as_str()))
+                .collect();
+            self.shell_rows
+                .retain(|_, row| tracked.contains(&(row.session.as_str(), row.message.as_str())));
+        }
+        self.shell_rows.insert(shell.to_owned(), row);
+    }
+
+    /// Rune draws a finished background shell as its own row. Put its output on the
+    /// shell row that started it instead, and keep the inbox item out of the client.
+    fn fold_shell_result(&mut self, ctx: &SseEventCtx<'_>, out: &mut Vec<u8>) -> bool {
+        let Some(item) = ctx.data_obj.get("item") else {
+            return false;
+        };
+        if item.get("type").and_then(Value::as_str) != Some("synthetic") {
+            return false;
+        }
+        let Some(result) = item.get("payload").and_then(ShellResult::from_payload) else {
+            return false;
+        };
+        let Some(row) = self.shell_rows.remove(result.shell_id) else {
+            return false;
+        };
+        let lines = result.card_lines(Some(&row.tool_id));
+        let key = (row.session, row.message);
+        let Some(state) = self.messages.get_mut(&key) else {
+            return false;
+        };
+        let (text, settled) = if state.open_card_ordinal == Some(row.ordinal) {
+            state.open_card_buf.push_str(&lines);
+            let mut text = String::with_capacity(state.open_card_buf.len() + FENCE_CLOSE.len());
+            text.push_str(&state.open_card_buf);
+            text.push_str(FENCE_CLOSE);
+            (text, false)
+        } else if let Some(mut card) = state.closed_cards.remove(&row.ordinal) {
+            append_card_body(&mut card, &lines);
+            (card, true)
+        } else {
+            return false;
+        };
+        let (session, message) = &key;
+        self.emit_card_snapshot(ctx.evt_obj, session, message, row.ordinal, &text, out);
+        if settled && let Some(state) = self.messages.get_mut(&key) {
+            state.closed_cards.insert(row.ordinal, text);
+        }
+        true
+    }
+
+    fn close_all_for_session(
+        &mut self,
+        template: &Map<String, Value>,
+        session_id: &str,
+        out: &mut Vec<u8>,
+    ) {
+        if self.client.rune() {
+            if let Some(anchor) = self.card_anchors.remove(session_id)
+                && let Some(state) = self.messages.get_mut(&(session_id.to_owned(), anchor))
+                && let Some(ordinal) = state.open_card_ordinal.take()
+            {
+                let mut card = std::mem::take(&mut state.open_card_buf);
+                card.push_str(FENCE_CLOSE);
+                state.closed_cards.insert(ordinal, card);
+            }
+            return;
+        }
+        let open_msgs: Vec<String> = self
+            .messages
+            .iter()
+            .filter_map(|((sid, mid), st)| {
+                if sid == session_id && st.open_card_ordinal.is_some() {
+                    Some(mid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for mid in open_msgs {
+            self.close_card_if_open(template, session_id, &mid, out);
+        }
+    }
+}
+
+struct SseEventCtx<'a> {
+    frame: &'a str,
+    evt_type: &'a str,
+    evt_obj: &'a Map<String, Value>,
+    data_obj: &'a Map<String, Value>,
+    session_id: &'a str,
+    msg_id: &'a str,
+    created: Option<i64>,
+}
+
+impl SseCardRewriter {
+    fn handle_reasoning_event(&mut self, ctx: &SseEventCtx<'_>, out: &mut Vec<u8>) {
+        let ord = ctx
+            .data_obj
+            .get("ordinal")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        match ctx.evt_type {
+            "session.reasoning.started" => {
+                let t0 = ctx.created.unwrap_or(0);
+                self.state_for(ctx.session_id, ctx.msg_id)
+                    .reasoning_bufs
+                    .insert(ord, (t0, String::new()));
+                let mut line = Map::new();
+                line.insert("k".to_owned(), Value::String("r".to_owned()));
+                line.insert(
+                    "id".to_owned(),
+                    Value::String(format!("{}:r:{ord}", ctx.msg_id)),
+                );
+                line.insert("st".to_owned(), Value::String("running".to_owned()));
+                if t0 > 0 {
+                    line.insert("t0".to_owned(), json!(t0));
+                }
+                self.push_card_line(ctx.evt_obj, ctx.session_id, ctx.msg_id, &Value::Object(line), out);
+            }
+            "session.reasoning.delta" => {
+                let delta = ctx
+                    .data_obj
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let st = self.state_for(ctx.session_id, ctx.msg_id);
+                let entry = st
+                    .reasoning_bufs
+                    .entry(ord)
+                    .or_insert_with(|| (ctx.created.unwrap_or(0), String::new()));
+                if entry.1.len() < MAX_REASONING_CHARS {
+                    entry.1.push_str(delta);
+                }
+            }
+            "session.reasoning.ended" => {
+                let prev = self
+                    .state_for(ctx.session_id, ctx.msg_id)
+                    .reasoning_bufs
+                    .remove(&ord);
+                let t0 = prev.as_ref().map(|(t, _)| *t).filter(|t| *t > 0);
+                let text = ctx
+                    .data_obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_str(s, MAX_REASONING_CHARS))
+                    .or_else(|| prev.map(|(_, s)| truncate_str(&s, MAX_REASONING_CHARS)))
+                    .unwrap_or_default();
+                let mut line = Map::new();
+                line.insert("k".to_owned(), Value::String("r".to_owned()));
+                line.insert(
+                    "id".to_owned(),
+                    Value::String(format!("{}:r:{ord}", ctx.msg_id)),
+                );
+                line.insert("st".to_owned(), Value::String("done".to_owned()));
+                if let Some(v) = t0 {
+                    line.insert("t0".to_owned(), json!(v));
+                }
+                if let Some(v) = ctx.created {
+                    line.insert("t1".to_owned(), json!(v));
+                }
+                line.insert("text".to_owned(), Value::String(text));
+                self.push_card_line(ctx.evt_obj, ctx.session_id, ctx.msg_id, &Value::Object(line), out);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_tool_settled(&mut self, ctx: &SseEventCtx<'_>, id: &str, out: &mut Vec<u8>) {
+        let is_error = ctx.evt_type == "session.tool.failed";
+        let (out_text, files) = extract_content_and_files(ctx.data_obj.get("content"));
+        let meta = pick_relevant_metadata(ctx.data_obj.get("metadata"));
+        let err_msg = extract_error_message(ctx.data_obj);
+
+        let mut tr = Map::new();
+        tr.insert("k".to_owned(), Value::String("tr".to_owned()));
+        let cached_name = self
+            .state_for(ctx.session_id, ctx.msg_id)
+            .tool_names
+            .remove(id);
+        if let Some(name) = cached_name.or_else(|| {
+            ctx.data_obj.get("name").and_then(Value::as_str).map(str::to_owned)
+        }) {
+            tr.insert("name".to_owned(), Value::String(name));
+        }
+        tr.insert("id".to_owned(), Value::String(format!("{}:t:{id}", ctx.msg_id)));
+        tr.insert(
+            "st".to_owned(),
+            Value::String(if is_error { "error" } else { "done" }.to_owned()),
+        );
+        tr.insert("out".to_owned(), Value::String(out_text));
+        tr.insert("err".to_owned(), Value::Bool(is_error));
+        if let Some(v) = ctx.created {
+            tr.insert("t1".to_owned(), json!(v));
+        }
+        if let Some(m) = meta {
+            tr.insert("meta".to_owned(), m);
+        }
+        if !files.is_empty() {
+            tr.insert("files".to_owned(), Value::Array(files));
+        }
+        if let Some(em) = err_msg {
+            tr.insert("errMsg".to_owned(), Value::String(em));
+        }
+        self.push_card_line(ctx.evt_obj, ctx.session_id, ctx.msg_id, &Value::Object(tr), out);
+    }
+
+    fn handle_tool_event(&mut self, ctx: &SseEventCtx<'_>, out: &mut Vec<u8>) {
+        let id = ctx
+            .data_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if ctx.evt_type == "session.tool.input.started" {
+            let name = ctx
+                .data_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "question" | "ask_question" | "askuserquestion"
+            ) {
+                self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
+                self.state_for(ctx.session_id, ctx.msg_id)
+                    .passthrough_tools
+                    .insert(id);
+                out.extend_from_slice(ctx.frame.as_bytes());
+                return;
+            }
+            if !id.is_empty() {
+                self.state_for(ctx.session_id, ctx.msg_id)
+                    .tool_names
+                    .insert(id, name);
+            }
+            return;
+        }
+
+        let is_settled = matches!(ctx.evt_type, "session.tool.success" | "session.tool.failed");
+        let passthrough = self
+            .messages
+            .get_mut(&(ctx.session_id.to_owned(), ctx.msg_id.to_owned()))
+            .is_some_and(|st| {
+                if is_settled {
+                    st.passthrough_tools.remove(&id)
+                } else {
+                    st.passthrough_tools.contains(&id)
+                }
+            });
+        if passthrough {
+            out.extend_from_slice(ctx.frame.as_bytes());
+            return;
+        }
+
+        match ctx.evt_type {
+            "session.tool.called" => {
+                let name = self
+                    .messages
+                    .get(&(ctx.session_id.to_owned(), ctx.msg_id.to_owned()))
+                    .and_then(|st| st.tool_names.get(&id))
+                    .map(String::as_str)
+                    .or_else(|| ctx.data_obj.get("name").and_then(Value::as_str))
+                    .unwrap_or("tool")
+                    .to_owned();
+                let input = parse_tool_input(ctx.data_obj.get("input"));
+                let mut tc = Map::new();
+                tc.insert("k".to_owned(), Value::String("tc".to_owned()));
+                tc.insert("id".to_owned(), Value::String(format!("{}:t:{id}", ctx.msg_id)));
+                tc.insert("name".to_owned(), Value::String(name));
+                tc.insert("in".to_owned(), input);
+                if let Some(v) = ctx.created {
+                    tc.insert("t0".to_owned(), json!(v));
+                }
+                self.push_card_line(ctx.evt_obj, ctx.session_id, ctx.msg_id, &Value::Object(tc), out);
+            }
+            "session.tool.progress" => {
+                if let Some(meta) = pick_relevant_metadata(ctx.data_obj.get("metadata")) {
+                    let mut tp = Map::new();
+                    tp.insert("k".to_owned(), Value::String("tp".to_owned()));
+                    tp.insert("id".to_owned(), Value::String(format!("{}:t:{id}", ctx.msg_id)));
+                    tp.insert("meta".to_owned(), meta);
+                    self.push_card_line(ctx.evt_obj, ctx.session_id, ctx.msg_id, &Value::Object(tp), out);
+                }
+            }
+            "session.tool.success" | "session.tool.failed" => {
+                self.emit_tool_settled(ctx, &id, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn text_ordinal(
+        &mut self,
+        ctx: &SseEventCtx<'_>,
+        out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let orig_ord = ctx
+            .data_obj
+            .get("ordinal")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let assigned = if ctx.evt_type == "session.text.started" {
+            if self.client.rune() {
+                self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
+            } else {
+                self.close_card_if_open(ctx.evt_obj, ctx.session_id, ctx.msg_id, out);
+            }
+            let st = self.state_for(ctx.session_id, ctx.msg_id);
+            let out_ord = if let Some(&existing) = st.orig_to_out_ordinal.get(&orig_ord) {
+                existing
+            } else {
+                let assigned = st.next_text_ordinal;
+                st.next_text_ordinal = st.next_text_ordinal.saturating_add(1);
+                st.orig_to_out_ordinal.insert(orig_ord, assigned);
+                assigned
+            };
+            Some(out_ord)
+        } else {
+            self.messages
+                .get(&(ctx.session_id.to_owned(), ctx.msg_id.to_owned()))
+                .and_then(|st| st.orig_to_out_ordinal.get(&orig_ord).copied())
+        };
+        assigned.filter(|&out_ord| out_ord != orig_ord)
+    }
+
+    fn finish_activity_on_event(&mut self, ctx: &SseEventCtx<'_>, out: &mut Vec<u8>) -> bool {
+        let execution_boundary = matches!(
+            ctx.evt_type,
+            "session.execution.started"
+                | "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+                | "session.inbox.delivered"
+        );
+        if !execution_boundary && !matches!(ctx.evt_type, "session.step.ended" | "session.step.failed") {
+            return false;
+        }
+        if (execution_boundary && self.client.rune()) || (ctx.msg_id.is_empty() && !self.client.rune()) {
+            self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
+        } else if !self.client.rune() {
+            self.close_card_if_open(ctx.evt_obj, ctx.session_id, ctx.msg_id, out);
+        }
+        true
+    }
+
+    fn process_frame(&mut self, frame: &str, out: &mut Vec<u8>) {
+        let mut data_lines: Vec<&str> = Vec::new();
+        for line in frame.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        if data_lines.is_empty() {
+            out.extend_from_slice(frame.as_bytes());
+            return;
+        }
+        let joined = data_lines.join("\n");
+        let Ok(mut evt) = serde_json::from_str::<Value>(&joined) else {
+            out.extend_from_slice(frame.as_bytes());
+            return;
+        };
+        let Some(evt_obj) = evt.as_object() else {
+            out.extend_from_slice(frame.as_bytes());
+            return;
+        };
+        let evt_type = evt_obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(data_obj) = evt_obj.get("data").and_then(Value::as_object) else {
+            out.extend_from_slice(frame.as_bytes());
+            return;
+        };
+        let session_id = data_obj
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let msg_id = data_obj
+            .get("assistantMessageID")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let created = evt_obj.get("created").and_then(Value::as_i64);
+
+        if session_id.is_empty() {
+            out.extend_from_slice(frame.as_bytes());
+            return;
+        }
+
+        let ctx = SseEventCtx {
+            frame,
+            evt_type,
+            evt_obj,
+            data_obj,
+            session_id,
+            msg_id,
+            created,
+        };
+        if self.client.rune() && evt_type == "session.inbox.enqueued" && self.fold_shell_result(&ctx, out) {
+            return;
+        }
+        if self.finish_activity_on_event(&ctx, out) || msg_id.is_empty() {
+            out.extend_from_slice(frame.as_bytes());
+            return;
+        }
+
+        if evt_type.starts_with("session.reasoning.") {
+            self.handle_reasoning_event(&ctx, out);
+        } else if evt_type.starts_with("session.tool.") {
+            self.handle_tool_event(&ctx, out);
+        } else if matches!(
+            evt_type,
+            "session.text.started" | "session.text.delta" | "session.text.ended"
+        ) {
+            let snapshot = self.client.rune() && evt_type == "session.text.ended";
+            let route_widgets = self.client.routes_widgets();
+            let owner = snapshot.then(|| {
+                let ordinal = data_obj.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+                format!("history:{msg_id}:{ordinal}")
+            });
+            let ordinal = self.text_ordinal(&ctx, out);
+            let mut changed = false;
+            if let Some(data) = evt.get_mut("data").and_then(Value::as_object_mut) {
+                if let Some(ordinal) = ordinal {
+                    data.insert("ordinal".to_owned(), json!(ordinal));
+                    changed = true;
+                }
+                // The end event replaces the streamed text with this authoritative snapshot.
+                if let Some(owner) = &owner && let Some(text) = data.get_mut("text") {
+                    if route_widgets {
+                        changed |= assistant_widgets::rewrite_text(text);
+                    }
+                    changed |= stamp_embedded_cards(text, owner);
+                }
+            }
+            if changed {
+                Self::emit_sse_event(out, &evt);
+            } else {
+                out.extend_from_slice(frame.as_bytes());
+            }
+        } else {
+            out.extend_from_slice(frame.as_bytes());
+        }
+    }
+}
+
+/// Finds the byte index just past the first SSE frame boundary (`\n\n` or `\r\n\r\n`).
+fn find_frame_boundary(buf: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i.saturating_add(1) < buf.len() {
+        if buf.get(i) == Some(&b'\n') && buf.get(i.saturating_add(1)) == Some(&b'\n') {
+            return Some(i.saturating_add(2));
+        }
+        if i.saturating_add(3) < buf.len()
+            && buf.get(i) == Some(&b'\r')
+            && buf.get(i.saturating_add(1)) == Some(&b'\n')
+            && buf.get(i.saturating_add(2)) == Some(&b'\r')
+            && buf.get(i.saturating_add(3)) == Some(&b'\n')
+        {
+            return Some(i.saturating_add(4));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_widget_fences_match_in_history_and_settled_events() -> Result<(), serde_json::Error> {
+        let original = "```ui\n{\"type\":\"card\",\"title\":\"Example\"}\n```";
+        let routed = "```opman-ui\n{\"type\":\"card\",\"title\":\"Example\"}\n```";
+        let history = serde_json::to_vec(&json!({"data": [
+            {"type": "user", "text": original},
+            {"type": "assistant", "content": [{"type": "text", "text": original}]}
+        ]}))?;
+        assert!(rewrite_messages_json(&history, Client::Other).is_none());
+        let web_history = rewrite_messages_json(&history, Client::Browser)
+            .as_deref()
+            .map(serde_json::from_slice::<Value>)
+            .transpose()?;
+        let history_text = |path| {
+            web_history
+                .as_ref()
+                .and_then(|data| data.pointer(path))
+                .and_then(Value::as_str)
+        };
+        assert_eq!(history_text("/data/0/text"), Some(original));
+        assert_eq!(history_text("/data/1/content/0/text"), Some(routed));
+
+        let ended = json!({"id": "original", "type": "session.text.ended", "data": {
+            "sessionID": "s", "assistantMessageID": "m", "ordinal": 0, "text": original
+        }});
+        let input = format!("data: {ended}\n\n");
+        assert_eq!(
+            SseCardRewriter::new(Client::Other).push_chunk(input.as_bytes()),
+            input.as_bytes()
+        );
+        let output = SseCardRewriter::new(Client::Browser).push_chunk(input.as_bytes());
+        let web_event: Value = serde_json::from_slice(output.strip_prefix(b"data: ").unwrap_or(&output))?;
+        assert_eq!(web_event.get("id").and_then(Value::as_str), Some("original"));
+        assert_eq!(web_event.pointer("/data/text").and_then(Value::as_str), Some(routed));
+        Ok(())
+    }
+
+    #[test]
+    fn path_matchers_work() {
+        assert!(is_messages_path("/api/session/ses_123/message"));
+        assert!(is_messages_path("/api/session/ses_123/message/"));
+        assert!(!is_messages_path("/api/session/ses_123/message/part"));
+        assert!(!is_messages_path("/api/session/message"));
+        assert!(is_event_stream_path("/api/event"));
+        assert!(!is_event_stream_path("/api/events"));
+    }
+
+    #[test]
+    fn rewrites_claude_and_chatgpt_messages_into_tool_cards() {
+        let payload = json!({
+            "data": [{
+                "id": "msg_1",
+                "role": "assistant",
+                "content": [
+                    { "type": "reasoning", "text": "Checking Cargo.toml", "time": { "created": 1000, "completed": 2000 } },
+                    {
+                        "type": "tool",
+                        "id": "call_1",
+                        "name": "shell",
+                        "time": { "created": 2000, "ran": 2001, "completed": 2500 },
+                        "state": {
+                            "status": "completed",
+                            "input": { "command": "cargo test" },
+                            "content": [{ "type": "text", "text": "ok ```fence```" }],
+                            "metadata": { "ansiOutput": "\u{001b}[32mok\u{001b}[0m", "exit": 0 }
+                        }
+                    },
+                    { "type": "text", "text": "All tests passed." }
+                ]
+            }]
+        });
+        let raw = serde_json::to_vec(&payload).ok();
+        assert!(raw.is_some());
+        let rewritten = raw.as_deref().and_then(|raw| rewrite_messages_json(raw, Client::Other));
+        assert!(rewritten.is_some());
+        let parsed: Option<Value> = rewritten
+            .as_deref()
+            .and_then(|b| serde_json::from_slice(b).ok());
+        let parts = parsed
+            .as_ref()
+            .and_then(|v| v.get("data"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array);
+        assert_eq!(parts.map(Vec::len), Some(2));
+        let first_text = parts
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(first_text.starts_with("\n```tool-cards\n"));
+        assert!(first_text.contains(r#""name":"shell""#));
+        assert!(first_text.contains(r#""ansiOutput""#));
+        assert!(first_text.contains("\\u0060\\u0060\\u0060fence\\u0060\\u0060\\u0060"));
+        assert_eq!(
+            parts
+                .and_then(|p| p.get(1))
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str),
+            Some("All tests passed.")
+        );
+    }
+
+    #[test]
+    fn skips_already_embedded_acp_tool_cards() {
+        let payload = json!({
+            "data": [{
+                "id": "msg_acp",
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "\n```tool-cards\n{\"k\":\"tc\",\"id\":\"c1\",\"name\":\"acp_read_file\"}\n```\n" },
+                    { "type": "text", "text": "Done" }
+                ]
+            }]
+        });
+        let raw = serde_json::to_vec(&payload).unwrap_or_default();
+        assert!(rewrite_messages_json(&raw, Client::Other).is_none());
+    }
+
+    #[test]
+    fn web_history_keeps_acp_cards_and_native_code_runs_in_order() -> Result<(), serde_json::Error> {
+        let embedded = "```tool-cards\n{\"k\":\"tc\",\"id\":\"provider\",\"name\":\"acp_read_file\"}\n```";
+        let request = json!({"data": [{
+            "id": "m1", "type": "assistant", "model": {"providerID": "antigravity-acp"},
+            "content": [
+                {"type": "tool", "id": "provider", "name": "acp_read_file", "executed": true},
+                {"type": "text", "text": embedded},
+                {"type": "reasoning", "text": "Planning"},
+                {"type": "tool", "id": "code", "name": "execute", "executed": false, "state": {
+                    "status": "completed", "input": {"code": "return 7"},
+                    "content": [{"type": "text", "text": "seven"}],
+                    "metadata": {"toolCalls": [{"tool": "read", "status": "completed"}]}
+                }},
+                {"type": "text", "text": "Done"}
+            ]
+        }]});
+        let raw = serde_json::to_vec(&request)?;
+        assert!(rewrite_messages_json(&raw, Client::Other).is_none());
+        let output = rewrite_messages_json(&raw, Client::Browser)
+            .as_deref()
+            .map(serde_json::from_slice::<Value>)
+            .transpose()?;
+        let text = |path| output.as_ref().and_then(|v| v.pointer(path)).and_then(Value::as_str);
+        assert!(text("/data/0/content/0/text").is_some_and(|s| s.contains("\"id\":\"provider\"")));
+        let native = text("/data/0/content/1/text").unwrap_or_default();
+        assert!(native.contains("native:m1:0"));
+        assert!(native.contains(r#""name":"execute""#));
+        assert!(native.contains(r#""toolCalls""#));
+        assert!(native.contains("seven"));
+        assert!(!native.contains("provider"));
+        assert_eq!(text("/data/0/content/2/text"), Some("Done"));
+        Ok(())
+    }
+
+    #[test]
+    fn web_history_groups_chatgpt_steps_until_visible_text() -> Result<(), serde_json::Error> {
+        let make_step = |id: &str, created: i64, content: Value| {
+            json!({"id": id, "type": "assistant", "time": {"created": created}, "content": content})
+        };
+        let payload = json!({"data": [
+            make_step("m4", 4, json!([{"type": "tool", "id": "call", "name": "grep"}])),
+            make_step("m3", 3, json!([{"type": "text", "text": "Progress update"}])),
+            make_step("m2", 2, json!([{"type": "tool", "id": "call", "name": "execute"}])),
+            make_step("m1", 1, json!([{"type": "tool", "id": "call", "name": "read"}]))
+        ]});
+        let input = serde_json::to_vec(&payload)?;
+        let output = rewrite_messages_json(&input, Client::Browser)
+            .as_deref()
+            .map(serde_json::from_slice::<Value>)
+            .transpose()?;
+        let text = |path| output.as_ref().and_then(|v| v.pointer(path)).and_then(Value::as_str);
+        let first = text("/data/3/content/0/text").unwrap_or_default();
+        assert!(first.contains("m1:t:call"));
+        assert!(first.contains("m2:t:call"));
+        assert!(first.contains(r#""name":"execute""#));
+        assert_eq!(first.matches("```tool-cards").count(), 1);
+        assert_eq!(text("/data/2/content/0/text"), Some(""));
+        assert_eq!(text("/data/1/content/0/text"), Some("Progress update"));
+        assert!(text("/data/0/content/0/text").is_some_and(|s| s.contains("m4:t:call")));
+        Ok(())
+    }
+
+    #[test]
+    fn rune_history_folds_shell_results_and_notices_into_cards() -> Result<(), serde_json::Error> {
+        let shell = json!({"type": "tool", "id": "bg", "name": "shell", "state": {
+            "status": "completed",
+            "input": {"command": "sleep 1; echo done", "background": true},
+            "metadata": {"shellID": "sh_1"},
+            "content": [{"type": "text", "text": "Command moved to the background"}]
+        }});
+        let payload = json!({"data": [
+            {"id": "m1", "type": "assistant", "time": {"created": 1}, "content": [shell]},
+            {"id": "n1", "type": "system", "time": {"created": 2}, "text": "Catalog updated",
+             "metadata": {"notice": "instructions", "instructionSources": ["core/codemode", "core/mcp-guidance"]}},
+            {"id": "m2", "type": "assistant", "time": {"created": 3}, "content": [{"type": "text", "text": "Reply"}]},
+            {"id": "s1", "type": "synthetic", "time": {"created": 4}, "description": "sleep 1; echo done",
+             "text": "<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\">\ndone\n\n</background-result>",
+             "metadata": {"source": "shell", "shellID": "sh_1", "state": "completed", "exit": 0}},
+            {"id": "s2", "type": "synthetic", "time": {"created": 5}, "text": "Steer note", "metadata": {"source": "user"}}
+        ]});
+        let input = serde_json::to_vec(&payload)?;
+        for client in [Client::Browser, Client::Desktop] {
+            let output = rewrite_messages_json(&input, client)
+                .as_deref()
+                .map(serde_json::from_slice::<Value>)
+                .transpose()?;
+            let ids: Vec<&str> = output.iter()
+                .filter_map(|v| v.get("data").and_then(Value::as_array))
+                .flatten()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .collect();
+            assert_eq!(ids, ["m1", "m2", "s2"], "{client:?}");
+            let card = output.as_ref()
+                .and_then(|v| v.pointer("/data/0/content/0/text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert_eq!(card.matches("```tool-cards").count(), 1);
+            assert!(card.ends_with(FENCE_CLOSE));
+            assert!(card.contains(r#""name":"notice""#) && card.contains("core/codemode, core/mcp-guidance"));
+            assert!(card.contains(r#""id":"m1:t:bg","k":"tr","meta":{"exit":0,"output":"done","shellID":"sh_1"},"out":"done""#), "{card}");
+        }
+        assert!(rewrite_messages_json(&input, Client::Other).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_keeps_ui_fences_for_its_own_renderer() -> Result<(), serde_json::Error> {
+        let payload = json!({"data": [{"id": "m1", "type": "assistant", "time": {"created": 1}, "content": [
+            {"type": "tool", "id": "c", "name": "read"},
+            {"type": "text", "text": "```ui\n{\"type\":\"card\",\"data\":{}}\n```"}
+        ]}]});
+        let input = serde_json::to_vec(&payload)?;
+        let text = |client| -> Result<String, serde_json::Error> {
+            let output = rewrite_messages_json(&input, client)
+                .as_deref()
+                .map(serde_json::from_slice::<Value>)
+                .transpose()?;
+            Ok(output.as_ref()
+                .and_then(|v| v.pointer("/data/0/content/1/text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned())
+        };
+        assert!(text(Client::Desktop)?.starts_with("```ui\n"));
+        assert!(text(Client::Browser)?.starts_with("```opman-ui\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn live_shell_result_settles_its_row_instead_of_queueing() {
+        let events = [
+            json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m1","id":"bg","name":"shell"}}),
+            json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m1","id":"bg","input":{"command":"sleep 1"}}}),
+            json!({"type":"session.tool.success","data":{"sessionID":"s","assistantMessageID":"m1","id":"bg","metadata":{"shellID":"sh_1"},"content":[{"type":"text","text":"moved"}]}}),
+            json!({"type":"session.step.ended","data":{"sessionID":"s","assistantMessageID":"m1"}}),
+            json!({"type":"session.text.started","data":{"sessionID":"s","assistantMessageID":"m2","ordinal":0}}),
+            json!({"type":"session.inbox.enqueued","data":{"sessionID":"s","inboxID":"i1","item":{"type":"synthetic","payload":{
+                "text":"<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\">\nfinished\n</background-result>",
+                "description":"sleep 1","metadata":{"source":"shell","shellID":"sh_1","state":"completed","exit":3}}}}}),
+        ];
+        let mut rewriter = SseCardRewriter::new(Client::Desktop);
+        let mut output = Vec::new();
+        for event in events {
+            output.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
+        }
+        let output = String::from_utf8(output).unwrap_or_default();
+        let emitted: Vec<Value> = output.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        assert!(!emitted.iter().any(|e| e.get("type").and_then(Value::as_str) == Some("session.inbox.enqueued")));
+        let last = emitted.iter()
+            .rfind(|e| e.get("type").and_then(Value::as_str) == Some("session.text.ended"))
+            .and_then(|e| e.pointer("/data/text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(last.ends_with(FENCE_CLOSE) && last.contains(r#""out":"finished""#) && last.contains(r#""st":"error""#), "{last}");
+    }
+
+    #[test]
+    fn web_stream_keeps_steps_in_one_card_until_reply_starts() {
+        let events = [
+            json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m1","id":"0","name":"read"}}),
+            json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m1","id":"0"}}),
+            json!({"type":"session.step.ended","data":{"sessionID":"s","assistantMessageID":"m1"}}),
+            json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m2","id":"0","name":"execute"}}),
+            json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m2","id":"0"}}),
+            json!({"type":"session.step.ended","data":{"sessionID":"s","assistantMessageID":"m2"}}),
+            json!({"type":"session.text.started","data":{"sessionID":"s","assistantMessageID":"m3","ordinal":0}}),
+        ];
+        let mut rewriter = SseCardRewriter::new(Client::Browser);
+        let mut output = Vec::new();
+        for event in events {
+            output.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
+        }
+        let output = String::from_utf8(output).unwrap_or_default();
+        let emitted: Vec<Value> = output.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let snapshots: Vec<&Value> = emitted.iter()
+            .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.text.ended"))
+            .collect();
+        assert!(!emitted.iter().any(|event| {
+            event.get("type").and_then(Value::as_str) == Some("session.text.delta")
+        }));
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in &snapshots {
+            assert_eq!(snapshot.pointer("/data/assistantMessageID").and_then(Value::as_str), Some("m1"));
+            assert_eq!(snapshot.pointer("/data/ordinal").and_then(Value::as_u64), Some(0));
+            let text = snapshot.pointer("/data/text").and_then(Value::as_str).unwrap_or_default();
+            assert!(text.starts_with(FENCE_OPEN) && text.ends_with(FENCE_CLOSE));
+            assert!(text.contains(&card_marker("native:m1:0")) && text.contains("m1:t:0"));
+        }
+        assert!(
+            snapshots.last()
+                .and_then(|event| event.pointer("/data/text"))
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("m2:t:0"))
+        );
+    }
+
+    #[test]
+    fn gives_identical_saved_fences_separate_identities() {
+        let fence = "```tool-cards\n{\"k\":\"tc\",\"id\":\"reused\"}\n```";
+        let mut text = Value::String(format!("{fence}\n\n{fence}"));
+        assert!(stamp_embedded_cards(&mut text, "history:m1:0"));
+        let marked = text.as_str().unwrap_or_default();
+        assert!(marked.contains(&card_marker("history:m1:0:0")));
+        assert!(marked.contains(&card_marker("history:m1:0:1")));
+        assert!(!stamp_embedded_cards(&mut text, "history:m1:0"));
+    }
+
+    #[test]
+    fn sse_rewriter_keeps_contiguous_ordinals_and_streams_live() {
+        let mut rw = SseCardRewriter::new(Client::Other);
+        let events = [
+            json!({"id":"e1","type":"session.tool.input.started","created":100,"data":{"sessionID":"s1","assistantMessageID":"m1","id":"c1","name":"read"}}),
+            json!({"id":"e2","type":"session.tool.called","created":101,"data":{"sessionID":"s1","assistantMessageID":"m1","id":"c1","input":{"path":"a.ts"},"executed":false}}),
+            json!({"id":"e3","type":"session.tool.success","created":110,"data":{"sessionID":"s1","assistantMessageID":"m1","id":"c1","content":[{"type":"text","text":"1: hi"}],"executed":false}}),
+            json!({"id":"e4","type":"session.text.started","created":120,"data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":0}}),
+            json!({"id":"e5","type":"session.text.delta","created":121,"data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":0,"delta":"Hello"}}),
+            json!({"id":"e6","type":"session.text.ended","created":122,"data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":0,"text":"Hello"}}),
+        ];
+        let mut wire = String::new();
+        for e in &events {
+            wire.push_str("data: ");
+            wire.push_str(&e.to_string());
+            wire.push_str("\n\n");
+        }
+        let out_bytes = rw.push_chunk(wire.as_bytes());
+        let out_str = String::from_utf8(out_bytes).unwrap_or_default();
+        let emitted: Vec<Value> = out_str
+            .split("\n\n")
+            .filter_map(|f| f.strip_prefix("data: "))
+            .filter_map(|j| serde_json::from_str::<Value>(j).ok())
+            .collect();
+
+        // No raw session.tool.* leaked
+        assert!(
+            !emitted.iter().any(|e| {
+                e.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with("session.tool."))
+            })
+        );
+        // Synthetic tool-cards gets ordinal 0, real reply text gets remapped to ordinal 1
+        let started_ordinals: Vec<u64> = emitted
+            .iter()
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("session.text.started"))
+            .filter_map(|e| {
+                e.get("data")
+                    .and_then(|d| d.get("ordinal"))
+                    .and_then(Value::as_u64)
+            })
+            .collect();
+        assert_eq!(started_ordinals, vec![0, 1]);
+
+        let marker = card_marker("native:m1:0");
+        assert!(emitted.iter().any(|event| {
+            event
+                .pointer("/data/delta")
+                .and_then(Value::as_str)
+                .is_some_and(|delta| delta.contains(&marker))
+        }));
+        assert!(emitted.iter().any(|event| {
+            event
+                .pointer("/data/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(&marker))
+        }));
+
+        let reply_end = emitted.last();
+        assert_eq!(
+            reply_end
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("ordinal"))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            reply_end
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("text"))
+                .and_then(Value::as_str),
+            Some("Hello")
+        );
+    }
+}

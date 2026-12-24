@@ -1,0 +1,5 @@
+{
+  "extends": "/Applications/OpenCode.app/Contents/Resources/plugin-types/tsconfig.json",
+  "compilerOptions": { "checkJs": true },
+  "include": ["*.js", "/Applications/OpenCode.app/Contents/Resources/plugin-types/opencode.d.ts", "/Applications/OpenCode.app/Contents/Resources/plugin-types/types/**/*.d.ts"]
+}

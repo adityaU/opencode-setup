@@ -42,6 +42,10 @@ tonic = { version = "0.14", features = ["tls-webpki-roots"] }
 tonic-prost = "0.14"
 tonic-reflection = { version = "0.14", default-features = false }
 url = { version = "2", features = ["serde"] }
+monstertruck-io = "0.4.1"
+monstertruck-meshing = "0.4.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "all-meta", "adpcm", "flac", "mkv", "ogg", "pcm", "vorbis", "wav", "aac", "aiff", "alac", "caf", "isomp4", "mp1", "mp2", "mp3"] }
+monstertruck-topology = "0.4"
 
 [profile.release]
 lto = true

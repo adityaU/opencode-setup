@@ -43,13 +43,13 @@ install_stdin() {
 if [[ "$BUILD" == 1 ]]; then
   need node; need npm; need cargo
   echo "== Building plugins"
-  (cd "$REPO/opencode-inline-ui" && npm ci --no-audit --no-fund && npm run build:all)
+  (cd "$REPO/opencode-inline-ui" && npm ci --no-audit --no-fund && npm run build:web)
   (cd "$REPO/opencode-inline-ui/proxy" && cargo build --release)
-  # project-colors has no dependencies of its own; it builds against inline-ui's.
-  ln -sfn ../opencode-inline-ui/node_modules "$REPO/opencode-project-colors/node_modules"
-  (cd "$REPO/opencode-project-colors" && npm run build)
-  (cd "$REPO/opencode-quota-bar" && npm ci --no-audit --no-fund && npm run build)
+  # The Desktop GUI parts (gui/plugin.toml folders) load as source; only the server and Web parts need packages.
+  (cd "$REPO/opencode-quota-bar" && npm ci --no-audit --no-fund)
   (cd "$REPO/opencode-pty-v2" && npm ci --no-audit --no-fund)
+  # The Neovim bridge (oc-nvim) that Neovim and the opencode-nvim plugin talk through.
+  (cd "$REPO/opencode-nvim/bridge" && cargo build --release)
 fi
 
 echo "== Installing config into $CONFIG_DIR"

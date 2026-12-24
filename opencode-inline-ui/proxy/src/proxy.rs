@@ -3,26 +3,41 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt as _, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::header::{
-    ACCEPT, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, AUTHORIZATION, CACHE_CONTROL,
-    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE,
-    ETAG, HOST, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN,
-    PRAGMA, TRANSFER_ENCODING, UPGRADE, WWW_AUTHENTICATE,
+    ACCEPT, ACCEPT_ENCODING, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS,
+    ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderName, HeaderValue,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN, PRAGMA, RANGE, TRANSFER_ENCODING,
+    UPGRADE, WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
+use crate::audio;
 use crate::config::ProxyConfig;
-use crate::preview::{self, PreviewError};
+use crate::preview::{self, PreviewError, PreviewKind};
+use crate::render3d;
+use crate::tool_cards::{self, Client, SseCardRewriter};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 const INJECT_SCRIPT: &str = "<script type=\"module\" src=\"/_inline-ui/widget.js\"></script>";
 const INJECT_STYLE: &str = "<link rel=\"stylesheet\" href=\"/_inline-ui/widget.css\">";
+const ROOT_BASE: &str = "<base href=\"/\">";
+const NATIVE_LOADING_PATH: &str = "/_inline-ui/native-loading.css";
+const NATIVE_LOADING_STYLE: &str = "<link rel=\"stylesheet\" href=\"/_inline-ui/native-loading.css\">";
+const NATIVE_LOADING_CSS: &[u8] = include_bytes!("../web/native-loading.css");
+/// The phone layout for the wasm web app (title on top, icon tab bar at the bottom), loaded before it boots.
+/// A file, not inline: the app's CSP allows only same-origin scripts.
+const NATIVE_SCRIPT_PATH: &str = "/_inline-ui/native-web.js";
+const NATIVE_SCRIPT_TAG: &str = "<script src=\"/_inline-ui/native-web.js\"></script>";
+const NATIVE_SCRIPT_JS: &[u8] = include_bytes!("../web/native-web.js");
+/// Only the native (wasm) web app preloads this file.
+const NATIVE_WEB_MARKER: &str = "app_bg.wasm";
 
 const CLEANUP_SW_JS: &str = r#"// Inline-UI proxy cleanup worker: evicts OpenCode's Workbox precache so
 // navigation HTML always flows through the proxy and loads /_inline-ui/widget.js.
@@ -56,6 +71,8 @@ self.addEventListener("activate", (event) => {
 const SERVICE_WORKER_ALLOWED: HeaderName = HeaderName::from_static("service-worker-allowed");
 const PREVIEW_KIND_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-kind");
 const PREVIEW_META_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-meta");
+const FRAME_MS_HEADER: HeaderName = HeaderName::from_static("x-ocui-frame-ms");
+const AUDIO_SOURCE_HEADER: HeaderName = HeaderName::from_static("x-ocui-audio-source");
 
 /// True for `localhost`, `127.0.0.1` or `[::1]`, with or without a port.
 fn is_loopback_authority(authority: &str) -> bool {
@@ -107,11 +124,14 @@ fn attach_preview_cors(headers: &mut hyper::HeaderMap, origin: Option<&HeaderVal
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type"),
+        HeaderValue::from_static("Authorization, Content-Type, Range"),
     );
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("X-Ocui-Preview-Kind, X-Ocui-Preview-Meta"),
+        HeaderValue::from_static(
+            "X-Ocui-Preview-Kind, X-Ocui-Preview-Meta, X-Ocui-Frame-Ms, X-Ocui-Audio-Source, \
+             Content-Range, Accept-Ranges, Content-Length",
+        ),
     );
 }
 
@@ -202,27 +222,264 @@ async fn handle_preview_request(
             attach_preview_cors(headers, origin);
             res
         }
-        Err(err) => {
-            let (status, msg): (StatusCode, String) = match err {
-                PreviewError::BadRequest(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")),
-                PreviewError::Forbidden(m) => (StatusCode::FORBIDDEN, format!("{m}\n")),
-                PreviewError::NotFound => (StatusCode::NOT_FOUND, "File not found\n".to_owned()),
-                PreviewError::TooLarge => (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "File exceeds 256 MB preview limit\n".to_owned(),
-                ),
-                PreviewError::Unsupported(m) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{m}\n")),
-            };
-            let mut res = Response::new(full_body(Bytes::from(msg.into_bytes())));
-            *res.status_mut() = status;
-            res.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-            attach_preview_cors(res.headers_mut(), origin);
-            res
-        }
+        Err(err) => preview_error_response(err, origin),
     }
+}
+
+fn preview_error_response(err: PreviewError, origin: Option<&HeaderValue>) -> Response<ProxyBody> {
+    let (status, msg): (StatusCode, String) = match err {
+        PreviewError::BadRequest(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")),
+        PreviewError::Forbidden(m) => (StatusCode::FORBIDDEN, format!("{m}\n")),
+        PreviewError::NotFound => (StatusCode::NOT_FOUND, "File not found\n".to_owned()),
+        PreviewError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "File exceeds 256 MB preview limit\n".to_owned(),
+        ),
+        PreviewError::Unsupported(m) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{m}\n")),
+    };
+    let mut res = Response::new(full_body(Bytes::from(msg.into_bytes())));
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    attach_preview_cors(res.headers_mut(), origin);
+    res
+}
+
+/// `/_inline-ui/mesh/frame`: renders a mesh preview to PNG/JPEG on the server.
+async fn handle_mesh_frame_request(
+    req: &Request<Incoming>,
+    config: &ProxyConfig,
+    is_loopback: bool,
+) -> Response<ProxyBody> {
+    let origin = req.headers().get(ORIGIN);
+    if *req.method() == Method::OPTIONS {
+        let mut res = Response::new(full_body(Bytes::new()));
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        attach_preview_cors(res.headers_mut(), origin);
+        return res;
+    }
+
+    if *req.method() != Method::GET && *req.method() != Method::HEAD {
+        return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
+    }
+
+    let trusted = is_loopback && is_trusted_local_request(req);
+    if !trusted && !verify_upstream_auth(req, config).await {
+        let mut res = plain_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+        attach_preview_cors(res.headers_mut(), origin);
+        return res;
+    }
+
+    let frame = match render3d::FrameRequest::parse(req.uri().query().unwrap_or("")) {
+        Ok(frame) => frame,
+        Err(err) => {
+            let mut res = plain_response(StatusCode::BAD_REQUEST, err.message());
+            attach_preview_cors(res.headers_mut(), origin);
+            return res;
+        }
+    };
+
+    let source = match preview::generate_preview(&frame.path, frame.dir.as_deref()).await {
+        Ok(source) => source,
+        Err(err) => return preview_error_response(err, origin),
+    };
+    if source.kind != PreviewKind::Mesh {
+        let mut res = plain_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Not a mesh\n");
+        attach_preview_cors(res.headers_mut(), origin);
+        return res;
+    }
+    let meta = HeaderValue::from_str(&source.meta_json).ok();
+
+    let mut res = if *req.method() == Method::HEAD {
+        Response::new(full_body(Bytes::new()))
+    } else {
+        match render3d::render_frame(frame.cache_key(), source, frame.params).await {
+            Ok(rendered) => {
+                let len = rendered.bytes.len();
+                let mut res = Response::new(full_body(Bytes::from(rendered.bytes)));
+                let headers = res.headers_mut();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static(rendered.content_type));
+                if let Ok(ms) = HeaderValue::from_str(&format!("{:.2}", rendered.millis)) {
+                    headers.insert(FRAME_MS_HEADER, ms);
+                }
+                if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
+                    headers.insert(CONTENT_LENGTH, len_val);
+                }
+                res
+            }
+            Err(err) => {
+                let mut res = Response::new(full_body(Bytes::from(format!("{err}\n"))));
+                *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                res.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                attach_preview_cors(res.headers_mut(), origin);
+                return res;
+            }
+        }
+    };
+    let headers = res.headers_mut();
+    if *req.method() == Method::HEAD {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(frame.params.content_type()));
+    }
+    if let Some(meta) = meta {
+        headers.insert(PREVIEW_META_HEADER, meta);
+    }
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    attach_preview_cors(headers, origin);
+    res
+}
+
+/// Shared OPTIONS / method / auth handling of the preview-style routes. `Err` is the response
+/// to send as-is.
+async fn gate_preview_route(
+    req: &Request<Incoming>,
+    config: &ProxyConfig,
+    is_loopback: bool,
+) -> Result<(), Response<ProxyBody>> {
+    let origin = req.headers().get(ORIGIN);
+    if *req.method() == Method::OPTIONS {
+        let mut res = Response::new(full_body(Bytes::new()));
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        attach_preview_cors(res.headers_mut(), origin);
+        return Err(res);
+    }
+    if *req.method() != Method::GET && *req.method() != Method::HEAD {
+        return Err(plain_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method not allowed\n",
+        ));
+    }
+    let trusted = is_loopback && is_trusted_local_request(req);
+    if !trusted && !verify_upstream_auth(req, config).await {
+        let mut res = plain_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+        attach_preview_cors(res.headers_mut(), origin);
+        return Err(res);
+    }
+    Ok(())
+}
+
+fn bad_audio_query(err: audio::AudioQueryError, origin: Option<&HeaderValue>) -> Response<ProxyBody> {
+    let mut res = plain_response(StatusCode::BAD_REQUEST, err.message());
+    attach_preview_cors(res.headers_mut(), origin);
+    res
+}
+
+/// `/_inline-ui/audio/info`: format metadata, tags and a min/max + RMS waveform as JSON.
+async fn handle_audio_info_request(
+    req: &Request<Incoming>,
+    config: &ProxyConfig,
+    is_loopback: bool,
+) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = req.headers().get(ORIGIN);
+    let info_req = match audio::InfoRequest::parse(req.uri().query().unwrap_or("")) {
+        Ok(r) => r,
+        Err(err) => return bad_audio_query(err, origin),
+    };
+    let json = match audio::audio_info(&info_req).await {
+        Ok(json) => json,
+        Err(err) => return preview_error_response(err, origin),
+    };
+    let len = json.len();
+    let body = if *req.method() == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from_owner(json))
+    };
+    let mut res = Response::new(body);
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    attach_preview_cors(headers, origin);
+    res
+}
+
+/// `/_inline-ui/audio/stream`: playable bytes (original or WAV transcode) with `Range` support.
+async fn handle_audio_stream_request(
+    req: &Request<Incoming>,
+    config: &ProxyConfig,
+    is_loopback: bool,
+) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = req.headers().get(ORIGIN);
+    let target = match audio::AudioTarget::parse(req.uri().query().unwrap_or("")) {
+        Ok(t) => t,
+        Err(err) => return bad_audio_query(err, origin),
+    };
+    let stream = match audio::audio_stream(&target).await {
+        Ok(s) => s,
+        Err(err) => return preview_error_response(err, origin),
+    };
+    let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
+    let Ok(range) = audio::ByteRange::parse(range_header, stream.len) else {
+        let mut res = plain_response(StatusCode::RANGE_NOT_SATISFIABLE, "Range not satisfiable\n");
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes */{}", stream.len)) {
+            res.headers_mut().insert(CONTENT_RANGE, v);
+        }
+        res.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        attach_preview_cors(res.headers_mut(), origin);
+        return res;
+    };
+    let start = range.start();
+    let len = range.length(stream.len);
+
+    let body = if *req.method() == Method::HEAD || len == 0 {
+        full_body(Bytes::new())
+    } else {
+        match stream.body {
+            audio::StreamBody::Memory(bytes) => {
+                let all = Bytes::from_owner(bytes);
+                let from = usize::try_from(start).unwrap_or(usize::MAX);
+                let to = usize::try_from(start.saturating_add(len)).unwrap_or(usize::MAX);
+                full_body(all.get(from..to).map_or_else(Bytes::new, |s| all.slice_ref(s)))
+            }
+            audio::StreamBody::File(path) => file_range_body(path, start, len),
+        }
+    };
+
+    let mut res = Response::new(body);
+    let headers = res.headers_mut();
+    if let audio::ByteRange::Partial { start, end } = range {
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", stream.len)) {
+            headers.insert(CONTENT_RANGE, v);
+        }
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(stream.content_type));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        AUDIO_SOURCE_HEADER,
+        HeaderValue::from_static(stream.source.header_value()),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=30"));
+    attach_preview_cors(headers, origin);
+    res
+}
+
+/// Streams `len` bytes of `path` from `start` without buffering the whole file.
+fn file_range_body(path: Arc<std::path::Path>, start: u64, len: u64) -> ProxyBody {
+    use tokio_stream::StreamExt as _;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    tokio::spawn(async move {
+        if let Err(err) = audio::read_file_range(&path, start, len, tx).await {
+            eprintln!("audio stream read failed for {}: {err}", path.display());
+        }
+    });
+    let frames = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .map(|chunk| Ok::<_, hyper::Error>(Frame::data(chunk)));
+    StreamBody::new(frames).boxed()
 }
 
 fn full_body(bytes: Bytes) -> ProxyBody {
@@ -260,10 +517,47 @@ fn may_return_html(req: &Request<Incoming>) -> bool {
         .is_none_or(|a| a.contains("text/html") || a.contains("*/*"))
 }
 
+/// The native web app loads its modules with relative URLs, so on a deep link (such as an old
+/// `/<dir>/session/<id>` URL) they resolve under that path and get the HTML fallback instead.
+/// Install the root base and the native canvas's loading styles before boot.
+fn with_native_web_head(text: &str) -> Bytes {
+    let lower = text.to_ascii_lowercase();
+    let add_base = !lower.contains("<base");
+    let add_loading_style = !text.contains(NATIVE_LOADING_PATH);
+    let add_script = !text.contains(NATIVE_SCRIPT_PATH);
+    if !add_base && !add_loading_style && !add_script {
+        return Bytes::copy_from_slice(text.as_bytes());
+    }
+    let at = lower
+        .find("<html")
+        .and_then(|start| lower.get(start..)?.find('>').map(|end| start + end + 1))
+        .unwrap_or(0);
+    let (Some(before), Some(after)) = (text.get(..at), text.get(at..)) else {
+        return Bytes::copy_from_slice(text.as_bytes());
+    };
+    let mut out =
+        String::with_capacity(text.len() + ROOT_BASE.len() + NATIVE_LOADING_STYLE.len() + NATIVE_SCRIPT_TAG.len());
+    out.push_str(before);
+    if add_base {
+        out.push_str(ROOT_BASE);
+    }
+    if add_loading_style {
+        out.push_str(NATIVE_LOADING_STYLE);
+    }
+    if add_script {
+        out.push_str(NATIVE_SCRIPT_TAG);
+    }
+    out.push_str(after);
+    Bytes::from(out.into_bytes())
+}
+
 fn inject_into_html(html: &[u8]) -> Bytes {
     let Ok(text) = std::str::from_utf8(html) else {
         return Bytes::copy_from_slice(html);
     };
+    if text.contains(NATIVE_WEB_MARKER) {
+        return with_native_web_head(text);
+    }
     if text.contains("/_inline-ui/widget.js") {
         return Bytes::copy_from_slice(html);
     }
@@ -314,7 +608,23 @@ fn inject_into_html(html: &[u8]) -> Bytes {
     Bytes::from(out.into_bytes())
 }
 
-fn rewrite_upstream_uri(original: &Uri) -> Uri {
+fn rewrite_upstream_uri(original: &Uri, web_history: bool) -> Uri {
+    if web_history
+        && let Some(query) = original.query()
+        && !query.split('&').any(|pair| pair.starts_with("cursor="))
+        && query.split('&').any(|pair| pair == "limit=12")
+    {
+        // Rune's 12-message first paint can cut a tool burst just before the
+        // background history fetch. Keep recent steps together on that page.
+        let query = query
+            .split('&')
+            .map(|pair| if pair == "limit=12" { "limit=120" } else { pair })
+            .collect::<Vec<_>>()
+            .join("&");
+        if let Ok(uri) = format!("{}?{query}", original.path()).parse() {
+            return uri;
+        }
+    }
     original
         .path_and_query()
         .and_then(|pq| pq.as_str().parse::<Uri>().ok())
@@ -411,6 +721,18 @@ fn serve_static_asset(
             "no-cache",
             false,
         ),
+        NATIVE_LOADING_PATH => (
+            Bytes::from_static(NATIVE_LOADING_CSS),
+            "text/css; charset=utf-8",
+            "no-cache",
+            false,
+        ),
+        NATIVE_SCRIPT_PATH => (
+            Bytes::from_static(NATIVE_SCRIPT_JS),
+            "application/javascript; charset=utf-8",
+            "no-cache",
+            false,
+        ),
         "/sw.js" => (
             Bytes::from_static(CLEANUP_SW_JS.as_bytes()),
             "application/javascript; charset=utf-8",
@@ -475,6 +797,117 @@ async fn handle_upgrade_tunnel(
     Response::from_parts(parts, body.boxed())
 }
 
+async fn rewrite_html_response(
+    upstream_res: Response<Incoming>,
+    client_origin: Option<HeaderValue>,
+    upstream_origin: &str,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = upstream_res.into_parts();
+    let Ok(collected) = body.collect().await else {
+        return plain_response(StatusCode::BAD_GATEWAY, "Failed reading upstream HTML.\n");
+    };
+    let injected = inject_into_html(&collected.to_bytes());
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.headers.remove(TRANSFER_ENCODING);
+    parts.headers.remove(CONTENT_ENCODING);
+    parts.headers.remove(ETAG);
+    parts.headers.remove(LAST_MODIFIED);
+    rewrite_response_headers(&mut parts.headers, client_origin, upstream_origin);
+    parts
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(len_val) = HeaderValue::from_str(&injected.len().to_string()) {
+        parts.headers.insert(CONTENT_LENGTH, len_val);
+    }
+    Response::from_parts(parts, full_body(injected))
+}
+
+async fn rewrite_messages_response(
+    upstream_res: Response<Incoming>,
+    client_origin: Option<HeaderValue>,
+    upstream_origin: &str,
+    client: Client,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = upstream_res.into_parts();
+    let Ok(collected) = body.collect().await else {
+        return plain_response(StatusCode::BAD_GATEWAY, "Failed reading upstream messages.\n");
+    };
+    let raw = collected.to_bytes();
+    let out_bytes = tool_cards::rewrite_messages_json(&raw, client)
+        .map_or(raw, Bytes::from);
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.headers.remove(TRANSFER_ENCODING);
+    parts.headers.remove(CONTENT_ENCODING);
+    parts.headers.remove(ETAG);
+    parts.headers.remove(LAST_MODIFIED);
+    rewrite_response_headers(&mut parts.headers, client_origin, upstream_origin);
+    parts
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(len_val) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+        parts.headers.insert(CONTENT_LENGTH, len_val);
+    }
+    Response::from_parts(parts, full_body(out_bytes))
+}
+
+fn rewrite_sse_response(
+    upstream_res: Response<Incoming>,
+    client_origin: Option<HeaderValue>,
+    upstream_origin: &str,
+    client: Client,
+) -> Response<ProxyBody> {
+    let (mut parts, mut body) = upstream_res.into_parts();
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.headers.remove(CONTENT_ENCODING);
+    rewrite_response_headers(&mut parts.headers, client_origin, upstream_origin);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(64);
+    tokio::spawn(async move {
+        let mut rewriter = SseCardRewriter::new(client);
+        while let Some(next) = body.frame().await {
+            match next {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        let rewritten = rewriter.push_chunk(&data);
+                        if !rewritten.is_empty()
+                            && tx
+                                .send(Ok(Frame::data(Bytes::from(rewritten))))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+            }
+        }
+        let tail = rewriter.finish();
+        if !tail.is_empty() {
+            let _ = tx.send(Ok(Frame::data(Bytes::from(tail)))).await;
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Response::from_parts(parts, StreamBody::new(stream).boxed())
+}
+
+/// Rune clients (the Web app and Desktop) share one reducer, so both get converted
+/// history and per-update card snapshots.
+fn client_kind(headers: &hyper::HeaderMap) -> Client {
+    // Same-origin browser fetches carry this header.
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return if site == "same-origin" { Client::Browser } else { Client::Other };
+    }
+    // Desktop's native client sends `ureq/*` for history and no user agent on `/api/event`.
+    // CLI and script clients (`Bun/*`, `node`, `curl/*`) keep the native stream.
+    let desktop = headers
+        .get(hyper::header::USER_AGENT)
+        .is_none_or(|agent| agent.as_bytes().starts_with(b"ureq/"));
+    if desktop { Client::Desktop } else { Client::Other }
+}
+
 pub async fn handle_request(
     mut req: Request<Incoming>,
     config: Arc<ProxyConfig>,
@@ -486,6 +919,15 @@ pub async fn handle_request(
     if req.uri().path() == "/_inline-ui/preview" {
         return Ok(handle_preview_request(&req, &config, is_loopback).await);
     }
+    if req.uri().path() == "/_inline-ui/mesh/frame" {
+        return Ok(handle_mesh_frame_request(&req, &config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/audio/info" {
+        return Ok(handle_audio_info_request(&req, &config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/audio/stream" {
+        return Ok(handle_audio_stream_request(&req, &config, is_loopback).await);
+    }
 
     if let Some(asset_res) = serve_static_asset(req.method(), req.uri().path(), &config) {
         return Ok(asset_res);
@@ -493,6 +935,12 @@ pub async fn handle_request(
 
     let wants_upgrade = is_upgrade_request(&req);
     let wants_html = !wants_upgrade && may_return_html(&req);
+    let wants_messages =
+        !wants_upgrade && *req.method() == Method::GET && tool_cards::is_messages_path(req.uri().path());
+    let wants_sse = !wants_upgrade
+        && *req.method() == Method::GET
+        && tool_cards::is_event_stream_path(req.uri().path());
+    let client = client_kind(req.headers());
 
     let Ok(stream) = TcpStream::connect(config.upstream_addr).await else {
         return Ok(plain_response(
@@ -519,8 +967,12 @@ pub async fn handle_request(
         });
     }
 
-    *req.uri_mut() = rewrite_upstream_uri(req.uri());
-    let client_origin = apply_upstream_headers(req.headers_mut(), &config, wants_html);
+    *req.uri_mut() = rewrite_upstream_uri(req.uri(), wants_messages && client == Client::Browser);
+    let client_origin = apply_upstream_headers(
+        req.headers_mut(),
+        &config,
+        wants_html || wants_messages || wants_sse,
+    );
 
     if wants_upgrade {
         return Ok(
@@ -535,11 +987,21 @@ pub async fn handle_request(
         ));
     };
 
-    let is_html = upstream_res
+    let content_type = upstream_res
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+        .map(str::to_ascii_lowercase);
+
+    let is_html = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    let is_json = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    let is_sse = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("text/event-stream"));
 
     let is_uncompressed = upstream_res
         .headers()
@@ -548,27 +1010,26 @@ pub async fn handle_request(
         .is_none_or(|enc| enc.eq_ignore_ascii_case("identity"));
 
     if wants_html && is_html && is_uncompressed {
-        let (mut parts, body) = upstream_res.into_parts();
-        let Ok(collected) = body.collect().await else {
-            return Ok(plain_response(
-                StatusCode::BAD_GATEWAY,
-                "Failed reading upstream HTML.\n",
-            ));
-        };
-        let injected = inject_into_html(&collected.to_bytes());
-        parts.headers.remove(CONTENT_LENGTH);
-        parts.headers.remove(TRANSFER_ENCODING);
-        parts.headers.remove(CONTENT_ENCODING);
-        parts.headers.remove(ETAG);
-        parts.headers.remove(LAST_MODIFIED);
-        rewrite_response_headers(&mut parts.headers, client_origin, &config.upstream_origin);
-        parts
-            .headers
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if let Ok(len_val) = HeaderValue::from_str(&injected.len().to_string()) {
-            parts.headers.insert(CONTENT_LENGTH, len_val);
-        }
-        return Ok(Response::from_parts(parts, full_body(injected)));
+        return Ok(rewrite_html_response(upstream_res, client_origin, &config.upstream_origin).await);
+    }
+
+    if wants_messages && upstream_res.status() == StatusCode::OK && is_json && is_uncompressed {
+        return Ok(rewrite_messages_response(
+            upstream_res,
+            client_origin,
+            &config.upstream_origin,
+            client,
+        )
+        .await);
+    }
+
+    if wants_sse && upstream_res.status() == StatusCode::OK && is_sse && is_uncompressed {
+        return Ok(rewrite_sse_response(
+            upstream_res,
+            client_origin,
+            &config.upstream_origin,
+            client,
+        ));
     }
 
     let (mut parts, body) = upstream_res.into_parts();
@@ -634,7 +1095,55 @@ async fn handle_source_request(req: Request<Incoming>, config: &ProxyConfig, is_
 
 #[cfg(test)]
 mod tests {
-    use super::{is_local_cors_origin, is_loopback_authority};
+    use super::{inject_into_html, is_local_cors_origin, is_loopback_authority, rewrite_upstream_uri};
+
+    #[test]
+    fn browser_first_history_page_keeps_recent_tool_steps_together() {
+        let initial = super::Uri::from_static("/api/session/s/message?limit=12&order=desc");
+        assert_eq!(
+            rewrite_upstream_uri(&initial, true).query(),
+            Some("limit=120&order=desc")
+        );
+        assert_eq!(rewrite_upstream_uri(&initial, false), initial);
+        let older = super::Uri::from_static("/api/session/s/message?limit=12&cursor=opaque");
+        assert_eq!(rewrite_upstream_uri(&older, true), older);
+    }
+
+    #[test]
+    fn web_and_desktop_get_cards_but_cli_clients_do_not() {
+        use super::Client;
+        let kind = |pairs: &[(&'static str, &'static str)]| {
+            let headers = pairs
+                .iter()
+                .map(|&(name, value)| (hyper::header::HeaderName::from_static(name), hyper::header::HeaderValue::from_static(value)))
+                .collect::<hyper::HeaderMap>();
+            super::client_kind(&headers)
+        };
+        assert_eq!(kind(&[("sec-fetch-site", "same-origin"), ("user-agent", "Mozilla/5.0")]), Client::Browser);
+        assert_eq!(kind(&[("sec-fetch-site", "cross-site"), ("user-agent", "Mozilla/5.0")]), Client::Other);
+        assert_eq!(kind(&[("user-agent", "ureq/3.5.0")]), Client::Desktop);
+        assert_eq!(kind(&[("accept", "text/event-stream")]), Client::Desktop);
+        assert_eq!(kind(&[("user-agent", "Bun/1.3.0")]), Client::Other);
+        assert_eq!(kind(&[("user-agent", "curl/8.7.1")]), Client::Other);
+    }
+
+    #[test]
+    fn native_web_gets_root_base_and_loading_styles() {
+        let page = br#"<!doctype html><html lang="en"><meta charset="utf-8"><link rel="preload" href="app_bg.wasm?v=1"><script type="module" src="boot.js"></script>"#;
+        let out = inject_into_html(page);
+        let text = std::str::from_utf8(&out).unwrap_or_default();
+        assert!(text.starts_with(r#"<!doctype html><html lang="en"><base href="/"><link rel="stylesheet" href="/_inline-ui/native-loading.css"><script src="/_inline-ui/native-web.js"></script><meta charset="utf-8">"#), "{text}");
+        assert!(!text.contains("/_inline-ui/widget.js"), "{text}");
+        let again = inject_into_html(&out);
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn old_web_still_gets_widget() {
+        let out = inject_into_html(b"<html><head><script type=\"module\" src=\"/a.js\"></script></head></html>");
+        let text = std::str::from_utf8(&out).unwrap_or_default();
+        assert!(text.contains("/_inline-ui/widget.js") && !text.contains("<base"), "{text}");
+    }
 
     #[test]
     fn loopback_authorities() {

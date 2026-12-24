@@ -18,6 +18,7 @@ pub enum MeshFormat {
     Ply,
     Glb,
     Gltf,
+    Step,
 }
 
 impl MeshFormat {
@@ -30,6 +31,7 @@ impl MeshFormat {
             Self::Ply => "PLY",
             Self::Glb => "GLB",
             Self::Gltf => "GLTF",
+            Self::Step => "STEP",
         }
     }
 }
@@ -39,6 +41,7 @@ pub enum MeshError {
     InvalidFormat(&'static str),
     EmptyMesh,
     DecompressFailed,
+    Step(String),
 }
 
 impl fmt::Display for MeshError {
@@ -47,6 +50,7 @@ impl fmt::Display for MeshError {
             Self::InvalidFormat(msg) => write!(f, "invalid 3D mesh: {msg}"),
             Self::EmptyMesh => write!(f, "3D file contains no renderable triangles"),
             Self::DecompressFailed => write!(f, "failed to decompress 3MF archive"),
+            Self::Step(msg) => write!(f, "STEP import failed: {msg}"),
         }
     }
 }
@@ -63,6 +67,9 @@ pub struct MeshMeta {
     pub dimensions: [f32; 3],
     pub file_size: u64,
     pub decimated: bool,
+    /// Which importer produced the mesh, for formats with more than one path (STEP).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<&'static str>,
 }
 
 pub struct ParsedMesh {
@@ -72,7 +79,7 @@ pub struct ParsedMesh {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Vec3 {
+pub(crate) struct Vec3 {
     x: f32,
     y: f32,
     z: f32,
@@ -85,7 +92,7 @@ impl Vec3 {
         z: 0.0,
     };
 
-    const fn new(x: f32, y: f32, z: f32) -> Self {
+    pub(crate) const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
     }
 
@@ -243,30 +250,32 @@ impl Mat3x4 {
     }
 }
 
-struct MeshBuilder {
+pub(crate) struct MeshBuilder {
     tris: Vec<[Vec3; 6]>,
     total_triangles: usize,
-    parts: usize,
+    pub(crate) parts: usize,
     unit: String,
+    pub(crate) engine: Option<&'static str>,
     min: Vec3,
     max: Vec3,
     has_bounds: bool,
 }
 
 impl MeshBuilder {
-    fn new(unit: &str) -> Self {
+    pub(crate) fn new(unit: &str) -> Self {
         Self {
             tris: Vec::new(),
             total_triangles: 0,
             parts: 1,
             unit: unit.to_owned(),
+            engine: None,
             min: Vec3::ZERO,
             max: Vec3::ZERO,
             has_bounds: false,
         }
     }
 
-    fn reserve(&mut self, expected_tris: usize) {
+    pub(crate) fn reserve(&mut self, expected_tris: usize) {
         self.tris.reserve(expected_tris.min(MAX_OUTPUT_TRIANGLES));
     }
 
@@ -285,7 +294,7 @@ impl MeshBuilder {
         }
     }
 
-    fn push_tri(&mut self, v0: Vec3, v1: Vec3, v2: Vec3, n0: Vec3, n1: Vec3, n2: Vec3) {
+    pub(crate) fn push_tri(&mut self, v0: Vec3, v1: Vec3, v2: Vec3, n0: Vec3, n1: Vec3, n2: Vec3) {
         if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
             return;
         }
@@ -296,12 +305,16 @@ impl MeshBuilder {
         self.tris.push([v0, v1, v2, n0, n1, n2]);
     }
 
-    fn push_flat_tri(&mut self, v0: Vec3, v1: Vec3, v2: Vec3) {
+    pub(crate) fn push_flat_tri(&mut self, v0: Vec3, v1: Vec3, v2: Vec3) {
         let n = v1.sub(v0).cross(v2.sub(v0)).normalize();
         self.push_tri(v0, v1, v2, n, n, n);
     }
 
-    fn finish(self, format: MeshFormat, file_size: u64) -> Result<ParsedMesh, MeshError> {
+    pub(crate) const fn triangle_count(&self) -> usize {
+        self.tris.len()
+    }
+
+    pub(crate) fn finish(self, format: MeshFormat, file_size: u64) -> Result<ParsedMesh, MeshError> {
         if self.tris.is_empty() || !self.has_bounds {
             return Err(MeshError::EmptyMesh);
         }
@@ -354,6 +367,7 @@ impl MeshBuilder {
                 dimensions: dims,
                 file_size,
                 decimated,
+                engine: self.engine,
             },
         })
     }
@@ -372,6 +386,7 @@ pub fn parse_mesh(
         MeshFormat::Ply => parse_ply(data)?,
         MeshFormat::Glb => parse_glb(data)?,
         MeshFormat::Gltf => parse_gltf(data, source_path)?,
+        MeshFormat::Step => crate::step::parse_step(data)?,
     };
     builder.finish(format, file_size)
 }

@@ -1,0 +1,8 @@
+#:schema /Applications/OpenCode.app/Contents/Resources/plugin-types/plugin.schema.json
+id = "opencode-tool-ui"
+name = "Tool Output UI"
+version = "2.1.0"
+contract = "1.23"
+entry = "init.ts"
+capabilities = ["server-rpc", "server-write", "network", "embeds"]
+description = "Electron-parity tool and thought cards for all providers and tools, inline in the session timeline (Desktop and Web)."

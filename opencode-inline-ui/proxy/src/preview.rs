@@ -10,11 +10,13 @@ use serde::Serialize;
 use tokio::process::Command;
 
 use crate::mesh::{self, MeshFormat};
+use crate::step;
 
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 48;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
+const STEP_WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CACHE: OnceLock<RwLock<PreviewCache>> = OnceLock::new();
@@ -60,6 +62,7 @@ impl PreviewStrategy {
             "ply" => Self::Mesh(MeshFormat::Ply),
             "glb" => Self::Mesh(MeshFormat::Glb),
             "gltf" => Self::Mesh(MeshFormat::Gltf),
+            "step" | "stp" => Self::Mesh(MeshFormat::Step),
             "pdf" | "ai" => Self::PdfOrAi,
             "lpdf" => Self::LocalizedPdf,
             "rtf" | "rtfd" | "doc" | "odt" | "webarchive" => Self::RichTextHtml,
@@ -151,12 +154,12 @@ fn preview_cache() -> &'static RwLock<PreviewCache> {
     CACHE.get_or_init(|| RwLock::new(PreviewCache::new()))
 }
 
-struct TempDirGuard {
-    dir: PathBuf,
+pub(crate) struct TempDirGuard {
+    pub(crate) dir: PathBuf,
 }
 
 impl TempDirGuard {
-    fn create() -> Option<Self> {
+    pub(crate) fn create() -> Option<Self> {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "ocui-preview-{}-{seq}",
@@ -255,7 +258,10 @@ fn is_allowed_canonical_path(canonical: &Path) -> bool {
         || s.starts_with("/Volumes/")
 }
 
-fn resolve_and_validate(raw_path: &str, raw_dir: Option<&str>) -> Result<PathBuf, PreviewError> {
+pub(crate) fn resolve_and_validate(
+    raw_path: &str,
+    raw_dir: Option<&str>,
+) -> Result<PathBuf, PreviewError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(PreviewError::BadRequest("missing path"));
@@ -276,7 +282,7 @@ fn resolve_and_validate(raw_path: &str, raw_dir: Option<&str>) -> Result<PathBuf
     Ok(canonical)
 }
 
-fn extract_extension(path: &Path) -> String {
+pub(crate) fn extract_extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
@@ -299,13 +305,23 @@ async fn run_command_with_timeout(
     program: &str,
     args: &[String],
 ) -> Option<std::process::Output> {
+    run_command_with_timeout_for(program, args, SUBPROCESS_TIMEOUT).await
+}
+
+/// Runs `program`, killing it after `timeout`; `None` unless it exits successfully in time.
+pub(crate) async fn run_command_with_timeout_for(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Option<std::process::Output> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
     let child = cmd.spawn().ok()?;
-    match tokio::time::timeout(SUBPROCESS_TIMEOUT, child.wait_with_output()).await {
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) if out.status.success() => Some(out),
         _ => None,
     }
@@ -522,12 +538,44 @@ async fn execute_strategy(
     }
 }
 
+/// Tessellates a STEP file in a worker process (see [`step::worker_main`]) with a hard timeout.
+async fn render_step_mesh(canonical: &Path) -> Result<PreviewOutput, PreviewError> {
+    let exe = std::env::current_exe()
+        .map_err(|_| PreviewError::Unsupported("worker binary unavailable".to_owned()))?;
+    let args = [
+        step::WORKER_FLAG.to_owned(),
+        canonical
+            .to_str()
+            .ok_or(PreviewError::BadRequest("non-UTF-8 path"))?
+            .to_owned(),
+    ];
+    let program = exe
+        .to_str()
+        .ok_or_else(|| PreviewError::Unsupported("worker binary unavailable".to_owned()))?;
+    let out = run_command_with_timeout_for(program, &args, STEP_WORKER_TIMEOUT)
+        .await
+        .ok_or_else(|| {
+            PreviewError::Unsupported("STEP import failed or timed out".to_owned())
+        })?;
+    let (meta_json, body) = step::split_worker_output(&out.stdout)
+        .ok_or_else(|| PreviewError::Unsupported("STEP worker returned no mesh".to_owned()))?;
+    Ok(PreviewOutput {
+        kind: PreviewKind::Mesh,
+        content_type: "application/octet-stream",
+        meta_json: meta_json.to_owned(),
+        body: Arc::from(body),
+    })
+}
+
 async fn render_mesh_strategy(
     mesh_fmt: MeshFormat,
     canonical: &Arc<Path>,
     ext_upper: String,
     file_size: u64,
 ) -> Result<PreviewOutput, PreviewError> {
+    if mesh_fmt == MeshFormat::Step {
+        return render_step_mesh(canonical).await;
+    }
     let bytes = tokio::fs::read(&**canonical)
         .await
         .map_err(|_| PreviewError::NotFound)?;

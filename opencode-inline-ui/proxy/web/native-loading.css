@@ -1,0 +1,50 @@
+/* The native Web client paints code on its canvas. Its accessibility tree
+   provides matching boxes, including the timeline's scroll clip. A resolved
+   plugin block keeps the group but no longer has a native code child. */
+body:not(:has([role="dialog"])) #timeline [role="group"]:is(
+  [aria-label="tool-cards"],
+  [aria-label="ui"],
+  [aria-label="opman-ui"],
+  [aria-label="a2ui"]
+):has(> [role="code"]) {
+  --ocui-loading-panel: light-dark(#fafafa, #181819);
+  --ocui-loading-border: light-dark(#e3e3e6, #303033);
+  --ocui-loading-line: light-dark(#e8e8eb, #2a2a2d);
+  --ocui-loading-highlight: light-dark(#ffffffad, #4b4b5066);
+
+  > * {
+    visibility: hidden;
+  }
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: 7px;
+    pointer-events: none;
+    border: 1px solid var(--ocui-loading-border);
+    background:
+      linear-gradient(var(--ocui-loading-line) 0 0) 14px 13px / min(52%, 19rem) 8px no-repeat,
+      linear-gradient(var(--ocui-loading-line) 0 0) 14px 31px / min(32%, 11rem) 6px no-repeat,
+      var(--ocui-loading-panel);
+  }
+
+  &::after {
+    @media (prefers-reduced-motion: no-preference) {
+      content: "";
+      position: absolute;
+      inset: 1px;
+      z-index: 1;
+      border-radius: 6px;
+      pointer-events: none;
+      background: linear-gradient(105deg, transparent 40%, var(--ocui-loading-highlight) 50%, transparent 60%)
+        100% 0 / 260% 100%;
+      animation: ocui-loading-sweep 1.5s ease-in-out 8;
+    }
+  }
+}
+
+@keyframes ocui-loading-sweep {
+  to { background-position-x: 0; }
+}

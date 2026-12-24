@@ -1,0 +1,218 @@
+// Fast cached NDJSON parser for ```tool-cards blocks streamed by opencode-tool-ui/src/stream.ts
+// and opencode-web-proxy/src/tool_cards.rs.
+// Folds streaming thought (`r`), tool call (`tc`), tool progress (`tp`), and tool result (`tr`)
+// lines by ID into ToolRecord / ReasoningRecord maps consumable directly by renderUnifiedCard.
+
+import { asObj, type ReasoningRecord, type ToolFileItem, type ToolRecord } from "./classify"
+import type { MessagePartRef } from "./store"
+
+export interface ParsedToolCardsBlock {
+  readonly blockKey: string
+  readonly revision: number
+  readonly refs: readonly MessagePartRef[]
+  readonly tools: Map<string, ToolRecord>
+  readonly reasonings: Map<string, ReasoningRecord>
+}
+
+const MAX_CACHE = 160
+const parseCache = new Map<string, ParsedToolCardsBlock>()
+let nextRevision = 0
+
+function hashLine(text: string): string {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return (h >>> 0).toString(36)
+}
+
+function parseFiles(raw: unknown): ToolFileItem[] {
+  if (!Array.isArray(raw)) return []
+  const out: ToolFileItem[] = []
+  for (const item of raw) {
+    const obj = asObj(item)
+    if (typeof obj.uri === "string" && obj.uri) {
+      out.push({
+        uri: obj.uri,
+        mime: typeof obj.mime === "string" ? obj.mime : undefined,
+        name: typeof obj.name === "string" ? obj.name : undefined,
+      })
+    }
+  }
+  return out
+}
+
+export function parseToolCardsNdjson(code: string, messageId?: string, blockIndex?: number): ParsedToolCardsBlock {
+  const owner = messageId && blockIndex !== undefined ? JSON.stringify([messageId, blockIndex]) : ""
+  const cacheKey = owner ? `${owner}\0${code}` : code
+  const cached = parseCache.get(cacheKey)
+  if (cached) return cached
+
+  const refs: MessagePartRef[] = []
+  const seen = new Set<string>()
+  const tools = new Map<string, ToolRecord>()
+  const reasonings = new Map<string, ReasoningRecord>()
+  let blockId = ""
+  let firstEvent = ""
+
+  const lines = code.split("\n")
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (!trimmed || trimmed[0] !== "{") continue
+
+    let ev: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue
+      ev = parsed as Record<string, unknown>
+    } catch {
+      // Incomplete trailing line while streaming — ignore safely
+      continue
+    }
+
+    const kind = ev.k
+    const eventId = typeof ev.id === "string" ? ev.id : ""
+    if (!eventId) continue
+    if (kind === "block") {
+      if (!firstEvent) blockId = eventId
+      continue
+    }
+    if (kind !== "r" && kind !== "tc" && kind !== "tp" && kind !== "tr") continue
+    if (!firstEvent) firstEvent = trimmed
+    const id = owner ? JSON.stringify([owner, eventId]) : eventId
+
+    if (kind === "r") {
+      const prev = reasonings.get(id)
+      const st = ev.st === "running" ? "streaming" : "completed"
+      const text = typeof ev.text === "string" ? ev.text : prev?.text ?? ""
+      const createdAt = typeof ev.t0 === "number" ? ev.t0 : prev?.createdAt
+      const completedAt = typeof ev.t1 === "number" ? ev.t1 : prev?.completedAt
+      reasonings.set(id, {
+        id,
+        messageId,
+        text,
+        status: st,
+        createdAt,
+        completedAt,
+      })
+      const rk = `r:${id}`
+      if (!seen.has(rk)) {
+        seen.add(rk)
+        refs.push({ kind: "reasoning", id })
+      }
+    } else if (kind === "tc") {
+      const prev = tools.get(id)
+      const name = typeof ev.name === "string" && ev.name ? ev.name : prev?.name ?? "tool"
+      const input = asObj(ev.in)
+      const createdAt = typeof ev.t0 === "number" ? ev.t0 : prev?.createdAt
+      const meta = { ...(prev?.metadata ?? {}), ...asObj(ev.meta) }
+      tools.set(id, {
+        id,
+        messageId,
+        name,
+        status: prev ? prev.status : "running",
+        input: Object.keys(input).length > 0 ? input : prev?.input ?? {},
+        textOutput: prev?.textOutput ?? "",
+        files: prev?.files ?? [],
+        metadata: meta,
+        errorMessage: prev?.errorMessage,
+        createdAt,
+        startedAt: createdAt,
+        completedAt: prev?.completedAt,
+        executed: true,
+      })
+      const tk = `t:${id}`
+      if (!seen.has(tk)) {
+        seen.add(tk)
+        refs.push({ kind: "tool", id })
+      }
+    } else if (kind === "tp") {
+      const prev = tools.get(id)
+      if (!prev) continue
+      const meta = { ...prev.metadata, ...asObj(ev.meta) }
+      tools.set(id, {
+        ...prev,
+        status: prev.status === "completed" || prev.status === "error" ? prev.status : "running",
+        metadata: meta,
+      })
+    } else if (kind === "tr") {
+      const prev = tools.get(id)
+      const isErr = ev.err === true || ev.st === "error"
+      const out = typeof ev.out === "string" ? ev.out : prev?.textOutput ?? ""
+      const completedAt = typeof ev.t1 === "number" ? ev.t1 : prev?.completedAt
+      const meta: Record<string, unknown> = { ...(prev?.metadata ?? {}), ...asObj(ev.meta) }
+      if (typeof ev.ec === "number" && Number.isFinite(ev.ec)) {
+        meta.exit = ev.ec
+      }
+      if (out.includes("\x1b[") && typeof meta.ansiOutput !== "string") {
+        meta.ansiOutput = out
+      }
+      const files = parseFiles(ev.files)
+      const errMsg =
+        typeof ev.errMsg === "string" && ev.errMsg
+          ? ev.errMsg
+          : isErr
+            ? out || "Tool execution failed"
+            : undefined
+      tools.set(id, {
+        id,
+        messageId,
+        name: prev?.name ?? (typeof ev.name === "string" && ev.name ? ev.name : "tool"),
+        status: isErr ? "error" : "completed",
+        input: prev?.input ?? {},
+        textOutput: out,
+        files: files.length > 0 ? files : prev?.files ?? [],
+        metadata: meta,
+        errorMessage: errMsg,
+        createdAt: prev?.createdAt,
+        startedAt: prev?.startedAt,
+        completedAt,
+        executed: true,
+      })
+      const tk = `t:${id}`
+      if (!seen.has(tk)) {
+        seen.add(tk)
+        refs.push({ kind: "tool", id })
+      }
+    }
+  }
+
+  const result: ParsedToolCardsBlock = {
+    // Older fences have no marker. Their first complete event stays fixed while output streams.
+    blockKey: blockId ? `block:${blockId}` : `legacy:${hashLine(firstEvent)}`,
+    revision: ++nextRevision,
+    refs,
+    tools,
+    reasonings,
+  }
+
+  parseCache.set(cacheKey, result)
+  if (parseCache.size > MAX_CACHE) {
+    const first = parseCache.keys().next()
+    if (!first.done) parseCache.delete(first.value)
+  }
+  return result
+}
+
+const FENCE_RE = /```tool-cards\n([\s\S]*?)(?:```|$)/g
+
+export type ToolCardTextPiece = { readonly kind: "prose" } | { readonly kind: "cards"; readonly code: string }
+
+/** Splits a text part into visible prose and ```tool-cards blocks, in order, so callers can break groups at replies. */
+export function splitToolCardText(text: string): ToolCardTextPiece[] {
+  const out: ToolCardTextPiece[] = []
+  const pushProse = (s: string) => {
+    if (s.trim()) out.push({ kind: "prose" })
+  }
+  FENCE_RE.lastIndex = 0
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = FENCE_RE.exec(text)) !== null) {
+    pushProse(text.slice(last, m.index))
+    if (m[1] && m[1].trim()) out.push({ kind: "cards", code: m[1] })
+    last = m.index + m[0].length
+  }
+  pushProse(text.slice(last))
+  return out
+}

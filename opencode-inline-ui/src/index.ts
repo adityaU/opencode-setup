@@ -150,6 +150,21 @@ const COLOR_ENV: Readonly<Record<string, string>> = {
 const ANSI_PATTERN = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
 const MAX_COLORED_OUTPUT = 256_000
 
+const SHELL_TOOLS = new Set([
+  "shell",
+  "bash",
+  "run_command",
+  "acp_run_command",
+  "execute_command",
+  "exec_command",
+  "bash_code_execution",
+  "terminal",
+])
+
+function isShellTool(name: string): boolean {
+  return SHELL_TOOLS.has(name.toLowerCase().replace(/^(?:functions[.:]+|oc:)/, ""))
+}
+
 function stripAnsi(text: string): string {
   return text.replace(ANSI_PATTERN, "")
 }
@@ -219,20 +234,22 @@ export default Plugin.define({
       if (!input.env.TERM || input.env.TERM === "dumb") input.env.TERM = "xterm-256color"
     })
 
-    // The model reads plain text; the tool card renders the coloured copy from metadata.
+    // The model reads plain text; tool cards across all providers render the coloured copy from metadata.
     await ctx.tool.hook("execute.after", (input) => {
-      if (input.tool !== "shell" || input.status !== "completed") return
-      const { content } = input.result
-      const text = typeof content === "string"
-        ? content
-        : (content ?? []).flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
-      if (!text.includes("\x1b")) return
-      input.result = {
-        ...input.result,
-        content: typeof content === "string"
-          ? stripAnsi(content)
-          : content?.map((item) => (item.type === "text" ? { ...item, text: stripAnsi(item.text) } : item)),
-        metadata: { ...input.result.metadata, ansiOutput: text.slice(0, MAX_COLORED_OUTPUT) },
+      if (!isShellTool(input.tool)) return
+      if (input.status === "completed") {
+        const { content } = input.result
+        const text = typeof content === "string"
+          ? content
+          : (content ?? []).flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
+        if (!text.includes("\x1b")) return
+        input.result = {
+          ...input.result,
+          content: typeof content === "string"
+            ? stripAnsi(content)
+            : content?.map((item) => (item.type === "text" ? { ...item, text: stripAnsi(item.text) } : item)),
+          metadata: { ...input.result.metadata, ansiOutput: text.slice(0, MAX_COLORED_OUTPUT) },
+        }
       }
     })
 

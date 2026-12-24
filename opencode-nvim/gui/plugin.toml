@@ -1,0 +1,8 @@
+#:schema /Applications/OpenCode.app/Contents/Resources/plugin-types/plugin.schema.json
+id = "opencode-nvim"
+name = "Neovim"
+version = "0.1.0"
+contract = "1.23"
+entry = "init.ts"
+capabilities = ["server-rpc", "server-write", "terminal"]
+description = "Neovim in a terminal tab: mentions land in the message box, a composer pill shows where Neovim is, and Ctrl-h/j/k/l moves between Neovim splits and OpenCode."

@@ -1,0 +1,8 @@
+#:schema /Applications/OpenCode.app/Contents/Resources/plugin-types/plugin.schema.json
+id = "opencode-inline-ui"
+name = "Inline UI"
+version = "2.0.0"
+contract = "1.23"
+entry = "init.ts"
+description = "Renders ```ui JSON widget blocks (cards, tables, charts, forms, timelines and more) as native OpenCode widgets, with interactive replies sent back to the session."
+capabilities = ["server-write", "network", "embeds"]

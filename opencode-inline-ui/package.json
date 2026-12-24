@@ -1,23 +1,22 @@
 {
   "name": "opencode-inline-ui",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Inline rich UI widget library for OpenCode Desktop, compatible with opman's A2UI block schema.",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
+    "gui",
     "dist",
     "README.md"
   ],
   "scripts": {
-    "build": "vite build",
     "build:web": "vite build --config vite.web.config.ts",
-    "build:all": "npm run build && npm run build:web",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p gui --noEmit"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.4.0",

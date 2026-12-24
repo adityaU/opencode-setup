@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod assistant_widgets;
+mod audio;
 mod config;
 mod mesh;
 mod preview;
 mod proxy;
+mod render3d;
 mod sources;
+mod step;
+mod tool_cards;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -17,6 +22,12 @@ use crate::config::ProxyConfig;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if let (Some(flag), Some(path)) = (args.next(), args.next())
+        && flag == step::WORKER_FLAG
+    {
+        return step::worker_main(&path);
+    }
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

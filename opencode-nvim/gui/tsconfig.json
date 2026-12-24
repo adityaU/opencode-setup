@@ -1,0 +1,14 @@
+{
+  "extends": "/Applications/OpenCode.app/Contents/Resources/plugin-types/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "allowSyntheticDefaultImports": true,
+    "noEmit": true
+  },
+  "include": [
+    "*.ts",
+    "/Applications/OpenCode.app/Contents/Resources/plugin-types/opencode.d.ts",
+    "/Applications/OpenCode.app/Contents/Resources/plugin-types/types/**/*.d.ts"
+  ]
+}

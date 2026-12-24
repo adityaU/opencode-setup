@@ -18,11 +18,13 @@ Everything follows the active OpenCode theme.
 
 | Path | What it is |
 | --- | --- |
-| `opencode-inline-ui/` | Main plugin. Server part (`src/index.ts`): adds the `ui` system hint and the shell color hooks. GUI part (`src/gui.tsx` → `dist/gui-experimental.cjs`): widgets, tool cards, usage panel and previews for Desktop. Web bundle (`src/web.tsx` → `dist/web/widget.{js,css}`): the same UI for Web. |
-| `opencode-inline-ui/proxy/` | Rust reverse proxy (`opencode-web-proxy`). It sits in front of the OpenCode service, injects the Web bundle into OpenCode Web's HTML, passes HTTP/SSE/WebSocket through, and serves `/_inline-ui/preview` for file previews. |
+| `opencode-inline-ui/` | Main plugin. Server part (`src/index.ts`): adds the `ui` system hint and the shell color hooks. Desktop GUI part (`gui/plugin.toml` + `gui/*.ts`, loaded as source): renders ```` ```ui ```` JSON blocks with the app's native `ui.*` nodes and hands non-JSON outlines to the built-in `ui.genUi`. Web bundle (`src/web.tsx` → `dist/web/widget.{js,css}`): the same UI for Web. |
+| `opencode-inline-ui/proxy/` | Rust reverse proxy (`opencode-web-proxy`). It sits in front of the OpenCode service, injects the Web bundle into OpenCode Web's HTML, passes HTTP/SSE/WebSocket through, and serves `/_inline-ui/preview` for file previews. It also injects `web/native-web.js`, which gives OpenCode Web the phone layout on narrow screens: a title bar on top, a bottom Session / Changes / More tab bar, a composer that slides away while you scroll up, and a framed + menu. Its colours come from the theme through inline-ui's `theme-bridge` slot. |
 | `opencode-inline-ui/start-opencode-web.sh` | Starts and stops the service and proxy. install.sh links it as `~/.local/bin/opencode-web`. |
-| `opencode-project-colors/` | GUI plugin that colors gray project avatars from the theme's avatar palette (by initial letter, never red). Web gets it through inline-ui's Web bundle. |
-| `opencode-quota-bar/` | GUI + server plugin showing Claude, ChatGPT and Antigravity quota windows, for the providers you're signed in to; the others don't appear. It reads the credentials those tools already store locally (`~/.claude`, `~/.codex`, `~/.gemini`, OpenCode's `auth.json`). |
+| `opencode-project-colors/` | Web only: colors gray project avatars from the theme's avatar palette (by initial letter, never red), loaded through inline-ui's Web bundle. Desktop 2.6+ colors avatars natively, so it is no longer in the plugin list. |
+| `opencode-quota-bar/` | Desktop GUI (`gui/plugin.toml` + `gui/init.js`, which calls the server part through `Server.RpcAsync`) + server plugin showing Claude, ChatGPT and Antigravity quota windows, for the providers you're signed in to; the others don't appear. It reads the credentials those tools already store locally (`~/.claude`, `~/.codex`, `~/.gemini`, OpenCode's `auth.json`). |
+| `opencode-tool-ui/` | Desktop GUI plugin (`gui/plugin.toml`): tool output cards, grouped Read/Grep/Glob rows and expandable shell output in a **Tool Output** side panel (`mod+shift+o`). The native app has no hook for replacing timeline tool rows, so the cards live in the panel. On phones the cards open in a bottom drawer. |
+| `opencode-nvim/` | Neovim in an OpenCode terminal tab. `nvim/lua/ocnvim` (Lua glue) talks to `bridge/` (`oc-nvim`, Rust), which talks to the server plugin (`src/index.ts`: RPC and the agent's `nvim_*` tools) and the GUI plugin (a "Neovim" entry in the + menu and New tab page, an "Open file links in" setting, file mentions into the message box). Point your Neovim config at `~/opencode-tools/opencode-nvim/nvim` (for lazy.nvim: `{ dir = ..., name = "ocnvim" }`) and call `require("ocnvim").setup({})`. |
 | `opencode-pty-v2/` | Three-line wrapper that loads `opencode-pty/v2` (pinned to 0.4.0). It's needed because OpenCode reads a `pkg/subpath` plugin entry as a GitHub repository and only loads a package's `.` or `./server` export. |
 | `config/opencode.json` | Template for `~/.config/opencode/opencode.json`. `__OPENCODE_SETUP_DIR__` and `__OPENCODE_CONFIG_DIR__` are filled in by install.sh. |
 | `config/inline-ui-policy.md` | Instruction file telling every model and provider to answer with small ```` ```ui ```` blocks. |
@@ -39,7 +41,7 @@ Prerequisites: macOS (file previews use `sips`, `qlmanage` and `textutil`; every
    git clone https://github.com/adityaU/opencode-setup.git ~/opencode-tools
    cd ~/opencode-tools
    ```
-2. Run the installer. It runs `npm ci`, builds the GUI and Web bundles, `cargo build --release` the proxy, installs the config files into `~/.config/opencode` (an existing file that would change is first copied to `<file>.bak-<timestamp>`), installs the impeccable skill and links `opencode-web`.
+2. Run the installer. It runs `npm ci`, builds the GUI and Web bundles, `cargo build --release` the proxy and the Neovim bridge, installs the config files into `~/.config/opencode` (an existing file that would change is first copied to `<file>.bak-<timestamp>`), installs the impeccable skill and links `opencode-web`.
    ```bash
    ./install.sh                 # options: --skip-build, --skip-impeccable
    ```
@@ -63,7 +65,7 @@ Adjust to taste in `~/.config/opencode/opencode.json`: `model` and `agent.compac
 ~/.opencode/bin/opencode plugin list
 ```
 
-You should see `opencode-inline-ui`, `opencode-project-colors`, `opencode-quota-bar` and `opencode-pty` (all `local`), plus `plannotator` and `antigravity-acp`. Then:
+You should see `opencode-inline-ui`, `opencode-quota-bar`, `opencode-tool-ui`, `opencode-nvim` and `opencode-pty` (all `local`), plus `plannotator` and `antigravity-acp`. Then:
 
 - Ask any model for a status table. It should reply with a rendered ```` ```ui ```` table, not raw JSON.
 - Run `ls --color=always` or `cargo build` through the agent. The shell card should show colors.
@@ -78,14 +80,14 @@ Browser ──► opencode-web-proxy :4096 ──► OpenCode service :49374 (lo
               │  /_inline-ui/preview?path=… → file previews (Rust)
               └─ HTTP / SSE / WebSocket passthrough
 
-OpenCode Desktop ──► loads ./gui-experimental of each local plugin directly
+OpenCode Desktop ──► loads ./gui-experimental (a gui/plugin.toml folder) of each local plugin as source
                      (file previews call the proxy at 127.0.0.1:4096 if it's running)
 ```
 
 - **Auth:** the proxy adds no auth of its own. OpenCode's in-app password protects everything. `/_inline-ui/preview` checks the caller against the upstream `/api/config`. Only requests from a loopback peer, addressed to a loopback host and coming from a Desktop (`oc://`, `app://`) or loopback origin skip that check. Previews are limited to paths under `/Users`, `/home`, `/tmp` and `/Volumes`.
-- **Widgets in both clients:** Desktop runs the GUI part, which uses OpenCode's `@opencode/plugin/gui` API. Web has no GUI plugin host, so `src/webAdapter.tsx` mounts the same components onto OpenCode Web's DOM.
+- **Widgets in both clients:** Desktop runs the GUI part through `ctx.AddCodeBlock` in the native plugin API (contract 1.23). Web has no GUI plugin host, so `src/webAdapter.tsx` mounts the same components onto OpenCode Web's DOM.
 - **Shell color:** a `shell.create.before` hook sets `FORCE_COLOR`, `CLICOLOR`, `CARGO_TERM_COLOR`, `PY_COLORS`, `COLORTERM` and `TERM`. git and ls are deliberately left alone so piped output stays clean. A `tool.execute.after` hook strips ANSI codes from what the model reads and keeps the colored text (capped at 256k) in `metadata.ansiOutput`.
-- **Buttons:** `src/callbackText.ts` turns a button's `callback_id` and payload into a plain sentence. Desktop sends it with `composer.attach` + `composer.send`. Web types it into the composer and presses Enter.
+- **Buttons:** `src/callbackText.ts` turns a button's `callback_id` and payload into a plain sentence. Desktop sends it with `Composer.AttachNote` + `Composer.SendAttachment`. Web types it into the composer and presses Enter.
 
 ## Live data in widgets
 
@@ -148,12 +150,12 @@ date/time and wizard. Charts also support scatter, histogram and stacking.
 
 ```bash
 cd opencode-inline-ui
-npm run typecheck && npm run build:all              # GUI + Web bundles
+npm run typecheck && npm run build:web              # Desktop GUI typecheck + Web bundle
 cd proxy && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release
 cd .. && ./start-opencode-web.sh stop && ./start-opencode-web.sh start   # reload the proxy only
 ```
 
-`opencode-web restart` restarts both the OpenCode service and the proxy. Desktop picks up a rebuilt `dist/gui-experimental.cjs` after the window reloads.
+`opencode-web restart` restarts both the OpenCode service and the proxy. Desktop reloads a changed `gui/` folder from **Settings > Extensions > Plugins** (it asks to approve the plugin again whenever its files change).
 
 The Rust proxy follows strict rules, enforced through `Cargo.toml` lints: no `unsafe`, no `unwrap`/`expect`/`panic!`/panicking indexing, and clippy-clean.
 

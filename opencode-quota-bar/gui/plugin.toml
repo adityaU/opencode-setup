@@ -1,0 +1,8 @@
+#:schema /Applications/OpenCode.app/Contents/Resources/plugin-types/plugin.schema.json
+id = "opencode-quota-bar"
+name = "Quota Bar"
+version = "2.0.0"
+contract = "1.23"
+entry = "init.js"
+description = "Displays Claude, ChatGPT, and Antigravity quota windows in the session header, powered by the opencode-quota-bar server plugin."
+capabilities = ["server-rpc"]

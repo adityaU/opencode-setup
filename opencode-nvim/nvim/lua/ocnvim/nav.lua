@@ -1,0 +1,34 @@
+---`Ctrl-h/j/k/l` across Neovim splits and OpenCode's panes, like vim-tmux-navigator.
+local M = {}
+
+local tmux = { h = "NvimTmuxNavigateLeft", j = "NvimTmuxNavigateDown", k = "NvimTmuxNavigateUp", l = "NvimTmuxNavigateRight" }
+local opposite = { h = "l", j = "k", k = "j", l = "h" }
+
+---Moves one split in `dir`; from the edge split, OpenCode takes the keyboard.
+---@param dir "h"|"j"|"k"|"l"
+function M.move(dir)
+  -- Inside tmux, tmux owns the panes around Neovim.
+  if vim.env.TMUX and vim.fn.exists(":" .. tmux[dir]) == 2 then
+    vim.cmd(tmux[dir])
+    return
+  end
+  local before = vim.api.nvim_get_current_win()
+  vim.cmd("wincmd " .. dir)
+  if vim.api.nvim_get_current_win() ~= before then
+    return
+  end
+  local oc = require("ocnvim")
+  if oc.state.session then
+    oc.request({ op = "navigate", dir = dir })
+  end
+end
+
+---OpenCode moved the keyboard in after the user pressed `key` there: land on the split
+---nearest to where they came from (pressing `l` in OpenCode enters at the leftmost split).
+---@param key "h"|"j"|"k"|"l"
+function M.enter(key)
+  local edge = opposite[key] or "h"
+  vim.cmd("999wincmd " .. edge)
+end
+
+return M

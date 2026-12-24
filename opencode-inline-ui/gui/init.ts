@@ -1,0 +1,550 @@
+// Inline UI for OpenCode Desktop: renders ```ui / ```opman-ui / ```a2ui JSON widget blocks with native
+// `ui.*` nodes. Blocks that are not JSON are the app's own outline syntax and go to `ui.genUi`.
+
+import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
+import { hashText, looksLikeJson, parseSource, scanPartial, type Parsed } from "./parse"
+import { callbackMessage } from "./reply"
+import { type BlockState, type EmbedView, type Env, type Host, type ImageRef, errorRow, plain, setThemeResolver, tint } from "./kit"
+import { renderPayload, renderStreaming } from "./render"
+import { DEMO_PAYLOAD } from "./demo"
+import { createLiveStore, proxyFetcher } from "./live"
+import { registerFileViewers } from "./files"
+
+const LANGUAGES = ["ui", "opman-ui", "a2ui"]
+const MAX_STATES = 400
+const MAX_PARSED = 200
+const MAX_DIFFS = 40
+const SPARE_EDITORS = 48
+/** Embedded web views (PDFs) kept at once; the least recently drawn closes first. */
+const MAX_EMBEDS = 6
+
+interface ImageEntry {
+  readonly loaders: (() => ImageId | null)[]
+  index: number
+  id: ImageId | null
+}
+
+/** The file a widget URL names on this machine: an absolute path or a `file://` URL. */
+function localPath(url: string): string | undefined {
+  const u = url.trim()
+  if (u.startsWith("file://")) {
+    try {
+      return decodeURIComponent(u.slice(7).replace(/^localhost/, ""))
+    } catch {
+      return undefined
+    }
+  }
+  if (u.startsWith("~/")) return undefined
+  if (u.startsWith("/") && !u.startsWith("//") && !u.startsWith("/api/")) return u
+  return undefined
+}
+
+/** The server route that reads a local file with the window's sign-in. */
+function serverFileRoute(path: string): string {
+  const i = path.lastIndexOf("/")
+  const dir = i > 0 ? path.slice(0, i) : "/"
+  const base = path.slice(i + 1)
+  return `/api/fs/read/${encodeURIComponent(base)}?location%5Bdirectory%5D=${encodeURIComponent(dir)}`
+}
+
+function trimMap<K, V>(map: Map<K, V>, max: number): void {
+  while (map.size > max) {
+    const first = map.keys().next()
+    if (first.done) return
+    map.delete(first.value)
+  }
+}
+
+export default plugin.defineWindow((ctx) => {
+  const Composer = ctx.GetService("Composer")
+  const Toast = ctx.GetService("Toast")
+  const System = ctx.GetService("System")
+  const Links = ctx.GetService("Links")
+  const Images = ctx.GetService("Images")
+  const Diff = ctx.GetService("Diff")
+  const Dialog = ctx.GetService("Dialog")
+  const Theme = ctx.GetService("Theme")
+  const Http = ctx.GetService("Http")
+  // Embedded web views for PDFs, and the browser beside the session. Both need the "embeds" capability.
+  let Embeds: EmbedsService | null = null
+  let Browser: BrowserService | null = null
+  try {
+    Embeds = ctx.GetService("Embeds")
+  } catch {
+    Embeds = null
+  }
+  try {
+    Browser = ctx.GetService("Browser")
+  } catch {
+    Browser = null
+  }
+  const changed = ctx.CreateSignal()
+  // Series, tint and button colors come from the theme's resolved colors; a theme change rebuilds every block.
+  let themeV = 0
+  setThemeResolver((c) => Theme.Resolve(c))
+  Theme.Changed.Connect(() => {
+    setThemeResolver((c) => Theme.Resolve(c))
+    themeV++
+    changed.Fire()
+  })
+
+  // The Web proxy's phone bars (`proxy/web/native-web.js`) are page elements outside the canvas, so
+  // they can't ask the theme. This invisible node hands them its colors through the accessibility tree.
+  ctx.AddSlot({
+    id: "theme-bridge",
+    at: "window.overlay",
+    render(view) {
+      changed.Version()
+      return view.Memo("theme-bridge", `${themeV}:${view.dark ? 1 : 0}`, () => {
+        const colors = {
+          bg: Theme.Resolve("bg-weak"),
+          fg: Theme.Resolve("text-chrome"),
+          muted: Theme.Resolve("text-muted"),
+          line: Theme.Resolve("border-weak"),
+          edge: Theme.Resolve("border-base"),
+          hover: Theme.Resolve("surface-hover"),
+          accent: Theme.Resolve("accent"),
+          surface: Theme.Resolve("surface-1"),
+          raised: Theme.Resolve("surface-2"),
+        }
+        return ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1, role: "img", label: `inline-ui-theme ${JSON.stringify(colors)}` })
+      })
+    },
+  })
+
+  let states = new Map<string, BlockState>()
+  const parsed = new Map<string, Parsed>()
+  const editors = new Map<string, Editor>()
+  /** The editors each block's fields use, by block key (an editor key's part before the first "|"). */
+  const blockEditors = new Map<string, Editor[]>()
+  const images = new Map<string, ImageEntry>()
+  const diffs = new Map<string, DiffDocument | null>()
+  const spare: Editor[] = []
+  for (let i = 0; i < SPARE_EDITORS; i++) {
+    try {
+      spare.push(ctx.CreateEditor(""))
+    } catch {
+      break
+    }
+  }
+
+  ctx.BindHotState(
+    () => {
+      const out: Record<string, { v: number; ui: Record<string, unknown> }> = {}
+      states.forEach((st, k) => {
+        out[k] = { v: st.v, ui: st.ui }
+      })
+      return out
+    },
+    (saved: Record<string, { v: number; ui: Record<string, unknown> }> | null) => {
+      if (!saved || typeof saved !== "object") return
+      const next = new Map<string, BlockState>()
+      for (const k of Object.keys(saved)) {
+        const s = saved[k]
+        if (s && typeof s === "object") next.set(k, { v: Number(s.v) || 0, ui: s.ui || {}, images: [] })
+      }
+      states = next
+    },
+  )
+
+  function state(key: string): BlockState {
+    let st = states.get(key)
+    if (!st) {
+      st = { v: 0, ui: {}, images: [] }
+      states.set(key, st)
+      trimMap(states, MAX_STATES)
+    }
+    return st
+  }
+
+  function parse(code: string): Parsed {
+    let p = parsed.get(code)
+    if (!p) {
+      p = parseSource(code)
+      parsed.set(code, p)
+      trimMap(parsed, MAX_PARSED)
+    }
+    return p
+  }
+
+  function sendReply(label: string, payload: unknown): void {
+    const message = callbackMessage(label, payload)
+    try {
+      if (Composer.Active()) {
+        const id = Composer.AttachNote({ text: message, title: plain(label).slice(0, 80) || "Reply", origin: ctx.id })
+        if (id) {
+          if (Composer.SendAttachment(id)) return
+          Composer.DetachAttachment(id)
+        }
+      }
+    } catch (err) {
+      console.warn("[inline-ui] sending the reply as a note failed", String(err))
+    }
+    try {
+      const draft = Composer.Text()
+      if (draft && draft.trim()) Composer.InsertText(`\n${message}`)
+      else Composer.SetText(message)
+      Composer.Focus()
+      Toast.Show({ title: "Reply ready in the composer", description: "Press Enter to send it.", icon: "speech-bubble" })
+    } catch {
+      Toast.Show({ title: "Couldn't send the reply", description: message, variant: "error" })
+    }
+  }
+
+  function loadImage(url: string): ImageEntry {
+    const u = url.trim()
+    const loaders: (() => ImageId | null)[] = []
+    const local = localPath(u)
+    if (/^(https?:|data:image\/)/i.test(u)) {
+      loaders.push(() => Images.Load(u, { maxSize: 2048 }))
+    } else if (local) {
+      let dir = ""
+      try {
+        dir = Composer.Directory() || ""
+      } catch {
+        dir = ""
+      }
+      if (dir && local.startsWith(dir.replace(/\/$/, "") + "/")) loaders.push(() => Images.LoadWorkspace(local, { maxSize: 2048 }))
+      loaders.push(() => Images.Load(serverFileRoute(local), { maxSize: 2048 }))
+    } else if (u.startsWith("/api/")) {
+      loaders.push(() => Images.Load(u, { maxSize: 2048 }))
+    }
+    const entry: ImageEntry = { loaders, index: -1, id: null }
+    advance(entry)
+    return entry
+  }
+
+  function advance(entry: ImageEntry): void {
+    while (entry.index + 1 < entry.loaders.length) {
+      entry.index++
+      try {
+        entry.id = entry.loaders[entry.index]() || null
+      } catch {
+        entry.id = null
+      }
+      if (entry.id) return
+    }
+  }
+
+  function imageRef(url: string): ImageRef {
+    let entry = images.get(url)
+    if (!entry) {
+      entry = loadImage(url)
+      images.set(url, entry)
+    }
+    for (;;) {
+      if (!entry.id) return { id: null, state: null }
+      let st: ImageState | null = null
+      try {
+        st = Images.State(entry.id)
+      } catch {
+        st = null
+      }
+      // A workspace read that fails falls back to the server's file route.
+      if (st && st.status === "failed" && entry.index + 1 < entry.loaders.length) {
+        advance(entry)
+        continue
+      }
+      return { id: entry.id, state: st }
+    }
+  }
+
+  function open(href: string): void {
+    const u = href.trim()
+    if (/^(https?:|mailto:)/i.test(u)) {
+      System.OpenExternal(u)
+      return
+    }
+    const local = localPath(u) || u
+    try {
+      if (Links.Open({ href: local })) return
+    } catch {
+      // Fall through to the OS
+    }
+    try {
+      if (System.OpenPath(local)) return
+    } catch {
+      // Fall through to the toast
+    }
+    Toast.Show({ title: "Couldn't open the link", description: u, variant: "error" })
+  }
+
+  interface EmbedEntry {
+    id: string | null
+    status: EmbedView["status"]
+    error: string
+    used: number
+    readonly readers: Set<BlockState>
+  }
+  const embeds = new Map<string, EmbedEntry>()
+
+  function embedFor(url: string, height: number, st: BlockState): EmbedView {
+    let e = embeds.get(url)
+    if (!e) {
+      const entry: EmbedEntry = { id: null, status: "creating", error: "", used: Date.now(), readers: new Set() }
+      e = entry
+      embeds.set(url, entry)
+      let ok = false
+      try {
+        ok = Boolean(Embeds && Embeds.Available())
+      } catch {
+        ok = false
+      }
+      if (!ok || !Embeds) {
+        entry.status = "unavailable"
+      } else {
+        const svc = Embeds
+        task.spawn(async () => {
+          try {
+            entry.id = await svc.CreateAsync({ url, height, backgroundColor: "surface-1" })
+            entry.status = "loading"
+            watchEmbed(entry, 0)
+          } catch (err) {
+            entry.status = "error"
+            entry.error = String(err instanceof Error ? err.message : err)
+          }
+          entry.readers.forEach((r) => host.bump(r))
+        })
+      }
+      // Too many web views: close the one drawn least recently.
+      if (embeds.size > MAX_EMBEDS) {
+        let oldest = ""
+        let at = Infinity
+        embeds.forEach((v, k) => {
+          if (k !== url && v.used < at) {
+            at = v.used
+            oldest = k
+          }
+        })
+        const old = embeds.get(oldest)
+        if (old && old.id && Embeds) {
+          try {
+            Embeds.Close(old.id)
+          } catch {
+            // Already gone
+          }
+        }
+        embeds.delete(oldest)
+      }
+    }
+    e.used = Date.now()
+    e.readers.add(st)
+    return { id: e.id, status: e.status, error: e.error }
+  }
+
+  /** Follows a new web view until it loads or fails, redrawing its widgets as the state changes. */
+  function watchEmbed(entry: EmbedEntry, tries: number): void {
+    if (!entry.id || !Embeds) return
+    let state: EmbedState | null = null
+    try {
+      state = Embeds.State(entry.id)
+    } catch {
+      state = null
+    }
+    const before = entry.status
+    if (state && state.status === "ready" && !state.loading) entry.status = "ready"
+    else if (state && (state.status === "error" || state.status === "unavailable" || state.status === "closed")) {
+      entry.status = state.status === "closed" ? "error" : state.status
+      entry.error = state.error || state.status
+    }
+    if (entry.status !== before) entry.readers.forEach((r) => host.bump(r))
+    if (entry.status === "loading" && tries < 60) task.delay(0.5, () => watchEmbed(entry, tries + 1))
+  }
+
+  function openSide(url: string): void {
+    const fallback = (): void => open(url)
+    if (!Browser) return fallback()
+    let ok = false
+    try {
+      ok = Browser.Available()
+    } catch {
+      ok = false
+    }
+    if (!ok) return fallback()
+    const svc = Browser
+    task.spawn(async () => {
+      try {
+        const tab = await svc.OpenAsync({ url })
+        if (!tab) fallback()
+      } catch {
+        fallback()
+      }
+    })
+  }
+
+  const live = createLiveStore(proxyFetcher(Http), (st) => {
+    st.v++
+    changed.Fire()
+  })
+
+  function makeHost(send: (label: string, payload: unknown) => void): Host {
+    return {
+      send,
+      bump(st) {
+        st.v++
+        changed.Fire()
+      },
+      editor(key, initial) {
+        let ed = editors.get(key)
+        if (ed) return ed
+        ed = spare.shift()
+        if (ed) {
+          if (initial) ed.SetText(initial)
+        } else {
+          try {
+            ed = ctx.CreateEditor(initial)
+          } catch (err) {
+            console.warn("[inline-ui] no text field available", String(err))
+            return null
+          }
+        }
+        editors.set(key, ed)
+        const block = key.split("|")[0]
+        const list = blockEditors.get(block)
+        if (list) list.push(ed)
+        else blockEditors.set(block, [ed])
+        return ed
+      },
+      copy(text) {
+        System.CopyText(text)
+        Toast.Show({ title: "Copied", duration: 1.5, variant: "success" })
+      },
+      open,
+      image: imageRef,
+      diff(patch) {
+        const k = hashText(patch)
+        if (diffs.has(k)) return diffs.get(k) || null
+        let doc: DiffDocument | null = null
+        try {
+          doc = Diff.FromPatch(patch)
+        } catch {
+          doc = null
+        }
+        diffs.set(k, doc)
+        trimMap(diffs, MAX_DIFFS)
+        return doc
+      },
+      live: (req, st) => live.read(req, st),
+      reloadLive: (req) => live.reload(req),
+      embed: embedFor,
+      openSide,
+    }
+  }
+
+  const host = makeHost(sendReply)
+  const demoHost = makeHost((label, payload) => {
+    Toast.Show({ title: "Demo reply (not sent)", description: callbackMessage(label, payload), icon: "speech-bubble" })
+  })
+
+  /** A field draws its text, caret and focus only when its block renders again, so a block's version
+   *  follows its editors' versions (reading them in the render also asks for that render). */
+  function editorVersion(blockKey: string): string {
+    const list = blockEditors.get(blockKey)
+    if (!list) return ""
+    return list.map((ed) => {
+      try {
+        return ed.Version()
+      } catch {
+        return 0
+      }
+    }).join(".")
+  }
+
+  /** The load state of the images a block drew last time, so it rebuilds as they land. */
+  function imageVersion(st: BlockState): string {
+    if (!st.images.length) return ""
+    return st.images.map((src) => {
+      const ref = imageRef(src)
+      return ref.state ? ref.state.status[0] : "-"
+    }).join("")
+  }
+
+  ctx.AddCodeBlock({
+    id: "widgets",
+    languages: LANGUAGES,
+    render(view, props) {
+      const code = props.code || ""
+      if (!looksLikeJson(code)) return ui.genUi({ source: code, streaming: props.streaming })
+      // Read so the window redraws this block after an interaction; each block's own version decides.
+      changed.Version()
+      const hash = hashText(code)
+      const key = `${props.sessionId || "-"}:${hash}`
+      let p = parse(code)
+      if (p.kind !== "ok" && props.streaming) {
+        const shape = scanPartial(code)
+        if (!shape) return ui.shimmer("Building widget…", { size: 12.5, color: "text-weak" })
+        const st = state(key)
+        return view.Memo("ocui-stream", `${hash}:${st.v}`, () => {
+          try {
+            return renderStreaming({ view, host, st, key }, shape)
+          } catch (err) {
+            return errorRow("ui", err)
+          }
+        })
+      }
+      if (p.kind === "outline") return ui.genUi({ source: code, streaming: props.streaming })
+      if (p.kind !== "ok") return errorRow("Widget", "Incomplete or invalid widget JSON")
+      const payload = p.payload
+      const st = state(key)
+      const node = view.Memo("ocui", `${hash}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`, () => {
+        st.images = []
+        const env: Env = { view, host, st, key }
+        try {
+          return renderPayload(env, payload)
+        } catch (err) {
+          return errorRow("ui", err)
+        }
+      })
+      // Fields the build just made: read their versions too, so focus and typing redraw the block.
+      editorVersion(key)
+      return node
+    },
+  })
+
+  ctx.AddDialog({
+    id: "gallery",
+    title: "Inline UI widget gallery",
+    size: "x-large",
+    render(view) {
+      changed.Version()
+      const st = state("demo:gallery")
+      const node = view.Memo("gallery", `${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion("demo:gallery")}`, () => {
+        st.images = []
+        const env: Env = { view, host: demoHost, st, key: "demo:gallery" }
+        let body: UiNode
+        try {
+          body = renderPayload(env, DEMO_PAYLOAD)
+        } catch (err) {
+          body = errorRow("gallery", err)
+        }
+        return ui.col({ w: "full", h: "full", gap: 0 }, [
+          ui.dialogHeader({ title: "Inline UI widget gallery", description: "Every ```ui widget, drawn with native nodes. Replies here show as toasts instead of sending." }),
+          ui.col({ w: "full", grow: 1, shrink: true, minH: 0, scrollY: true, px: 16, pb: 16, gap: 12 }, [body]),
+        ])
+      })
+      editorVersion("demo:gallery")
+      return node
+    },
+  })
+
+  // Previews in the file panel for 3D models and the formats Preview.app opens that the app can't show.
+  let Audio: AudioService | null = null
+  try {
+    Audio = ctx.GetService("Audio")
+  } catch {
+    Audio = null
+  }
+  registerFileViewers(ctx, { Http, Images, Theme, Workspace: ctx.GetService("Workspace"), Embeds, open, Audio, tint })
+
+  ctx.AddCommand({
+    id: "demo",
+    title: "Inline UI: Widget gallery",
+    description: "Preview every ```ui widget the assistant can draw",
+    keywords: "ui widget a2ui opman gallery demo chart table form",
+    slash: { name: "ui-demo" },
+    run() {
+      Dialog.Open("gallery")
+    },
+  })
+})

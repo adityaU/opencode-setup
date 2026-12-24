@@ -7,6 +7,8 @@
 !/opencode-inline-ui/
 !/opencode-project-colors/
 !/opencode-quota-bar/
+!/opencode-tool-ui/
+!/opencode-nvim/
 !/opencode-pty-v2/
 
 # Build output and dependencies

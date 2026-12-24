@@ -1,0 +1,709 @@
+// Inline-UI proxy: phone layout for OpenCode Web (the wasm app), loaded before the app boots.
+//
+// The app draws itself on one canvas, with an accessibility tree of positioned elements over it
+// (tabs, buttons, the title). Its narrow layout stacks the title, a Session / Changes / More row and
+// a project row above the conversation. The old Web phone layout had only a title bar on top and an
+// icon tab bar at the bottom, below the composer. This restores that from outside:
+//
+// - The canvas (and the accessibility tree with it) moves up by the tab and project rows and loses
+//   the bottom bar's height, so the app lays itself out in the space left between the two bars.
+// - The title bar covering those rows is a live copy of the app's own title row (project icon,
+//   title, quota, session count), taken from the canvas; taps on it go to the app at that spot.
+// - The bottom bar shows the tabs with icons and presses the app's own tab when tapped.
+// - Scrolling back through the conversation hides the composer (the canvas grows below the screen
+//   edge); a jump arrow, or scrolling to the bottom, brings it back.
+// - A framed + button sits over the composer's own + and offers attach, commands, context and shell.
+//
+// Colors come from the OpenCode theme: the Inline UI GUI plugin resolves them and leaves them in
+// the accessibility tree (its `theme-bridge` slot), since page elements can't ask the app. Until
+// that node is there (plugin off or not enabled yet) the bars stay out of the way.
+//
+// The app's own layout comes back on wide windows and on pages without the session tabs. While one
+// of its menus or dialogs is open the bars stay and dim, and hand taps through to its backdrop.
+;(() => {
+  // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
+  const VERSION = 7
+  if ((window.__ocxNav ?? 0) >= VERSION) return
+  window.__ocxNav = VERSION
+
+  const SETTINGS_KEY = "opencode.global.dat:settings.v3"
+  const MIGRATED_KEY = "inline-ui:mobile-nav"
+  const NARROW_MAX = 768
+  const BAR_HEIGHT = 60
+  const KEYBOARD_GAP = 120
+  /** How recent a touch or wheel must be for a timeline move to count as the reader scrolling. */
+  const SCROLL_INTENT_MS = 700
+  /** How far back the reader must scroll before the composer hides. */
+  const HIDE_AFTER_PX = 40
+  const FRAME_MIN_MS = 250
+
+  // The bars need the app's title bar on top (Settings > General > Bottom navigation off).
+  // Set once per browser, so a later choice in Settings sticks; with it on, the bars stay out.
+  try {
+    if (localStorage.getItem(MIGRATED_KEY) !== "1") {
+      const raw = localStorage.getItem(SETTINGS_KEY)
+      const settings = raw ? JSON.parse(raw) : {}
+      if (settings && typeof settings === "object") {
+        const general = settings.general && typeof settings.general === "object" ? settings.general : {}
+        general.mobileTitlebarPosition = "top"
+        settings.general = general
+        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+      }
+      localStorage.setItem(MIGRATED_KEY, "1")
+    }
+  } catch {
+    // Storage blocked or unreadable: keep OpenCode's own defaults
+  }
+
+  // On touch screens the app moves the composer's + / @ ! and send (or Queue / Steer / Stop) into a
+  // separate row under it. It decides from the touch point count and the pointer and hover media
+  // queries, so phones are told they have a fine pointer that hovers: the composer keeps those
+  // controls inside itself, as on a laptop. Touch input itself still arrives as touch pointer events.
+  // Every screen: the size isn't known yet this early (the viewport tag comes later), and desktop
+  // browsers already answer this way.
+  {
+    for (const target of [Navigator.prototype, navigator]) {
+      try {
+        Object.defineProperty(target, "maxTouchPoints", { configurable: true, get: () => 0 })
+      } catch {
+        // Not redefinable here: the app keeps its touch row
+      }
+    }
+    const matchMedia = window.matchMedia.bind(window)
+    window.matchMedia = (query) =>
+      matchMedia(
+        String(query)
+          .replace(/\((any-)?pointer:\s*coarse\)/g, "(pointer: fine)")
+          .replace(/\((any-)?hover:\s*none\)/g, "(hover: hover)"),
+      )
+  }
+
+  const FONT = `-apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`
+  const STYLE = `
+/* Animatable, so the composer slides away and back instead of jumping */
+@property --ocx-hide { syntax: "<length>"; inherits: true; initial-value: 0px; }
+html.ocx-nav {
+  --ocx-bar: calc(${BAR_HEIGHT}px + env(safe-area-inset-bottom));
+  --ocx-hide: 0px;
+  --ocx-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  transition: --ocx-hide 260ms var(--ocx-ease);
+}
+html.ocx-nav.ocx-keyboard { --ocx-bar: 0px; }
+html.ocx-nav canvas {
+  top: calc(-1 * var(--ocx-shift)) !important;
+  bottom: auto !important;
+  height: calc(100% + var(--ocx-shift) - var(--ocx-bar) + var(--ocx-hide)) !important;
+}
+html.ocx-nav .ocx-a11y-root { transform: translateY(calc(-1 * var(--ocx-shift))); }
+.ocx-title, .ocx-tabbar, .ocx-jump, .ocx-plus, .ocx-menu { display: none; }
+html.ocx-nav .ocx-title,
+html.ocx-nav:not(.ocx-keyboard) .ocx-tabbar { display: flex; }
+html.ocx-nav.ocx-plus-on:not(.ocx-hidden):not(.ocx-popup) .ocx-plus { display: flex; }
+/* The arrow and the menu stay laid out and fade in and out */
+html.ocx-nav .ocx-jump { display: grid; }
+html.ocx-nav .ocx-menu { display: flex; }
+.ocx-jump, .ocx-menu {
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity 180ms ease, transform 220ms var(--ocx-ease), visibility 0s linear 220ms;
+}
+.ocx-jump { transform: translateY(10px) scale(0.92); }
+.ocx-menu { transform: translateY(6px) scale(0.97); transform-origin: 0 100%; }
+html.ocx-nav.ocx-hidden:not(.ocx-keyboard):not(.ocx-popup) .ocx-jump,
+html.ocx-nav.ocx-menu-on:not(.ocx-hidden):not(.ocx-popup) .ocx-menu {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+  transition: opacity 180ms ease, transform 220ms var(--ocx-ease), visibility 0s;
+}
+.ocx-tabbar { transition: filter 200ms ease; }
+html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
+.ocx-title {
+  position: fixed; left: 0; right: 0; top: 0; z-index: 2147483000;
+  height: var(--ocx-title-h); overflow: hidden; box-sizing: border-box;
+  margin: 0; border: 0; padding: 0; width: 100%;
+  background: var(--ocx-bg); color: var(--ocx-fg);
+  font: 600 16px/1.2 ${FONT}; text-align: left;
+  align-items: center; gap: 10px; touch-action: none;
+  -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none;
+}
+.ocx-title video { position: absolute; left: 0; top: 0; pointer-events: none; object-fit: fill; }
+.ocx-title.ocx-text { padding: env(safe-area-inset-top) 20px 0 18px; }
+.ocx-title.ocx-text video, .ocx-title:not(.ocx-text) span { display: none; }
+.ocx-title-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ocx-title-count { flex: none; color: var(--ocx-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+.ocx-tabbar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 2147483000;
+  height: var(--ocx-bar); box-sizing: border-box;
+  padding: 4px 8px env(safe-area-inset-bottom);
+  background: var(--ocx-bg); border-top: 1px solid var(--ocx-line);
+}
+.ocx-tab {
+  flex: 1; height: 52px; margin: 0; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; color: var(--ocx-muted); font: 500 11.5px/1 ${FONT};
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 160ms ease, background-color 160ms ease;
+}
+.ocx-tab svg { transition: color 160ms ease, transform 200ms var(--ocx-ease); }
+.ocx-tab:active svg, .ocx-jump:active, .ocx-plus:active span { transform: scale(0.92); }
+.ocx-plus span, .ocx-menu button { transition: background-color 120ms ease, transform 160ms var(--ocx-ease); }
+.ocx-tab[aria-current="page"] { color: var(--ocx-fg); }
+.ocx-tab[aria-current="page"] svg { color: var(--ocx-accent); }
+.ocx-tab:active, .ocx-text:active, .ocx-menu button:active { background: var(--ocx-hover); }
+.ocx-jump {
+  position: fixed; left: 50%; bottom: calc(var(--ocx-bar) + 14px); z-index: 2147483000;
+  width: 44px; height: 44px; margin: 0 0 0 -22px; padding: 0; border-radius: 22px;
+  border: 1px solid var(--ocx-line); background: var(--ocx-raised); color: var(--ocx-fg);
+  place-items: center; box-shadow: 0 6px 18px #0006; -webkit-tap-highlight-color: transparent;
+}
+.ocx-plus {
+  position: fixed; z-index: 2147483000; box-sizing: border-box; margin: 0; padding: 0; border: 0; border-radius: 10px;
+  background: var(--ocx-surface); color: var(--ocx-fg);
+  align-items: stretch; justify-content: stretch; -webkit-tap-highlight-color: transparent;
+}
+.ocx-plus span {
+  flex: 1; box-sizing: border-box; border-radius: 10px; border: 1px solid var(--ocx-edge);
+  display: grid; place-items: center;
+}
+.ocx-plus:active span, .ocx-plus[aria-expanded="true"] span { background: var(--ocx-hover); }
+.ocx-menu {
+  position: fixed; z-index: 2147483001; min-width: 210px; box-sizing: border-box; padding: 6px;
+  flex-direction: column; gap: 2px; border-radius: 14px;
+  border: 1px solid var(--ocx-line); background: var(--ocx-raised); box-shadow: 0 12px 32px #0008;
+}
+.ocx-menu button {
+  display: flex; align-items: center; gap: 12px; height: 44px; margin: 0; padding: 0 12px;
+  border: 0; border-radius: 9px; background: transparent; color: var(--ocx-fg);
+  font: 500 15px/1 ${FONT}; text-align: left; -webkit-tap-highlight-color: transparent;
+}
+.ocx-menu button span:first-child { width: 20px; text-align: center; color: var(--ocx-muted); }
+@media (prefers-reduced-motion: reduce) {
+  html.ocx-nav, .ocx-jump, .ocx-menu, .ocx-tab, .ocx-tab svg, .ocx-tabbar, .ocx-plus span, .ocx-menu button { transition: none !important; }
+}
+`
+
+  const SVG_NS = "http://www.w3.org/2000/svg"
+  const TAB_ICONS = [{ stroke: "M4 5h16v11H9l-5 4z" }, { stroke: "M12 4v8M8 8h8M8 18h8" }, { dots: [5, 12, 19] }]
+
+  function svgIcon(spec, size) {
+    const svg = document.createElementNS(SVG_NS, "svg")
+    svg.setAttribute("width", String(size))
+    svg.setAttribute("height", String(size))
+    svg.setAttribute("viewBox", "0 0 24 24")
+    svg.setAttribute("aria-hidden", "true")
+    if (spec.stroke) {
+      svg.setAttribute("fill", "none")
+      svg.setAttribute("stroke", "currentColor")
+      svg.setAttribute("stroke-width", "1.8")
+      svg.setAttribute("stroke-linecap", "round")
+      svg.setAttribute("stroke-linejoin", "round")
+      const path = document.createElementNS(SVG_NS, "path")
+      path.setAttribute("d", spec.stroke)
+      svg.append(path)
+    } else {
+      svg.setAttribute("fill", "currentColor")
+      for (const cx of spec.dots) {
+        const dot = document.createElementNS(SVG_NS, "circle")
+        dot.setAttribute("cx", String(cx))
+        dot.setAttribute("cy", "12")
+        dot.setAttribute("r", "1.7")
+        svg.append(dot)
+      }
+    }
+    return svg
+  }
+
+  /** Our own element, of a tag, marked so the observer and the popup check pass over it. */
+  function own(tag, className) {
+    const el = document.createElement(tag)
+    el.className = className
+    el.dataset.ocx = ""
+    return el
+  }
+
+  /** Sets a custom property on the page root only when it differs (each set restyles the page). */
+  function setVar(name, value) {
+    const root = document.documentElement
+    if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value)
+  }
+
+  /** Sets an inline style only when it differs, so repeated layout passes cause no mutations. */
+  function setStyle(el, css) {
+    if (el.getAttribute("style") !== css) el.setAttribute("style", css)
+  }
+
+  function start() {
+    const root = document.documentElement
+    const style = document.createElement("style")
+    style.textContent = STYLE
+    document.head.append(style)
+
+    // ── Elements ──
+    const title = own("div", "ocx-title")
+    title.setAttribute("aria-hidden", "true")
+    const video = document.createElement("video")
+    video.muted = true
+    video.playsInline = true
+    video.autoplay = true
+    video.setAttribute("aria-hidden", "true")
+    const titleText = document.createElement("span")
+    titleText.className = "ocx-title-text"
+    const titleCount = document.createElement("span")
+    titleCount.className = "ocx-title-count"
+    title.append(video, titleText, titleCount)
+
+    const bar = own("nav", "ocx-tabbar")
+    bar.setAttribute("aria-label", "Session view")
+
+    const jump = own("button", "ocx-jump")
+    jump.type = "button"
+    jump.setAttribute("aria-label", "Jump to latest")
+    jump.append(svgIcon({ stroke: "M12 5v14M6 13l6 6 6-6" }, 20))
+
+    const plus = own("button", "ocx-plus")
+    plus.type = "button"
+    plus.setAttribute("aria-label", "Add to message")
+    plus.setAttribute("aria-haspopup", "menu")
+    plus.setAttribute("aria-expanded", "false")
+    const plusIcon = document.createElement("span")
+    plusIcon.append(svgIcon({ stroke: "M12 5v14M5 12h14" }, 20))
+    plus.append(plusIcon)
+
+    const menu = own("div", "ocx-menu")
+    menu.setAttribute("role", "menu")
+    menu.setAttribute("aria-label", "Add to message")
+
+    document.body.append(title, bar, jump, plus, menu)
+
+    // ── The app's own elements, found again every pass: it replaces them freely ──
+    const canvas = () => document.querySelector("canvas")
+    const nativeTabs = () => {
+      const list = document.getElementById("narrow-view-tabs")
+      return list ? { list, tabs: [...list.querySelectorAll('[role="tab"]')] } : null
+    }
+    const nativeTitle = () => document.querySelector('button[aria-label="Tabs"]')
+    const nativeButton = (label) => document.querySelector(`button[aria-label="${label}"]`)
+    const agentButton = () => document.querySelector('button[aria-label^="Choose agent"]')
+
+    // ── Title: a live copy of the app's title row ──
+    let stream = null
+    let track = null
+    let mirror = false
+    let lastFrame = 0
+    let frameTimer = 0
+
+    function startMirror() {
+      const c = canvas()
+      if (!c || stream || typeof c.captureStream !== "function") return
+      try {
+        stream = c.captureStream(0)
+        track = stream.getVideoTracks()[0] ?? null
+        if (!track || typeof track.requestFrame !== "function") {
+          stream = c.captureStream(4)
+          track = null
+        }
+        video.srcObject = stream
+        void video.play().catch(() => {})
+      } catch {
+        stream = null
+      }
+    }
+
+    /** Asks for a fresh copy of the canvas, at most every FRAME_MIN_MS. */
+    function requestFrame() {
+      if (!track) return
+      const now = performance.now()
+      if (now - lastFrame >= FRAME_MIN_MS) {
+        lastFrame = now
+        track.requestFrame()
+        return
+      }
+      if (frameTimer) return
+      frameTimer = setTimeout(() => {
+        frameTimer = 0
+        requestFrame()
+      }, FRAME_MIN_MS)
+    }
+
+    /** A few copies over the next moments, for changes that animate (a press, a backdrop fading in). */
+    function burstFrames() {
+      for (const delay of [0, 120, 260, 450]) setTimeout(requestFrame, delay)
+    }
+    let lastFrameKey = ""
+    // The quota and other title items change on their own now and then
+    setInterval(() => {
+      if (root.classList.contains("ocx-nav") && document.visibilityState === "visible") requestFrame()
+    }, 3000)
+
+    // A tap on the copy goes to the app at the same spot of its (now off-screen) title row
+    const forward = (ev) => {
+      const c = canvas()
+      if (!c || !mirror) return
+      ev.preventDefault()
+      c.dispatchEvent(
+        new PointerEvent(ev.type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: ev.clientX,
+          clientY: ev.clientY - shift,
+          // Its own pointer id: the app may capture it, and the real one must stay with the copy
+          pointerId: 9000 + ev.pointerId,
+          pointerType: ev.pointerType,
+          isPrimary: ev.isPrimary,
+          button: ev.button,
+          buttons: ev.buttons,
+        }),
+      )
+      burstFrames()
+    }
+    for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) title.addEventListener(type, forward)
+    title.addEventListener("click", () => {
+      if (!mirror) nativeTitle()?.click()
+    })
+
+    // ── Bottom bar ──
+    let barKey = ""
+    bar.addEventListener("click", (ev) => {
+      // With one of the app's menus or sheets open, a tap on the dimmed bar closes it, as a tap on
+      // its backdrop would: pressed on the canvas just under the title bar, clear of bottom sheets
+      if (root.classList.contains("ocx-popup")) {
+        const c = canvas()
+        const y = Number.parseFloat(root.style.getPropertyValue("--ocx-title-h")) + 24
+        if (c) for (const type of ["pointerdown", "pointerup"]) c.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: 24, clientY: y, pointerId: 9100, pointerType: "touch", isPrimary: true, button: 0, buttons: type === "pointerup" ? 0 : 1 }))
+        return
+      }
+      const target = ev.target instanceof Element ? ev.target.closest(".ocx-tab") : null
+      if (!target) return
+      nativeTabs()?.tabs[Number(target.dataset.index)]?.click()
+    })
+
+    function renderBar(tabs) {
+      const labels = tabs.map((t) => (t.textContent || "").trim().replace(/\.{3}$|…$/, ""))
+      const selected = tabs.findIndex((t) => t.getAttribute("aria-selected") === "true")
+      const key = `${labels.join("|")}#${selected}`
+      if (key === barKey) return
+      barKey = key
+      bar.replaceChildren(
+        ...labels.map((label, index) => {
+          const tab = document.createElement("button")
+          tab.type = "button"
+          tab.className = "ocx-tab"
+          tab.dataset.index = String(index)
+          if (index === selected) tab.setAttribute("aria-current", "page")
+          const text = document.createElement("span")
+          text.textContent = label
+          tab.append(svgIcon(TAB_ICONS[Math.min(index, TAB_ICONS.length - 1)], 22), text)
+          return tab
+        }),
+      )
+    }
+
+    // ── Composer: hides while reading back, returns at the bottom or from the arrow ──
+    let hidden = false
+    let composerBlock = 0
+    let lastIntent = 0
+    let lastTimelineBottom = null
+    let scrolledBack = 0
+
+    const noteIntent = () => {
+      lastIntent = performance.now()
+    }
+    window.addEventListener("pointermove", noteIntent, { capture: true, passive: true })
+    window.addEventListener("wheel", noteIntent, { capture: true, passive: true })
+    window.addEventListener("touchmove", noteIntent, { capture: true, passive: true })
+
+    jump.addEventListener("click", () => {
+      const c = canvas()
+      if (c) {
+        c.focus({ preventScroll: true })
+        for (const type of ["keydown", "keyup"]) {
+          c.dispatchEvent(new KeyboardEvent(type, { key: "End", code: "End", keyCode: 35, bubbles: true, cancelable: true }))
+        }
+      }
+      hidden = false
+      scrolledBack = 0
+      schedule()
+    })
+
+    // ── + menu over the composer's own + ──
+    let menuOpen = false
+
+    /** Types `text` into the prompt, as pressing the key would: the app opens its picker for / @ !. */
+    function typeIntoPrompt(text) {
+      const c = canvas()
+      const composer = document.getElementById("composer")
+      if (!c || !composer) return
+      const box = composer.getBoundingClientRect()
+      for (const type of ["pointerdown", "pointerup"]) {
+        c.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            clientX: box.left + 60,
+            clientY: box.top + 22,
+            pointerId: 9200,
+            pointerType: "touch",
+            isPrimary: true,
+            button: 0,
+            buttons: type === "pointerup" ? 0 : 1,
+          }),
+        )
+      }
+      setTimeout(() => {
+        if (document.activeElement instanceof HTMLTextAreaElement) document.execCommand("insertText", false, text)
+      }, 120)
+    }
+
+    /** Presses the app's button, or types its key when the app shows no button for it. */
+    const pressOrType = (label, key) => () => {
+      const btn = nativeButton(label)
+      if (btn) btn.click()
+      else typeIntoPrompt(key)
+    }
+    const MENU_ITEMS = [
+      { glyph: "+", text: () => "Attach files", show: () => nativeButton("Add images and files"), run: () => nativeButton("Add images and files")?.click() },
+      { glyph: "/", text: () => "Commands", show: () => true, run: pressOrType("Commands", "/") },
+      { glyph: "@", text: () => "Context", show: () => true, run: pressOrType("Context", "@") },
+      { glyph: "!", text: () => "Shell command", show: () => true, run: pressOrType("Shell command", "!") },
+    ]
+
+    function setMenu(open) {
+      menuOpen = open
+      plus.setAttribute("aria-expanded", open ? "true" : "false")
+      root.classList.toggle("ocx-menu-on", open)
+      if (!open) return
+      menu.replaceChildren(
+        ...MENU_ITEMS.filter((item) => item.show()).map((item) => {
+          const row = document.createElement("button")
+          row.type = "button"
+          row.setAttribute("role", "menuitem")
+          const glyph = document.createElement("span")
+          glyph.textContent = item.glyph
+          const text = document.createElement("span")
+          text.textContent = item.text()
+          row.append(glyph, text)
+          row.addEventListener("click", () => {
+            setMenu(false)
+            item.run()
+          })
+          return row
+        }),
+      )
+      const box = plus.getBoundingClientRect()
+      setStyle(menu, `left:${Math.max(8, Math.round(box.left))}px;bottom:${Math.round(window.innerHeight - box.top + 8)}px`)
+      menu.querySelector("button")?.focus({ preventScroll: true })
+    }
+    plus.addEventListener("click", () => setMenu(!menuOpen))
+    document.addEventListener(
+      "pointerdown",
+      (ev) => {
+        if (menuOpen && ev.target instanceof Node && !menu.contains(ev.target) && !plus.contains(ev.target)) setMenu(false)
+      },
+      true,
+    )
+    document.addEventListener(
+      "keydown",
+      (ev) => {
+        if (menuOpen && ev.key === "Escape") setMenu(false)
+      },
+      true,
+    )
+
+    // ── Theme ──
+    let themeKey = ""
+    /** Applies the theme colors the Inline UI plugin publishes. False while there are none. */
+    function applyTheme() {
+      const node = document.querySelector('[aria-label^="inline-ui-theme "]')
+      const raw = node?.getAttribute("aria-label")?.slice("inline-ui-theme ".length) ?? ""
+      if (!raw) return false
+      if (node.getAttribute("aria-hidden") !== "true") node.setAttribute("aria-hidden", "true")
+      if (raw === themeKey) return true
+      let colors
+      try {
+        colors = JSON.parse(raw)
+      } catch {
+        return false
+      }
+      if (!colors || typeof colors !== "object") return false
+      for (const name of ["bg", "fg", "muted", "line", "edge", "hover", "accent", "surface", "raised"]) {
+        const value = colors[name]
+        if (typeof value !== "string" || !CSS.supports("color", value)) return false
+        root.style.setProperty(`--ocx-${name}`, value)
+      }
+      themeKey = raw
+      requestFrame()
+      return true
+    }
+
+    // ── Layout pass ──
+    let shift = 0
+    let a11yRoot = null
+
+    function popupOpen() {
+      const sel = '[role="dialog"], [role="menu"], [role="listbox"], [aria-modal="true"]'
+      for (const el of document.querySelectorAll(sel)) if (!el.closest("[data-ocx]")) return true
+      if (nativeTitle()?.getAttribute("aria-expanded") === "true") return true
+      return Boolean(document.querySelector('#narrow-view-tabs [aria-expanded="true"]'))
+    }
+
+    function deactivate() {
+      if (!root.classList.contains("ocx-nav")) return
+      root.classList.remove("ocx-nav", "ocx-keyboard", "ocx-hidden", "ocx-popup", "ocx-plus-on", "ocx-menu-on")
+      a11yRoot?.classList.remove("ocx-a11y-root")
+      shift = 0
+      hidden = false
+      menuOpen = false
+      lastTimelineBottom = null
+    }
+
+    /** Where the project row right under the tabs ends (its button plus the same padding below as
+     * above), inside the shown tab's panel, if there is one. Canvas coordinates. */
+    function projectRowBottom(tabsBottom) {
+      for (const panel of document.querySelectorAll('[role="tabpanel"]')) {
+        for (const btn of panel.querySelectorAll("button[aria-expanded]")) {
+          const box = btn.getBoundingClientRect()
+          const gap = box.top + shift - tabsBottom
+          if (box.height > 0 && box.height <= 64 && gap >= -1 && gap <= 12) return box.bottom + shift + Math.max(0, gap)
+        }
+      }
+      return null
+    }
+
+    function update() {
+      const found = nativeTabs()
+      const titleBtn = nativeTitle()
+      if (!found || found.tabs.length === 0 || !titleBtn || window.innerWidth >= NARROW_MAX || !applyTheme()) {
+        deactivate()
+        return
+      }
+      // Accessibility boxes sit where the app draws, so undo our own shift when measuring
+      const listBox = found.list.getBoundingClientRect()
+      const tabsTop = listBox.top + shift
+      const tabsBottom = tabsTop + listBox.height
+      const titleTop = titleBtn.getBoundingClientRect().top + shift
+      // Only the title-on-top layout: with Bottom navigation on, the app's own layout stays
+      if (listBox.height <= 0 || titleTop > tabsTop || tabsTop > 160) {
+        deactivate()
+        return
+      }
+      const contentTop = projectRowBottom(tabsBottom) ?? tabsBottom
+      const nextShift = Math.max(0, Math.round(contentTop - tabsTop))
+      setVar("--ocx-shift", `${nextShift}px`)
+      setVar("--ocx-title-h", `${Math.round(tabsTop)}px`)
+      shift = nextShift
+
+      const rootEl = [...document.body.children].find((el) => el.contains(found.list)) || null
+      if (rootEl !== a11yRoot) {
+        a11yRoot?.classList.remove("ocx-a11y-root")
+        a11yRoot = rootEl
+      }
+      a11yRoot?.classList.add("ocx-a11y-root")
+
+      // Title: the copy once frames arrive, else the title text
+      startMirror()
+      const c = canvas()
+      const cbox = c?.getBoundingClientRect()
+      mirror = Boolean(stream && video.videoWidth > 0 && cbox)
+      title.classList.toggle("ocx-text", !mirror)
+      // Sized by the copied frame, not the canvas: while the canvas resizes (the composer sliding),
+      // the last frame keeps its scale until a new one comes
+      if (mirror) {
+        const dpr = window.devicePixelRatio || 1
+        setStyle(video, `width:${Math.round(video.videoWidth / dpr)}px;height:${Math.round(video.videoHeight / dpr)}px`)
+      }
+      const spans = titleBtn.querySelectorAll("span")
+      const name = (spans[0]?.textContent || titleBtn.textContent || "").trim()
+      const count = spans.length > 1 ? (spans[spans.length - 1].textContent || "").trim() : ""
+      if (titleText.textContent !== name) titleText.textContent = name
+      if (titleCount.textContent !== count) titleCount.textContent = count
+
+      renderBar(found.tabs)
+
+      const vv = window.visualViewport
+      const keyboard = Boolean(vv && vv.height < window.innerHeight - KEYBOARD_GAP)
+      root.classList.toggle("ocx-keyboard", keyboard)
+      const popup = popupOpen()
+      root.classList.toggle("ocx-popup", popup)
+      // New copies of the title row only when something in it may have changed: copying the
+      // canvas on every pass would cost frames while scrolling
+      const frameKey = `${name}|${count}|${popup ? 1 : 0}|${themeKey}|${Math.round(cbox?.width ?? 0)}`
+      if (frameKey !== lastFrameKey) {
+        lastFrameKey = frameKey
+        burstFrames()
+      }
+
+      // Composer hiding
+      const composer = document.getElementById("composer")
+      const timeline = document.getElementById("timeline")
+      if (composer && timeline && cbox && !keyboard) {
+        const comp = composer.getBoundingClientRect()
+        const tl = timeline.getBoundingClientRect()
+        if (!hidden) composerBlock = Math.max(0, Math.round(cbox.bottom - comp.top))
+        const fromBottom = tl.bottom - comp.top
+        const moved = lastTimelineBottom === null ? 0 : tl.bottom - lastTimelineBottom
+        lastTimelineBottom = tl.bottom
+        const reading = performance.now() - lastIntent < SCROLL_INTENT_MS
+        if (hidden) {
+          if (fromBottom <= 4) hidden = false
+        } else if (reading && moved > 0) {
+          scrolledBack += moved
+          // Far enough back that the extra room can't pull the timeline to the bottom again
+          if (scrolledBack > HIDE_AFTER_PX && fromBottom > composerBlock + 80 && !menuOpen) hidden = true
+        } else if (moved < 0 || !reading) {
+          scrolledBack = 0
+        }
+      } else {
+        hidden = false
+        lastTimelineBottom = null
+      }
+      root.classList.toggle("ocx-hidden", hidden)
+      setVar("--ocx-hide", hidden ? `${composerBlock}px` : "0px")
+
+      // A framed + square over the composer's own +, as the old layout had it, opening our menu.
+      // As large as fits before the agent picker, centred on the app's button.
+      const attach = composer?.querySelector('button[aria-label="Add images and files"]')?.getBoundingClientRect()
+      const plusOn = Boolean(!hidden && attach && attach.height > 0 && attach.bottom > 0 && attach.top < window.innerHeight)
+      root.classList.toggle("ocx-plus-on", plusOn)
+      if (plusOn && attach) {
+        const cx = attach.left + attach.width / 2
+        const cy = attach.top + attach.height / 2
+        const agentLeft = agentButton()?.getBoundingClientRect().left ?? cx + 20
+        const size = Math.round(Math.max(attach.width, Math.min(36, 2 * (agentLeft - cx) - 2)))
+        setStyle(plus, `left:${Math.round(cx - size / 2)}px;top:${Math.round(cy - size / 2)}px;width:${size}px;height:${size}px`)
+      }
+      if (!plusOn && menuOpen) setMenu(false)
+
+      root.classList.add("ocx-nav")
+    }
+
+    let queued = false
+    const schedule = () => {
+      if (queued) return
+      queued = true
+      requestAnimationFrame(() => {
+        queued = false
+        update()
+      })
+    }
+    const ours = (node) => {
+      const el = node instanceof Element ? node : node.parentElement
+      return Boolean(el?.closest("[data-ocx]"))
+    }
+    new MutationObserver((records) => {
+      if (records.every((r) => ours(r.target))) return
+      schedule()
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["aria-selected", "aria-expanded", "aria-label", "role", "style"],
+      characterData: true,
+    })
+    video.addEventListener("resize", schedule)
+    video.addEventListener("loadeddata", schedule)
+    window.addEventListener("resize", schedule)
+    window.visualViewport?.addEventListener("resize", schedule)
+    schedule()
+  }
+
+  if (document.body) start()
+  else document.addEventListener("DOMContentLoaded", start, { once: true })
+})()

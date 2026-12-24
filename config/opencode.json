@@ -31,13 +31,16 @@
   "plugins": [
     "opencode-antigravity-acp@0.2.2",
     "file://__OPENCODE_SETUP_DIR__/opencode-inline-ui",
-    "file://__OPENCODE_SETUP_DIR__/opencode-project-colors",
     "file://__OPENCODE_SETUP_DIR__/opencode-quota-bar",
+    "file://__OPENCODE_SETUP_DIR__/opencode-tool-ui",
+    "file://__OPENCODE_SETUP_DIR__/opencode-nvim",
     {
       "package": "@plannotator/opencode@latest",
       "options": {
         "workflow": "plan-agent",
-        "planningAgents": ["plan"]
+        "planningAgents": [
+          "plan"
+        ]
       }
     },
     {
