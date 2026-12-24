@@ -4,13 +4,16 @@ mod assistant_widgets;
 mod audio;
 mod config;
 mod mesh;
+mod outline;
 mod preview;
 mod preview_token;
 mod proxy;
+mod push;
 mod render3d;
 mod sources;
 mod step;
 mod tool_cards;
+mod upstream;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -46,6 +49,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "opencode-web-proxy listening on http://{} -> http://{} (native OpenCode auth passthrough)",
         config.bind_addr, config.upstream_addr
     );
+
+    tokio::spawn(push::watch(Arc::clone(&config)));
 
     loop {
         tokio::select! {

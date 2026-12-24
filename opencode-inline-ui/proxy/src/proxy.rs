@@ -19,9 +19,12 @@ use tokio::net::TcpStream;
 
 use crate::audio;
 use crate::config::ProxyConfig;
+use crate::outline::{OutlineError, SessionId};
 use crate::preview::{self, PreviewError, PreviewKind};
 use crate::preview_token;
+use crate::push::PushError;
 use crate::render3d;
+use crate::upstream::UpstreamError;
 use crate::tool_cards::{self, Client, SseCardRewriter};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -37,6 +40,9 @@ const NATIVE_LOADING_CSS: &[u8] = include_bytes!("../web/native-loading.css");
 const NATIVE_SCRIPT_PATH: &str = "/_inline-ui/native-web.js";
 const NATIVE_SCRIPT_TAG: &str = "<script src=\"/_inline-ui/native-web.js\"></script>";
 const NATIVE_SCRIPT_JS: &[u8] = include_bytes!("../web/native-web.js");
+/// Shows the phone notifications. Its scope is its own folder, so it never handles the app's requests.
+const PUSH_WORKER_PATH: &str = "/_inline-ui/push/sw.js";
+const PUSH_WORKER_JS: &[u8] = include_bytes!("../web/push-sw.js");
 /// Only the native (wasm) web app preloads this file.
 const NATIVE_WEB_MARKER: &str = "app_bg.wasm";
 
@@ -441,6 +447,72 @@ async fn gate_preview_route(
     Ok(())
 }
 
+fn json_response(status: StatusCode, body: String, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
+    let mut res = Response::new(full_body(Bytes::from(body)));
+    *res.status_mut() = status;
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    attach_preview_cors(headers, origin);
+    res
+}
+
+/// `/_inline-ui/outline?session=<id>`: the session's turns, with what each changed and what failed.
+async fn handle_outline_request(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = cors_origin(req, config);
+    let fail = |status, message: String| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    let Some(session) = SessionId::from_query(req.uri().query().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "Which session?".to_owned());
+    };
+    let read = match config.outlines.read(config, &session).await {
+        Ok(read) => read,
+        Err(OutlineError::Upstream(UpstreamError::Refused(StatusCode::NOT_FOUND))) => {
+            return fail(StatusCode::NOT_FOUND, "No such session".to_owned());
+        }
+        Err(err) => return fail(StatusCode::BAD_GATEWAY, err.to_string()),
+    };
+    match serde_json::to_string(&read.outline()) {
+        Ok(body) => json_response(StatusCode::OK, body, origin),
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+/// `/_inline-ui/push/key`, `subscribe` and `unsubscribe`: a phone turning notifications on or off.
+/// Its page may be another server's, so these answer across origins like the preview routes.
+async fn handle_push_request(req: Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    let allowed = cors_origin(&req, config).0.and_then(|o| HeaderValue::from_bytes(o.as_bytes()).ok());
+    let origin = CorsOrigin(allowed.as_ref());
+    let fail = |status, message: String| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    if !preview_authorized(&req, config, is_loopback).await {
+        return fail(StatusCode::UNAUTHORIZED, "Unauthorized".to_owned());
+    }
+    let subscribing = req.uri().path().ends_with("/subscribe");
+    let done = if req.uri().path().ends_with("/key") {
+        if *req.method() != Method::GET {
+            return fail(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed".to_owned());
+        }
+        config.push.public_key().map(|key| serde_json::json!({ "key": key }))
+    } else {
+        if *req.method() != Method::POST {
+            return fail(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed".to_owned());
+        }
+        let Ok(body) = http_body_util::Limited::new(req.into_body(), 4096).collect().await else {
+            return fail(StatusCode::PAYLOAD_TOO_LARGE, "Unreadable subscription".to_owned());
+        };
+        let body = body.to_bytes();
+        let changed = if subscribing { config.push.subscribe(&body) } else { config.push.unsubscribe(&body) };
+        changed.map(|()| serde_json::json!({ "ok": true }))
+    };
+    match done {
+        Ok(body) => json_response(StatusCode::OK, body.to_string(), origin),
+        Err(err @ (PushError::BadEndpoint | PushError::BadKeys | PushError::Store(_))) => fail(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 fn bad_audio_query(err: audio::AudioQueryError, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
     let mut res = plain_response(StatusCode::BAD_REQUEST, err.message());
     attach_preview_cors(res.headers_mut(), origin);
@@ -827,6 +899,12 @@ fn serve_static_asset(
             "no-cache",
             false,
         ),
+        PUSH_WORKER_PATH => (
+            Bytes::from_static(PUSH_WORKER_JS),
+            "application/javascript; charset=utf-8",
+            "no-cache",
+            false,
+        ),
         "/sw.js" => (
             Bytes::from_static(CLEANUP_SW_JS.as_bytes()),
             "application/javascript; charset=utf-8",
@@ -1103,6 +1181,13 @@ pub async fn handle_request(
     }
     if req.uri().path() == "/_inline-ui/audio/stream" {
         return Ok(handle_audio_stream_request(&req, &config, is_loopback).await);
+    }
+
+    if req.uri().path() == "/_inline-ui/outline" {
+        return Ok(handle_outline_request(&req, &config, is_loopback).await);
+    }
+    if matches!(req.uri().path(), "/_inline-ui/push/key" | "/_inline-ui/push/subscribe" | "/_inline-ui/push/unsubscribe") {
+        return Ok(handle_push_request(req, &config, is_loopback).await);
     }
 
     if let Some(asset_res) = serve_static_asset(req.method(), req.uri().path(), &config) {

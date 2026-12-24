@@ -36,6 +36,7 @@ import {
   type ToolRecord,
 } from "./classify"
 import type { GroupedEntry, ToolStore } from "./store"
+import { describeGroup } from "./summary"
 
 export type Child = UiNode | string | number | null | undefined | false
 
@@ -69,6 +70,8 @@ export interface RenderHost {
   /** Outputs at full height, with no scroll areas of their own: the bottom sheet scrolls them as
    * one, since a touch drag on Web doesn't scroll a nested scroll area. */
   readonly fullHeight?: boolean
+  /** The file the drawer's header already names: its path isn't repeated under it. */
+  readonly headerFile?: string
 }
 
 /** A capped output's scroll area, or none at full height. */
@@ -81,11 +84,23 @@ function lineCap(host: RenderHost, maxLines: number): number | undefined {
   return host.fullHeight ? undefined : maxLines
 }
 
+/** Whether a code view wraps: in the drawer it does until switched off, elsewhere it scrolls sideways. */
+function wraps(host: RenderHost, stateKey: string): boolean {
+  return host.fullHeight === true && host.getMode(`${stateKey}:wrap`, "1") === "1"
+}
+
+/** The drawer's Wrap switch for a code view. */
+function wrapAction(host: RenderHost, stateKey: string): UiNode | null {
+  if (!host.fullHeight) return null
+  const on = wraps(host, stateKey)
+  return paneAction(host, "Wrap", () => host.setMode(`${stateKey}:wrap`, on ? "0" : "1"), on)
+}
+
 // ── Frozen Shared Styles (decoded once by Rune) ───────────────────
 
 const MONO_LINE: UiTextProps = Object.freeze({ size: 12, mono: true, lineHeight: 19 })
-const HAIRLINE: UiBoxProps = Object.freeze({ w: "full", h: 1, fill: "border-weak" })
-const FULL_COL: UiBoxProps = Object.freeze({ w: "full", gap: 0 })
+export const HAIRLINE: UiBoxProps = Object.freeze({ w: "full", h: 1, fill: "border-weak" })
+export const FULL_COL: UiBoxProps = Object.freeze({ w: "full", gap: 0 })
 const PANE_BAR_STYLE: UiBoxProps = Object.freeze({
   w: "full",
   minH: 28,
@@ -125,6 +140,9 @@ const UNIFIED_CARD_FRAME: UiFrameProps = Object.freeze({
 })
 const VERB_TEXT: UiTextProps = Object.freeze({ size: 12.5, weight: "medium", color: "text-weak", noWrap: true })
 const TITLE_TEXT: UiTextProps = Object.freeze({ size: 12.5, weight: "medium", color: "text-base", truncate: true, shrink: true })
+/** On a phone a group's title may take a second line. */
+const GROUP_TITLE_NARROW: UiTextProps = Object.freeze({ size: 13, weight: "medium", color: "text-base", wrap: true, maxLines: 2, shrink: true })
+const COUNT_MONO: UiTextProps = Object.freeze({ size: 11.5, mono: true, weight: "medium", tabular: true, noWrap: true })
 const DETAIL_MONO: UiTextProps = Object.freeze({ size: 11.5, mono: true, color: "text-weaker", truncate: true, shrink: true })
 const CUE_MONO: UiTextProps = Object.freeze({ size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
 const DUR_MONO: UiTextProps = Object.freeze({ size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
@@ -206,9 +224,10 @@ function cueTextColor(tone?: "muted" | "info" | "error"): Color {
 function paneAction(host: RenderHost, label: string, onClick: () => void, active = false): UiNode {
   return ui.row(
     {
-      px: 5,
+      px: host.fullHeight ? 9 : 5,
       py: 1,
-      radius: 4,
+      minH: host.fullHeight ? 32 : undefined,
+      radius: host.fullHeight ? 7 : 4,
       align: "center",
       cursor: "pointer",
       role: "button",
@@ -220,9 +239,9 @@ function paneAction(host: RenderHost, label: string, onClick: () => void, active
     },
     [
       ui.text(label, {
-        size: 11.5,
+        size: host.fullHeight ? 13 : 11.5,
         weight: "medium",
-        color: active ? "text-base" : "text-weaker",
+        color: active ? "text-base" : host.fullHeight ? "text-weak" : "text-weaker",
       }),
     ],
   )
@@ -235,7 +254,8 @@ function paneBar(left: Child[], right: Child[]): UiNode {
   ])
 }
 
-function clickablePanePath(host: RenderHost, fullPath: string, label: string, line?: number): UiNode {
+function clickablePanePath(host: RenderHost, fullPath: string, label: string, line?: number): UiNode | null {
+  if (host.headerFile === fullPath) return null
   return ui.row(
     {
       px: 3,
@@ -400,10 +420,11 @@ function renderRawView(host: RenderHost, rec: ToolRecord, stateKey: string): UiN
       [ui.text(`${rec.name} · raw`, PANE_META_TEXT)],
       [
         paneAction(host, "Copy", () => host.copy(jsonText)),
+        wrapAction(host, stateKey),
         paneAction(host, "Pretty", () => host.toggleRaw(stateKey), true),
       ],
     ),
-    ui.code({ content: jsonText, language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 17) }),
+    ui.code({ content: jsonText, language: "json", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 17) }),
   ])
 }
 
@@ -444,7 +465,8 @@ function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string)
   const split = host.getMode(`${stateKey}:diff`, "unified") === "split"
   // Full height (the phone drawer) always wraps: a side-scrolling box there has no height of its
   // own, so it showed one line, and a touch drag wouldn't scroll it anyway
-  const wrap = host.fullHeight === true || host.getMode(`${stateKey}:wrap`, "0") === "1"
+  // On a phone a line cut at the edge would need a sideways drag, which switches views there
+  const wrap = host.getMode(`${stateKey}:wrap`, host.fullHeight || host.narrow ? "1" : "0") === "1"
   const showAll = host.getMode(`${stateKey}:diffAll`, "0") === "1"
 
   interface DiffLine {
@@ -508,7 +530,7 @@ function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string)
 
   const renderLineText = (l: DiffLine): UiNode => {
     if (l.kind === "file" && l.fileTarget) {
-      return clickablePanePath(host, l.fileTarget, l.text)
+      return clickablePanePath(host, l.fileTarget, l.text) ?? ui.text(l.text, PANE_PATH_TEXT)
     }
     return ui.text(l.text || " ", MONO_LINE, {
       color: l.kind === "ctx" ? "text-base" : inkOf(l.kind),
@@ -595,16 +617,16 @@ function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string)
           : ui.text("patch", PANE_PATH_TEXT),
       ],
       [
-        diff.additions > 0
+        diff.additions > 0 && !host.fullHeight
           ? ui.text(`+${diff.additions}`, { size: 11.5, mono: true, weight: "medium", color: "status-success", tabular: true })
           : null,
-        diff.deletions > 0
+        diff.deletions > 0 && !host.fullHeight
           ? ui.text(`−${diff.deletions}`, { size: 11.5, mono: true, weight: "medium", color: "status-danger", tabular: true })
           : null,
         diff.lines.length > 0
           ? paneAction(host, "Split", () => host.setMode(`${stateKey}:diff`, split ? "unified" : "split"), split)
           : null,
-        diff.lines.length > 0 && !host.fullHeight
+        diff.lines.length > 0
           ? paneAction(host, "Wrap", () => host.setMode(`${stateKey}:wrap`, wrap ? "0" : "1"), wrap)
           : null,
         diff.lines.length > 0 ? paneAction(host, "Copy", () => host.copy(diff.lines.join("\n"))) : null,
@@ -765,15 +787,15 @@ function renderFilePreviewView(
         ),
       ])
     } else {
-      body = ui.code({ content: effectiveText.slice(0, 24000), language: "text", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
+      body = ui.code({ content: effectiveText.slice(0, 24000), language: "text", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 16) })
     }
   } else if (mode === "preview" && info.previewKind === "json" && prettyJson) {
-    body = ui.code({ content: prettyJson.formatted.slice(0, 24000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
+    body = ui.code({ content: prettyJson.formatted.slice(0, 24000), language: "json", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 16) })
   } else if (info.previewKind === "log" && hasAnsiCodes(effectiveText)) {
     body = ansiView(host, stateKey, effectiveText, false)
   } else {
     const clipped = effectiveText.replace(/\r\n/g, "\n").split("\n").slice(0, 3000).join("\n")
-    body = ui.code({ content: clipped, language: info.language || "text", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
+    body = ui.code({ content: clipped, language: info.language || "text", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 16) })
   }
 
   return ui.col(FULL_COL, [
@@ -791,6 +813,7 @@ function renderFilePreviewView(
         hasRich
           ? paneAction(host, "Source", () => host.setMode(`${stateKey}:fileMode`, "source"), mode === "source")
           : null,
+        effectiveText && !(hasRich && mode === "preview" && info.previewKind !== "json") ? wrapAction(host, stateKey) : null,
         effectiveText ? paneAction(host, "Copy", () => host.copy(effectiveText)) : null,
         paneAction(host, "Raw", () => host.toggleRaw(stateKey)),
       ],
@@ -999,7 +1022,7 @@ function renderWebView(host: RenderHost, rec: ToolRecord, stateKey: string): UiN
     }
     body = ui.col({ w: "full", ...scrollCap(host, 340) }, kids)
   } else if (parsed.kind === "json") {
-    body = ui.code({ content: parsed.formatted.slice(0, 20000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 16) })
+    body = ui.code({ content: parsed.formatted.slice(0, 20000), language: "json", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 16) })
   } else {
     body = ui.box({ w: "full", px: 14, py: 10, ...scrollCap(host, 340) }, [
       renderRichBody(parsed.text.slice(0, 12000), 12, 18),
@@ -1081,12 +1104,12 @@ function renderCodeView(host: RenderHost, rec: ToolRecord, stateKey: string): Ui
       ],
     ),
     code
-      ? ui.code({ content: code, language: lang, lineNumbers: true, w: "full", maxLines: lineCap(host, 10) })
+      ? ui.code({ content: code, language: lang, lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 10) })
       : null,
     outKind === "json"
       ? ui.col(FULL_COL, [
           ui.box(HAIRLINE),
-          ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 11) }),
+          ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 11) }),
         ])
       : outKind === "ansi"
         ? ui.col(FULL_COL, [
@@ -1316,7 +1339,7 @@ function renderGenericView(
   } else if (outKind === "kv") {
     outNode = renderKvList(kvPairs)
   } else if (outKind === "json") {
-    outNode = ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", maxLines: lineCap(host, 14) })
+    outNode = ui.code({ content: outText.slice(0, 16000), language: "json", lineNumbers: true, w: "full", wrap: wraps(host, stateKey), maxLines: lineCap(host, 14) })
   } else if (outKind === "ansi") {
     outNode = ansiView(host, stateKey, outText, false)
   } else if (outKind === "markdown") {
@@ -1600,6 +1623,56 @@ export function renderToolRow(
   return ui.col(FULL_COL, { key: stateKey }, contentKids)
 }
 
+/** The drawer's header: the call's kind and name, its result, and Close. The name opens a file. */
+export function renderSheetHeader(host: RenderHost, rec: ToolRecord, close: UiHandler): UiNode {
+  const s = classifyTool(rec)
+  const live = rec.status === "running" || rec.status === "streaming"
+  const failed = rec.status === "error" || (s.exitCode !== undefined && s.exitCode !== 0)
+  const file = s.file
+  const result = [s.cueTone === "error" ? "" : s.cue, s.duration].filter(Boolean).join(" · ")
+  const name = ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
+    ui.text(s.title || s.verb, { size: 15, weight: "semibold", color: file ? "text-interactive" : "text-strong", truncate: true }),
+    ui.row({ w: "full", gap: 7, align: "center" }, [
+      ui.text(s.verb, { size: 12, color: "text-weak", noWrap: true }),
+      s.detail ? ui.text(s.detail, { size: 12, color: "text-weaker", truncate: true, shrink: true }) : null,
+      s.additions ? ui.text(`+${s.additions}`, COUNT_MONO, { color: "status-success" }) : null,
+      s.deletions ? ui.text(`−${s.deletions}`, COUNT_MONO, { color: "status-danger" }) : null,
+      failed ? ui.text(s.cueTone === "error" && s.cue ? s.cue : "failed", { size: 12, weight: "medium", color: "status-danger", noWrap: true }) : null,
+      result ? ui.text(result, { size: 12, color: "text-weaker", tabular: true, noWrap: true }) : null,
+    ]),
+  ])
+  return ui.row({ w: "full", h: 56, pl: 16, pr: 6, pb: 8, gap: 12, align: "center" }, [
+    live ? ui.loader({ size: 15 }) : ui.icon(categoryIcon(s.category), { size: 18, color: failed ? "status-danger" : "icon-base" }),
+    file
+      ? ui.row({
+          grow: 1, shrink: true, minW: 0, minH: 44, align: "center", role: "link", cursor: "pointer", label: `Open ${file}`,
+          press: "surface-press", radius: 8, onPress: host.view.Handler(() => host.openFile(file)),
+        }, [name])
+      : name,
+    ui.iconButton({ icon: "close", label: "Close", variant: "ghost", onPress: close }),
+  ])
+}
+
+/** One call's details without its row, for the drawer, whose header is the row. */
+export function renderToolDetails(host: RenderHost, rec: ToolRecord, scopeKey: string): UiNode {
+  const s = classifyTool(rec)
+  const live = rec.status === "running" || rec.status === "streaming"
+  const status = live ? "running" : rec.status === "error" || (s.exitCode !== undefined && s.exitCode !== 0) ? "error" : "completed"
+  const inner = s.category === "code" ? nestedScriptRecords(rec) : []
+  return ui.col(FULL_COL, [
+    renderToolBody({ ...host, headerFile: s.file }, rec, s.category, status, `${scopeKey}:${rec.id}`),
+    ...inner.flatMap((child): Child[] => [ui.box(HAIRLINE), renderToolRow(host, child, `${scopeKey}:sub`, true, true)]),
+  ])
+}
+
+/** The changes `records` made to one file, one after the other. */
+export function renderFileChanges(host: RenderHost, records: readonly ToolRecord[], file: string, scopeKey: string): UiNode {
+  return ui.col({ w: "full", gap: 0, fill: "bg-base" }, records.flatMap((rec): Child[] => [
+    ui.box(HAIRLINE),
+    renderToolBody({ ...host, headerFile: file }, rec, classifyTool(rec).category, "completed", `${scopeKey}:${rec.id}`),
+  ]))
+}
+
 export function renderThoughtRow(
   host: RenderHost,
   items: readonly ReasoningRecord[],
@@ -1705,43 +1778,31 @@ export function renderUnifiedCard(
         ? m.item.status === "running" || m.item.status === "streaming"
         : m.items.some((r) => r.status === "streaming"),
     )
-    const hasError = entry.members.some((m) => m.kind === "tool" && m.item.status === "error")
     // If the user opened the first item while it was standalone (1 -> 2+ transition), keep the new group open too.
     const defaultGroupOpen = firstMemberKey !== "" && host.isExpanded(firstMemberKey, false)
     const isOpen = host.isExpanded(gk, defaultGroupOpen)
 
-    const counts: Record<string, number> = {}
-    for (const m of entry.members) {
-      if (m.kind === "reasoning") {
-        const k = m.items.some((r) => r.status === "streaming") ? "Thinking" : "Thought"
-        counts[k] = (counts[k] || 0) + 1
-      } else {
-        const v = classifyTool(m.item).verb
-        counts[v] = (counts[v] || 0) + 1
-      }
-    }
-    const label = Object.keys(counts)
-      .map((k) => `${counts[k]} ${k}`)
-      .join(" · ")
-    const onlyThoughts = entry.members.every((m) => m.kind === "reasoning")
+    const summary = describeGroup(entry.members)
 
     const grpKids: Child[] = [
       ui.row(
         CARD_ROW_STYLE,
         {
-          label,
+          label: `${summary.title}, ${entry.members.length} steps`,
           onPress: host.view.Handler(() => host.toggleExpanded(gk, defaultGroupOpen)),
         },
         [
           isLive
             ? ui.loader({ size: 12 })
-            : ui.icon(onlyThoughts ? "brain" : "magnifying-glass", {
-                size: 14,
-                color: hasError ? "status-danger" : "icon-weaker",
-              }),
-          ui.text(label, TITLE_TEXT),
+            : ui.icon(summary.category ? categoryIcon(summary.category) : "brain", { size: 14, color: "icon-weaker" }),
+          ui.text(summary.title, host.narrow ? GROUP_TITLE_NARROW : TITLE_TEXT),
           ui.spacer(),
-          ui.text(`${entry.members.length}`, CUE_MONO),
+          summary.additions > 0 ? ui.text(`+${summary.additions}`, COUNT_MONO, { color: "status-success" }) : null,
+          summary.deletions > 0 ? ui.text(`−${summary.deletions}`, COUNT_MONO, { color: "status-danger" }) : null,
+          summary.failed > 0
+            ? ui.text(`${summary.failed} failed`, { size: 11.5, weight: "medium", color: "status-danger", noWrap: true })
+            : null,
+          host.narrow ? null : ui.text(`${entry.members.length} steps`, CUE_MONO),
           ui.icon(isOpen ? "chevron-down" : "chevron-right", { size: 12, color: "icon-weaker" }),
         ],
       ),

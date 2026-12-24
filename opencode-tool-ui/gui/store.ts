@@ -116,6 +116,13 @@ function normalizeStatus(raw: unknown): ToolStatus {
   return "completed"
 }
 
+/** A live event's own fields, past the wrappers servers put around them. */
+export function eventData(evt: ServerEvent): Record<string, unknown> {
+  const raw = asObj(evt.data)
+  const inner = raw.details && typeof raw.details === "object" ? asObj(raw.details) : raw
+  return asObj(inner.data ?? raw.properties ?? raw)
+}
+
 export class ToolStore {
   // Bounded: a long session's tool outputs alone can pass Web's 64 MB plugin heap. A dropped record
   // comes back when its message is read again.
@@ -368,7 +375,7 @@ export class ToolStore {
     const raw = asObj(evt.data)
     const inner = raw.details && typeof raw.details === "object" ? asObj(raw.details) : raw
     const type = evt.type || (typeof inner.type === "string" ? inner.type : "")
-    const data = asObj(inner.data ?? raw.properties ?? raw)
+    const data = eventData(evt)
     const now = typeof inner.created === "number" ? inner.created : Date.now()
 
     if (type.startsWith("session.reasoning.")) {

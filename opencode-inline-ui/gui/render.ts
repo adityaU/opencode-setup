@@ -74,7 +74,7 @@ function dispatch(env: Env, block: UIBlock, path: string, depth: number): UiNode
     case "kv": return kvBlock(env, d, path)
     case "table": return tableBlock(env, d, path)
     case "metric": return metricTile(d, true)
-    case "stat-group": case "stat_group": case "stats": return statGroupBlock(d)
+    case "stat-group": case "stat_group": case "stats": return statGroupBlock(env, d)
     case "progress": return progressBlock(d)
     case "badge": case "badges": return badgeBlock(d)
     case "steps": return stepsBlock(d)
@@ -213,7 +213,9 @@ function gapOf(raw: unknown, fallback = 10): number {
 function gridBlock(env: Env, d: Rec, path: string, depth: number): UiNode | null {
   const kids = childBlocks(d)
   if (!kids.length) return null
-  const cols = clamp(Math.round(num(d.columns) ?? 2), 1, 6)
+  // On a phone only small tiles share a row
+  const asked = clamp(Math.round(num(d.columns) ?? 2), 1, 6)
+  const cols = env.narrow ? Math.min(asked, kids.every((b) => SMALL_TYPES.has(b.type)) ? 2 : 1) : asked
   const gap = gapOf(d.gap)
   const rows: Child[] = []
   for (let i = 0; i < kids.length; i += cols) {
@@ -229,6 +231,9 @@ function gridBlock(env: Env, d: Rec, path: string, depth: number): UiNode | null
 
 const ALIGN: Record<string, UiAlign> = { start: "start", "flex-start": "start", center: "center", end: "end", "flex-end": "end", stretch: "stretch", baseline: "start" }
 const JUSTIFY: Record<string, UiJustify> = { start: "start", "flex-start": "start", center: "center", end: "end", "flex-end": "end", between: "between", "space-between": "between", "space-around": "between", "space-evenly": "between" }
+
+/** Widgets that still read well at half a phone's width. */
+const SMALL_TYPES = new Set(["metric", "gauge", "status", "progress", "badge", "badges", "sparkline", "countdown", "avatar"])
 
 /** Widgets that size to their content in a row, as buttons and badges do in CSS flex. */
 const INLINE_TYPES = new Set(["button", "badge", "badges", "avatar"])
@@ -261,7 +266,8 @@ function tabsBlock(env: Env, d: Rec, path: string, depth: number): UiNode | null
   const tab = tabs[active]
   const kids = childBlocks(tab)
   return card([
-    ui.tabs({
+    // More tabs than fit scroll sideways inside the card
+    ui.box({ w: "full", scrollX: true, clip: true }, [ui.tabs({
       items: tabs.slice(0, 64).map((t, i) => ({ id: String(i), label: plain(sfOr(t, "label", "title") || `Tab ${i + 1}`), badge: sf(t, "badge") || undefined })),
       value: String(active),
       variant: "underline",
@@ -271,7 +277,7 @@ function tabsBlock(env: Env, d: Rec, path: string, depth: number): UiNode | null
         const next = Number(ev.value)
         if (Number.isFinite(next)) setS(env, path, "tab", next)
       }),
-    }),
+    })]),
     // Keyed by tab, so each tab's panel (and the widget state under it) is its own.
     ui.col({ key: `${path}:panel${active}`, w: "full", gap: 10, enter: "fade", role: "region", label: plain(sfOr(tab, "label", "title") || `Tab ${active + 1}`) }, [
       rich(sfOr(tab, "content", "body", "text"), 13),
@@ -363,9 +369,20 @@ function kvBlock(env: Env, d: Rec, path: string): UiNode | null {
   const rows: Child[] = []
   shown.forEach((it, i) => {
     if (i > 0) rows.push(ui.divider())
+    const oneWord = /\S{40,}/.test(it.value) && !/\s/.test(it.value.trim())
+    if (env.narrow) {
+      // The label above its value, so a sentence gets the whole width
+      rows.push(ui.col({ key: `kv${i}:${it.key}`, w: "full", gap: 2, py: 8 }, [
+        ui.text(plain(it.key), { size: 12, weight: "medium", color: "text-weak" }, WRAP),
+        oneWord
+          ? ui.text(it.value, { size: 12.5, mono: true, color: "text-base", wrap: true, selectable: true })
+          : rich(it.value, 13.5) || ui.text("—", WEAKER, WRAP),
+      ]))
+      return
+    }
     rows.push(ui.row({ key: `kv${i}:${it.key}`, w: "full", gap: 12, py: 7, align: "start", hoverGroup: true }, [
       ui.text(plain(it.key), { size: 12.5, color: "text-weak", w: "36%", shrink: true }, WRAP),
-      ui.col({ grow: 1, shrink: true, minW: 0 }, [/\S{40,}/.test(it.value) && !/\s/.test(it.value.trim())
+      ui.col({ grow: 1, shrink: true, minW: 0 }, [oneWord
         ? ui.text(it.value, { size: 12.5, mono: true, color: "text-base", truncate: true, selectable: true, help: it.value })
         : rich(it.value, 13) || ui.text("—", WEAKER, WRAP)]),
       it.value ? ui.box({ revealOnHover: true, mt: -3 }, [copyButton(env, plain(it.value), `Copy ${plain(it.key) || "value"}`)]) : null,
@@ -484,109 +501,150 @@ function tableBlock(env: Env, d: Rec, path: string): UiNode {
         : `${Math.max(8, Math.round((weights[i] / total) * 1000) / 10)}%`,
   )
 
-  const sortable = rows.length > 1
-  const headerRow = ui.row({ w: wide ? undefined : "full", fill: "surface-2", align: "stretch", gap: 0 },
-    Array.from({ length: n }, (_, i) => {
-      const active = sort !== null && sort.col === i
-      const nextDir: "asc" | "desc" = active && sort.dir === "asc" ? "desc" : "asc"
-      const titleText = plain(cols[i] || `Column ${i + 1}`)
-      return ui.row(
-        {
-          key: `th${i}`,
-          w: colWidths[i],
-          minW: wide ? undefined : 0,
-          px: 10,
-          py: 7,
-          gap: 4,
-          align: "center",
-          justify: numeric[i] ? "end" : "start",
-          cursor: sortable ? "pointer" : undefined,
-          hover: sortable ? "surface-hover" : undefined,
-          role: sortable ? "button" : undefined,
-          label: sortable ? `Sort by ${titleText}` : undefined,
-          onPress: sortable ? handler(env, () => setS(env, path, "sort", { col: i, dir: nextDir })) : undefined,
-        },
-        [
-          ui.text(titleText, {
-            size: 11.5,
-            weight: "semibold",
-            color: active ? "text-strong" : "text-weak",
-            shrink: true,
-            wrap: true,
-          }),
-          active ? ui.text(sort.dir === "asc" ? "↑" : "↓", { size: 10.5, color: "accent", weight: "semibold" }) : null,
-        ],
-      )
-    }),
-  )
-
-  const striped = shown.length > 4
-  const bodyRows: Child[] = shown.map((row, ri) =>
-    ui.col({ key: row.id, w: wide ? undefined : "full", gap: 0 }, [
-      ui.box({ w: "full", h: 1, fill: "border-weak" }),
-      ui.row(
-        {
-          w: wide ? undefined : "full",
-          align: "start",
-          gap: 0,
-          fill: striped && ri % 2 === 1 ? "surface-2" : undefined,
-        },
-        Array.from({ length: n }, (_, ci) => {
-          const cellRaw = row.raw[ci] || ""
-          const content: Child = !cellRaw
-            ? ui.text("—", WEAKER)
-            : numeric[ci]
-              ? ui.text(row.plain[ci], {
-                  size: 12.5,
-                  color: "text-base",
-                  tabular: true,
-                  wrap: true,
-                  selectable: true,
-                })
-              : rich(cellRaw, 12.5, "text-base")
-          return ui.row(
-            {
-              key: `c${ci}`,
-              w: colWidths[ci],
-              minW: wide ? undefined : 0,
-              px: 10,
-              py: 7,
-              justify: numeric[ci] ? "end" : "start",
-            },
-            [content],
-          )
-        }),
-      ),
-    ]),
-  )
-
-  const tableFrame = ui.col(
-    {
-      w: "full",
-      radius: 8,
-      border: "border-weak",
-      clip: true,
-      gap: 0,
-      scrollX: wide,
-      maxH: expanded && shown.length > 20 ? 520 : undefined,
-      scrollY: expanded && shown.length > 20,
-    },
-    [headerRow, ...bodyRows],
-  )
-
   const clean = (c: string): string => plain(c).replace(/[\t\n]+/g, " ")
-  const tsv = [cols].concat(rows).filter((r) => r.length).map((r) => r.map(clean).join("\t")).join("\n")
+  const tsv = (): string => [cols].concat(rows).filter((r) => r.length).map((r) => r.map(clean).join("\t")).join("\n")
   const mdCell = (c: string): string => clean(c).replace(/\|/g, "\\|")
-  const md = [
+  const md = (): string => [
     `| ${Array.from({ length: n }, (_, i) => mdCell(cols[i] || "")).join(" | ")} |`,
     `| ${Array.from({ length: n }, (_, i) => (numeric[i] ? "---:" : "---")).join(" | ")} |`,
     ...rows.map((r) => `| ${Array.from({ length: n }, (_, i) => mdCell(r[i] || "")).join(" | ")} |`),
   ].join("\n")
+  const count = filter.q
+    ? ui.text(`${records.length} of ${rows.length}`, { size: 11, color: "text-weaker", tabular: true, noWrap: true })
+    : rows.length > TABLE_PREVIEW_ROWS ? ui.text(`${rows.length} rows`, { size: 11, color: "text-weaker", tabular: true, noWrap: true }) : null
+
+  if (env.narrow) {
+    const menuKey = `${env.key}|${path}|table-menu`
+    const openMenu = async (): Promise<void> => {
+      const picked = await env.host.menu(menuKey, "Table options", [
+        ...(rows.length > 1 ? [{ id: "filter", title: searchOpen ? "Hide filter" : "Filter rows", icon: "magnifying-glass" as const }] : []),
+        ...(rows.length > 1 ? [{
+          id: "sort", title: "Sort by", icon: "sliders" as const,
+          children: Array.from({ length: n }, (_, i): MenuEntry => ({
+            id: `sort:${i}`, title: plain(cols[i] || `Column ${i + 1}`), checked: sort?.col === i,
+            detail: sort?.col === i ? (sort.dir === "asc" ? "A to Z" : "Z to A") : undefined,
+          })),
+        }] : []),
+        { kind: "separator" },
+        { id: "tsv", title: "Copy for a spreadsheet", icon: "copy" },
+        { id: "md", title: "Copy as Markdown", icon: "copy" },
+      ])
+      if (picked === "filter") setS(env, path, "searchOpen", !searchOpen)
+      else if (picked === "tsv") env.host.copy(tsv())
+      else if (picked === "md") env.host.copy(md())
+      else if (picked?.startsWith("sort:")) {
+        const col = Number(picked.slice(5))
+        setS(env, path, "sort", { col, dir: sort?.col === col && sort.dir === "asc" ? "desc" : "asc" })
+      }
+    }
+    // A small table still fits as one; anything wider reads better a row at a time
+    const fits = n <= 3 && total <= 40
+    return titled(heading, [
+      count,
+      ui.iconButton({ key: menuKey, icon: "outline-dots", variant: "ghost", label: "Table options", onPress: handler(env, () => void openMenu()) }),
+    ], [
+      filter.node,
+      !records.length
+        ? ui.text(`No rows match "${filter.q}"`, WEAK, { wrap: true, py: 6 })
+        : fits ? tableFrame() : rowCards(shown.map((r) => r.raw), cols, numeric),
+      long ? moreButton(env, path, expanded, records.length, "rows") : null,
+    ], { pad: 14, gap: 6 })
+  }
+
+  const sortable = rows.length > 1
+  function tableFrame(): UiNode {
+    const headerRow = ui.row({ w: wide ? undefined : "full", fill: "surface-2", align: "stretch", gap: 0 },
+      Array.from({ length: n }, (_, i) => {
+        const active = sort !== null && sort.col === i
+        const nextDir: "asc" | "desc" = active && sort.dir === "asc" ? "desc" : "asc"
+        const titleText = plain(cols[i] || `Column ${i + 1}`)
+        return ui.row(
+          {
+            key: `th${i}`,
+            w: colWidths[i],
+            minW: wide ? undefined : 0,
+            px: 10,
+            py: 7,
+            gap: 4,
+            align: "center",
+            justify: numeric[i] ? "end" : "start",
+            cursor: sortable ? "pointer" : undefined,
+            hover: sortable ? "surface-hover" : undefined,
+            role: sortable ? "button" : undefined,
+            label: sortable ? `Sort by ${titleText}` : undefined,
+            onPress: sortable ? handler(env, () => setS(env, path, "sort", { col: i, dir: nextDir })) : undefined,
+          },
+          [
+            ui.text(titleText, {
+              size: 11.5,
+              weight: "semibold",
+              color: active ? "text-strong" : "text-weak",
+              shrink: true,
+              wrap: true,
+            }),
+            active ? ui.text(sort.dir === "asc" ? "↑" : "↓", { size: 10.5, color: "accent", weight: "semibold" }) : null,
+          ],
+        )
+      }),
+    )
+
+    const striped = shown.length > 4
+    const bodyRows: Child[] = shown.map((row, ri) =>
+      ui.col({ key: row.id, w: wide ? undefined : "full", gap: 0 }, [
+        ui.box({ w: "full", h: 1, fill: "border-weak" }),
+        ui.row(
+          {
+            w: wide ? undefined : "full",
+            align: "start",
+            gap: 0,
+            fill: striped && ri % 2 === 1 ? "surface-2" : undefined,
+          },
+          Array.from({ length: n }, (_, ci) => {
+            const cellRaw = row.raw[ci] || ""
+            const content: Child = !cellRaw
+              ? ui.text("—", WEAKER)
+              : numeric[ci]
+                ? ui.text(row.plain[ci], {
+                    size: 12.5,
+                    color: "text-base",
+                    tabular: true,
+                    wrap: true,
+                    selectable: true,
+                  })
+                : rich(cellRaw, 12.5, "text-base")
+            return ui.row(
+              {
+                key: `c${ci}`,
+                w: colWidths[ci],
+                minW: wide ? undefined : 0,
+                px: 10,
+                py: 7,
+                justify: numeric[ci] ? "end" : "start",
+              },
+              [content],
+            )
+          }),
+        ),
+      ]),
+    )
+
+    return ui.col(
+      {
+        w: "full",
+        radius: 8,
+        border: "border-weak",
+        clip: true,
+        gap: 0,
+        scrollX: wide,
+        maxH: expanded && shown.length > 20 ? 520 : undefined,
+        scrollY: expanded && shown.length > 20,
+      },
+      [headerRow, ...bodyRows],
+    )
+  }
 
   return titled(heading, [
-    filter.q
-      ? ui.text(`${records.length} of ${rows.length}`, { size: 11, color: "text-weaker", tabular: true })
-      : rows.length > TABLE_PREVIEW_ROWS ? ui.text(`${rows.length} rows`, { size: 11, color: "text-weaker", tabular: true }) : null,
+    count,
     rows.length > 1 && rows.length <= 6
       ? actionButton({
           text: "Filter",
@@ -597,13 +655,53 @@ function tableBlock(env: Env, d: Rec, path: string): UiNode {
           onPress: handler(env, () => setS(env, path, "searchOpen", !searchOpen)),
         })
       : null,
-    actionButton({ text: "TSV", tone: "ghost", small: true, icon: "copy", help: "Copy as tab-separated values", onPress: handler(env, () => env.host.copy(tsv)) }),
-    actionButton({ text: "Markdown", tone: "ghost", small: true, icon: "copy", help: "Copy as a Markdown table", onPress: handler(env, () => env.host.copy(md)) }),
+    actionButton({ text: "TSV", tone: "ghost", small: true, icon: "copy", help: "Copy as tab-separated values", onPress: handler(env, () => env.host.copy(tsv())) }),
+    actionButton({ text: "Markdown", tone: "ghost", small: true, icon: "copy", help: "Copy as a Markdown table", onPress: handler(env, () => env.host.copy(md())) }),
   ], [
     filter.node,
-    records.length ? tableFrame : ui.text(`No rows match "${filter.q}"`, WEAK, { wrap: true, py: 6 }),
+    records.length ? tableFrame() : ui.text(`No rows match "${filter.q}"`, WEAK, { wrap: true, py: 6 }),
     long ? moreButton(env, path, expanded, records.length, "rows") : null,
   ], { pad: 12, gap: 8 })
+}
+
+/** A table for a narrow window: each row under its first cell, its other cells labelled by column. */
+function rowCards(rows: readonly (readonly string[])[], cols: readonly string[], numeric: readonly boolean[]): UiNode {
+  const short = cols.map((_, i) => numeric[i] || rows.every((r) => plain(r[i] || "").length <= 16))
+  const pair = cols.length === 2
+  const labelled = (r: readonly string[], i: number): UiNode => ui.col({ key: `f${i}`, gap: 1, minW: 0, w: short[i] ? undefined : "full" }, [
+    ui.text(plain(cols[i] || `Column ${i + 1}`), { size: 11.5, color: "text-weaker" }, WRAP),
+    numeric[i]
+      ? ui.text(plain(r[i]), { size: 13, color: "text-base", tabular: true, selectable: true })
+      : short[i]
+        ? ui.text(plain(r[i]), { size: 13, color: "text-base", selectable: true })
+        : rich(r[i], 13),
+  ])
+  return ui.col({ w: "full", gap: 0 }, rows.map((r, ri) => {
+    const fields: Child[] = []
+    let run: Child[] = []
+    const flush = (): void => {
+      if (run.length) fields.push(ui.row({ w: "full", gap: 20, wrap: true }, run))
+      run = []
+    }
+    for (let i = 1; i < cols.length; i++) {
+      if (!r[i]) continue
+      // With two columns the second reads as the first one's text and needs no label
+      if (pair) fields.push(rich(r[i], 13))
+      else if (short[i]) run.push(labelled(r, i))
+      else {
+        flush()
+        fields.push(labelled(r, i))
+      }
+    }
+    flush()
+    return ui.col({ key: `row${ri}`, w: "full", gap: 0 }, [
+      ri > 0 ? ui.box({ w: "full", h: 1, fill: "border-weak" }) : null,
+      ui.col({ w: "full", gap: pair ? 3 : 8, py: 11 }, [
+        ui.text(plain(r[0] || "—"), { size: 13.5, weight: "semibold", color: "text-strong", selectable: true }, WRAP),
+        ...fields,
+      ]),
+    ])
+  }))
 }
 
 function metricTile(d: Rec, framed: boolean): UiNode {
@@ -625,10 +723,10 @@ function metricTile(d: Rec, framed: boolean): UiNode {
   return framed ? ui.col(CARD, { gap: 4, pad: 12 }, kids) : ui.col({ grow: 1, shrink: true, gap: 4, pad: 12, radius: 10, fill: "surface-1", border: "border-weak" }, kids)
 }
 
-function statGroupBlock(d: Rec): UiNode | null {
+function statGroupBlock(env: Env, d: Rec): UiNode | null {
   const stats = arr(d.stats !== undefined ? d.stats : d.items).map(rec)
   if (!stats.length) return null
-  const cols = Math.min(stats.length, 4)
+  const cols = Math.min(stats.length, env.narrow ? 2 : 4)
   const rows: Child[] = []
   for (let i = 0; i < stats.length; i += cols) {
     const cells: Child[] = stats.slice(i, i + cols).map((s) => metricTile(s, false))

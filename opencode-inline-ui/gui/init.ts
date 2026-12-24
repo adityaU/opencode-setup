@@ -15,6 +15,7 @@ const LANGUAGES = ["ui", "opman-ui", "a2ui"]
 const MAX_STATES = 400
 const MAX_PARSED = 200
 const MAX_DIFFS = 40
+const MAX_ANSWERS = 300
 const SPARE_EDITORS = 48
 /** Embedded web views (PDFs) kept at once; the least recently drawn closes first. */
 const MAX_EMBEDS = 6
@@ -93,72 +94,98 @@ export default plugin.defineWindow((ctx) => {
   // they can't ask the theme. This invisible node hands them its colors through the accessibility tree.
   // Web only: Desktop has no such page.
   const web = ctx.GetService("App").Platform === "web"
-  // Phone speed settings, for the same page script: it reads them from the node beside the colors.
   const Store = ctx.GetService("Store")
+  const Layout = ctx.GetService("Layout")
+  const Menu = ctx.GetService("Menu")
+  const isNarrow = (): boolean => {
+    try {
+      return web && Layout.Narrow()
+    } catch {
+      return false
+    }
+  }
+
+  // ── Phone settings, for the same page script: it reads them from the node beside the colors ──
   const fpsPref = Store.Value<boolean>("phoneFpsMeter", false)
   const hidePref = Store.Value<string>("phoneComposerHide", "settle")
   const densityPref = Store.Value<string>("phoneDensity", "2")
-  const phoneV = () => `${fpsPref.Version()}.${hidePref.Version()}.${densityPref.Version()}`
-  for (const pref of [fpsPref, hidePref, densityPref]) pref.Changed.Connect(() => changed.Fire())
-  if (web) {
-    const phoneSetting = (
-      id: string,
-      title: string,
-      description: string,
-      pref: StoreValue<string>,
-      items: { id: string; label: string }[],
-    ): void => {
-      ctx.AddSetting({
-        id,
-        title,
-        description,
-        render(view) {
-          const value = items.some((it) => it.id === pref.Get()) ? pref.Get() : items[0].id
-          return view.Memo(id, `${value}:${pref.Version()}`, () =>
-            ui.segmented({ value, items, onChange: view.Handler((ev) => pref.Set(String(ev.value))) }),
-          )
-        },
-      })
-    }
-    phoneSetting(
-      "phone-composer-hide",
-      "Phone: hide the composer",
-      "On phones in Web, scrolling back hides the composer to show more of the conversation. Each hide or return resizes the app, which costs a frame. When scrolling stops waits for the scroll to end so that frame never lands mid-scroll.",
-      hidePref,
-      [
-        { id: "settle", label: "When scrolling stops" },
-        { id: "scroll", label: "While scrolling" },
-        { id: "off", label: "Never" },
-      ],
-    )
-    phoneSetting(
-      "phone-density",
-      "Phone: render resolution",
-      "On phones in Web with very sharp screens, Faster draws at 2x instead of the screen's full density: about 40% fewer pixels each frame, with slightly softer text.",
-      densityPref,
-      [
-        { id: "2", label: "Faster (2x)" },
-        { id: "native", label: "Sharpest" },
-      ],
-    )
-    ctx.AddSetting({
-      id: "phone-fps",
-      title: "Phone: FPS meter",
-      description: "On phones in Web, shows frames per second, slow frames (over 16.7 ms) and stutters (over 50 ms) in the corner.",
-      render(view) {
-        return view.Memo("phone-fps", `${fpsPref.Get()}:${fpsPref.Version()}`, () =>
-          ui.switch({ checked: fpsPref.Get(), label: "FPS meter", onChange: view.Handler((ev) => fpsPref.Set(Boolean(ev.checked))) }),
-        )
-      },
-    })
+  const gesturesPref = Store.Value<boolean>("phoneGestures", true)
+  const notifyPref = Store.Value<boolean>("phoneNotify", false)
+  const phonePrefs = [fpsPref, hidePref, densityPref, gesturesPref, notifyPref]
+  const phoneV = () => phonePrefs.map((p) => p.Version()).join(".")
+
+  // Turning notifications on needs the server's leave: its proxy hands the page a token
+  const proxyAccess = webProxy(ctx)
+  let push: { readonly url: string; readonly token: string } | null = null
+  let pushV = 0
+  function loadPush(): void {
+    if (!proxyAccess || !notifyPref.Get()) return
+    void proxyAccess().then((access) => {
+      push = access
+      pushV++
+      changed.Fire()
+    }).catch((err: unknown) => console.warn("[inline-ui] no access for notifications", String(err)))
   }
+  for (const pref of phonePrefs) pref.Changed.Connect(() => changed.Fire())
+  notifyPref.Changed.Connect(loadPush)
+  if (web) loadPush()
+
+  interface SettingRow {
+    readonly id: string
+    readonly title: string
+    readonly description: string
+    readonly value: string | boolean
+    readonly items?: readonly { readonly id: string; readonly label: string }[]
+  }
+  const HIDE_ITEMS = [{ id: "settle", label: "After scrolling" }, { id: "scroll", label: "While scrolling" }, { id: "off", label: "Never" }]
+  const DENSITY_ITEMS = [{ id: "2", label: "Faster" }, { id: "native", label: "Sharpest" }]
+  const phoneSettings = (): SettingRow[] => !web ? [] : [
+    { id: "phone-notify", title: "Notifications", value: notifyPref.Get(), description: "When a turn finishes, or needs an answer or a permission. The text is encrypted for this phone and carried by your browser's push service." },
+    { id: "phone-gestures", title: "Swipe and pull gestures", value: gesturesPref.Get(), description: "Swipe sideways to switch between Session and Changes. Pull the title bar down to reload." },
+    { id: "phone-composer-hide", title: "Hide the message box", value: hidePref.Get(), items: HIDE_ITEMS, description: "Scrolling back makes room for the conversation. Waiting until the scroll ends keeps it smooth." },
+    { id: "phone-density", title: "Drawing resolution", value: densityPref.Get(), items: DENSITY_ITEMS, description: "Faster draws about 40% fewer pixels on very sharp screens, with slightly softer text." },
+    { id: "phone-fps", title: "FPS meter", value: fpsPref.Get(), description: "Frames per second and missed frames, in the top corner." },
+  ]
+  function setPhone(id: string, value: string | boolean): void {
+    if (id === "phone-notify") notifyPref.Set(value === true)
+    else if (id === "phone-gestures") gesturesPref.Set(value === true)
+    else if (id === "phone-fps") fpsPref.Set(value === true)
+    else if (id === "phone-composer-hide") hidePref.Set(String(value))
+    else if (id === "phone-density") densityPref.Set(String(value))
+  }
+
+  // Tool Output UI shows these on its own settings page, with everything else these plugins add.
+  // Without it they are rows of this plugin.
+  const Contracts = ctx.GetService("Contracts")
+  Contracts.Provide("opencode-inline-ui.settings", { rows: phoneSettings, set: setPhone })
+  const hub = Contracts.Use<{ readonly page: string }>("opencode-tool-ui.settings-page")
+  let ownRows: Contribution[] = []
+  function placeSettings(): void {
+    const own = web && hub.State() !== "active"
+    if (own === ownRows.length > 0) return
+    for (const row of ownRows) row.Withdraw()
+    ownRows = own ? phoneSettings().map((row) => ctx.AddSetting({
+      id: row.id,
+      title: `Phone: ${row.title}`,
+      description: row.description,
+      render(view) {
+        const now = phoneSettings().find((r) => r.id === row.id) ?? row
+        return view.Memo(row.id, `${String(now.value)}:${phoneV()}`, () => now.items
+          ? ui.segmented({ value: String(now.value), items: [...now.items], onChange: view.Handler((ev) => setPhone(row.id, String(ev.value))) })
+          : ui.switch({ checked: now.value === true, label: row.title, onChange: view.Handler((ev) => setPhone(row.id, ev.checked === true)) }))
+      },
+    })) : []
+  }
+  hub.Changed.Connect(placeSettings)
+  // The other plugin may still be starting: rows that go again a moment later would flash
+  task.delay(3, placeSettings)
 
   if (web) ctx.AddSlot({
     id: "theme-bridge",
     at: "window.overlay",
     render(view) {
       changed.Version()
-      return view.Memo("theme-bridge", `${themeV}:${view.dark ? 1 : 0}:${phoneV()}`, () => {
+      return view.Memo("theme-bridge", `${themeV}:${view.dark ? 1 : 0}:${phoneV()}:${pushV}`, () => {
         const colors = {
           bg: Theme.Resolve("bg-weak"),
           fg: Theme.Resolve("text-chrome"),
@@ -170,7 +197,14 @@ export default plugin.defineWindow((ctx) => {
           surface: Theme.Resolve("surface-1"),
           raised: Theme.Resolve("surface-2"),
         }
-        const phone = { fps: fpsPref.Get() === true, hide: hidePref.Get(), dpr: densityPref.Get() }
+        const phone = {
+          fps: fpsPref.Get() === true,
+          hide: hidePref.Get(),
+          dpr: densityPref.Get(),
+          gestures: gesturesPref.Get() === true,
+          notify: notifyPref.Get() === true,
+          push: notifyPref.Get() === true ? push : null,
+        }
         return ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1 }, [
           ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1, role: "img", label: `inline-ui-theme ${JSON.stringify(colors)}` }),
           ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1, role: "img", label: `inline-ui-phone ${JSON.stringify(phone)}` }),
@@ -444,9 +478,22 @@ export default plugin.defineWindow((ctx) => {
     changed.Fire()
   })
 
+  // What was answered where, by code block and widget, so a reply's buttons stay settled after a reload
+  const answers = Store.Value<Record<string, string>>("answers", {})
+  answers.Changed.Connect(() => changed.Fire())
+
   function makeHost(send: (label: string, payload: unknown) => void): Host {
     return {
       send,
+      answer: (key) => answers.Get()[key],
+      setAnswer(key, value) {
+        const rest = Object.entries(answers.Get()).filter(([k]) => k !== key)
+        const next = value === undefined ? rest : [...rest, [key, value.slice(0, 600)] as [string, string]]
+        answers.Set(Object.fromEntries(next.slice(-MAX_ANSWERS)))
+      },
+      async menu(anchorKey, label, items) {
+        return Menu.OpenAsync({ anchorKey, label, items, align: "end", minWidth: 210 })
+      },
       bump(st) {
         st.v++
         changed.Fire()
@@ -543,7 +590,7 @@ export default plugin.defineWindow((ctx) => {
         const st = state(key)
         return view.Memo("ocui-stream", `${hash}:${st.v}`, () => {
           try {
-            return renderStreaming({ view, host, st, key }, shape)
+            return renderStreaming({ view, host, st, key, narrow: isNarrow() }, shape)
           } catch (err) {
             return errorRow("ui", err)
           }
@@ -553,9 +600,10 @@ export default plugin.defineWindow((ctx) => {
       if (p.kind !== "ok") return errorRow("Widget", "Incomplete or invalid widget JSON")
       const payload = p.payload
       const st = state(key)
-      const node = view.Memo("ocui", `${hash}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`, () => {
+      const narrow = isNarrow()
+      const node = view.Memo("ocui", `${hash}:${narrow ? 1 : 0}:${answers.Version()}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`, () => {
         st.images = []
-        const env: Env = { view, host, st, key }
+        const env: Env = { view, host, st, key, narrow }
         try {
           return renderPayload(env, payload)
         } catch (err) {
@@ -577,7 +625,7 @@ export default plugin.defineWindow((ctx) => {
       const st = state("demo:gallery")
       const node = view.Memo("gallery", `${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion("demo:gallery")}`, () => {
         st.images = []
-        const env: Env = { view, host: demoHost, st, key: "demo:gallery" }
+        const env: Env = { view, host: demoHost, st, key: "demo:gallery", narrow: isNarrow() }
         let body: UiNode
         try {
           body = renderPayload(env, DEMO_PAYLOAD)

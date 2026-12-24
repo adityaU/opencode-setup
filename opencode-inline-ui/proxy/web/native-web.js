@@ -16,6 +16,9 @@
 // - A framed + button sits over the composer's own + and offers attach, commands, context and shell.
 // - Speed settings from the Inline UI plugin: the app draws at most 2x the CSS pixels, the composer
 //   hides only once scrolling stops (each hide resizes the canvas), and an FPS meter.
+// - A sideways swipe over the conversation switches between Session and Changes, and pulling the
+//   title bar down reloads the page.
+// - With notifications on (Inline UI's settings), it subscribes this browser to the proxy's Web Push.
 //
 // Colors come from the OpenCode theme: the Inline UI GUI plugin resolves them and leaves them in
 // the accessibility tree (its `theme-bridge` slot), since page elements can't ask the app. Until
@@ -26,7 +29,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 13
+  const VERSION = 14
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -52,13 +55,14 @@
   // Chosen in the Inline UI plugin's settings, which publishes them in the accessibility tree; kept
   // here too, since the resolution must be known before the app boots.
   const PERF_KEY = "inline-ui:phone-perf"
-  const PERF_DEFAULTS = { fps: false, hide: "settle", dpr: "2" }
+  const PERF_DEFAULTS = { fps: false, hide: "settle", dpr: "2", gestures: true }
   function normalizePerf(raw) {
     const p = raw && typeof raw === "object" ? raw : {}
     return {
       fps: p.fps === true,
       hide: p.hide === "scroll" || p.hide === "off" ? p.hide : "settle",
       dpr: p.dpr === "native" ? "native" : "2",
+      gestures: p.gestures !== false,
     }
   }
   let perf = PERF_DEFAULTS
@@ -173,7 +177,8 @@ html.ocx-nav canvas {
   height: calc(100% + var(--ocx-shift) - var(--ocx-bar) + var(--ocx-hide) - var(--ocx-nudge, 0px)) !important;
 }
 html.ocx-nav .ocx-a11y-root { transform: translateY(calc(-1 * var(--ocx-shift))); }
-.ocx-title, .ocx-tabbar, .ocx-jump, .ocx-plus, .ocx-menu { display: none; }
+.ocx-title, .ocx-tabbar, .ocx-jump, .ocx-plus, .ocx-menu, .ocx-pull { display: none; }
+html.ocx-nav .ocx-pull { display: grid; }
 html.ocx-nav .ocx-title,
 html.ocx-nav:not(.ocx-keyboard) .ocx-tabbar { display: flex; }
 html.ocx-nav.ocx-plus-on:not(.ocx-hidden):not(.ocx-popup) .ocx-plus { display: flex; }
@@ -253,14 +258,26 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
   font: 500 15px/1 ${FONT}; text-align: left; -webkit-tap-highlight-color: transparent;
 }
 .ocx-menu button span:first-child { width: 20px; text-align: center; color: var(--ocx-muted); }
+/* Slides out from under the title bar as it is pulled down */
+.ocx-pull {
+  position: fixed; left: 50%; top: calc(var(--ocx-title-h) - 44px); z-index: 2147482999;
+  width: 40px; height: 40px; margin-left: -20px; border-radius: 20px; place-items: center; pointer-events: none;
+  background: var(--ocx-raised); color: var(--ocx-muted); border: 1px solid var(--ocx-line); box-sizing: border-box;
+  opacity: 0;
+}
+.ocx-pull.ocx-back { transition: transform 220ms var(--ocx-ease), opacity 220ms ease; }
+.ocx-pull.ocx-ready { color: var(--ocx-accent); }
+.ocx-pull.ocx-going svg { animation: ocx-spin 800ms linear infinite; }
+@keyframes ocx-spin { to { transform: rotate(360deg); } }
 .ocx-fps {
-  position: fixed; left: 8px; bottom: calc(var(--ocx-bar, 0px) + 8px); z-index: 2147483002;
+  position: fixed; right: 8px; top: calc(var(--ocx-title-h, 0px) + 6px); z-index: 2147483002; text-align: right;
   padding: 4px 7px; border-radius: 7px; pointer-events: none; white-space: pre;
   background: #000000b3; color: #fff; font: 500 10.5px/1.35 ui-monospace, Menlo, monospace;
   font-variant-numeric: tabular-nums;
 }
 @media (prefers-reduced-motion: reduce) {
-  html.ocx-nav, .ocx-jump, .ocx-menu, .ocx-tab, .ocx-tab svg, .ocx-tabbar, .ocx-plus span, .ocx-menu button { transition: none !important; }
+  .ocx-pull.ocx-going svg { animation: none; }
+  .ocx-pull.ocx-back, html.ocx-nav, .ocx-jump, .ocx-menu, .ocx-tab, .ocx-tab svg, .ocx-tabbar, .ocx-plus span, .ocx-menu button { transition: none !important; }
 }
 `
 
@@ -355,7 +372,11 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     menu.setAttribute("role", "menu")
     menu.setAttribute("aria-label", "Add to message")
 
-    document.body.append(title, bar, jump, plus, menu)
+    const pull = own("div", "ocx-pull")
+    pull.setAttribute("aria-hidden", "true")
+    pull.append(svgIcon({ stroke: "M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7" }, 20))
+
+    document.body.append(title, bar, jump, plus, menu, pull)
 
     // ── FPS meter ──
     // Frames the page gets per second, and the ones that ran long: over 16.7 ms misses even 60 Hz,
@@ -414,7 +435,9 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       if (node.getAttribute("aria-hidden") !== "true") node.setAttribute("aria-hidden", "true")
       let next
       try {
-        next = normalizePerf(JSON.parse(raw))
+        const published = JSON.parse(raw)
+        next = normalizePerf(published)
+        void syncPush(published?.notify === true, published?.push ?? null)
       } catch {
         return
       }
@@ -433,6 +456,72 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       }
     }
     setMeter(perf.fps)
+
+    // ── Notifications ──
+    // Off leaves nothing behind: no service worker is registered until they are turned on.
+    const PUSH_SCOPE = "/_inline-ui/push/"
+    let pushWanted = false
+    let pushAsked = false
+
+    /** Asks the browser's leave, which needs a tap: now if one just happened, else on the next. */
+    async function pushAllowed() {
+      if (Notification.permission !== "default") return Notification.permission === "granted"
+      if (!navigator.userActivation?.isActive) {
+        if (pushAsked) return false
+        pushAsked = true
+        await new Promise((resolve) => document.addEventListener("pointerup", resolve, { capture: true, once: true }))
+        pushAsked = false
+        if (!pushWanted) return false
+      }
+      return (await Notification.requestPermission()) === "granted"
+    }
+
+    /** `access` is the server's proxy and a token for it, from the plugin. */
+    async function syncPush(on, access) {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return
+      pushWanted = on
+      const known = await navigator.serviceWorker.getRegistration(PUSH_SCOPE)
+      // The app's own worker covers "/", and answers for this folder while ours isn't there
+      const ours = known && new URL(known.scope).pathname === PUSH_SCOPE ? known : null
+      if (!on) {
+        const sub = await ours?.pushManager.getSubscription()
+        await sub?.unsubscribe()
+        await ours?.unregister()
+        return
+      }
+      if (!access || typeof access.url !== "string" || !(await pushAllowed())) return
+      const call = async (name, body) => {
+        const res = await fetch(`${access.url}/_inline-ui/push/${name}?t=${encodeURIComponent(access.token ?? "")}`, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) })
+        if (!res.ok) throw new Error(`push ${name}: ${res.status}`)
+        return res.json()
+      }
+      try {
+        const { key } = await call("key")
+        const bytes = Uint8Array.from(atob(key.replace(/-/g, "+").replace(/_/g, "/")), (ch) => ch.charCodeAt(0))
+        const registration = await navigator.serviceWorker.register(`${PUSH_SCOPE}sw.js`, { scope: PUSH_SCOPE })
+        if (!registration.active) {
+          const worker = registration.installing ?? registration.waiting
+          await new Promise((resolve) => worker?.addEventListener("statechange", () => worker.state === "activated" && resolve()))
+        }
+        let sub = await registration.pushManager.getSubscription()
+        const used = sub?.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null
+        // Made for another server's key: that one couldn't send to it any more
+        if (sub && !(used?.length === bytes.length && used.every((b, i) => b === bytes[i]))) {
+          await sub.unsubscribe()
+          sub = null
+        }
+        sub ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes })
+        await call("subscribe", sub.toJSON())
+      } catch (err) {
+        console.warn("[ocx] notifications are off:", err)
+      }
+    }
+    // A tapped notification brings this page forward and names its session
+    navigator.serviceWorker?.addEventListener("message", (ev) => {
+      const id = ev.data?.type === "ocx-open-session" ? ev.data.session : null
+      if (typeof id !== "string" || !/^ses_[A-Za-z0-9]+$/.test(id)) return
+      if (new URLSearchParams(location.search).get("session") !== id) location.assign(`/?session=${id}`)
+    })
 
     // ── The app's own elements, found again every pass: it replaces them freely ──
     const canvas = () => document.querySelector("canvas")
@@ -501,12 +590,59 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     }, 3000)
 
     // A tap on the copy goes to the app at the same spot of its (now off-screen) title row
+    // ── Pull the title bar down to reload ──
+    const PULL_START = 12
+    const PULL_RELOAD = 72
+    let pullFrom = null
+    let pulling = false
+    function drawPull(dy, back) {
+      const y = Math.max(0, Math.min(96, dy * 0.75))
+      pull.classList.toggle("ocx-back", back)
+      pull.classList.toggle("ocx-ready", dy >= PULL_RELOAD)
+      pull.style.transform = `translateY(${y}px) rotate(${Math.round(y * 2.5)}deg)`
+      pull.style.opacity = String(Math.min(1, y / 40))
+    }
+    /** True while the pointer is pulling, so the app doesn't see it. */
+    function pullMove(ev) {
+      if (ev.type === "pointerdown") {
+        pullFrom = perf.gestures && !root.classList.contains("ocx-popup") ? { x: ev.clientX, y: ev.clientY } : null
+        pulling = false
+        return false
+      }
+      if (!pullFrom) return false
+      const dy = ev.clientY - pullFrom.y
+      if (ev.type === "pointermove") {
+        if (!pulling && (dy < PULL_START || dy < Math.abs(ev.clientX - pullFrom.x) * 1.5)) return false
+        if (!pulling) {
+          pulling = true
+          // The app has the press already: it ends there without a tap
+          sendToApp(ev, "pointercancel")
+        }
+        drawPull(dy, false)
+        return true
+      }
+      pullFrom = null
+      if (!pulling) return false
+      pulling = false
+      if (ev.type === "pointerup" && dy >= PULL_RELOAD) {
+        drawPull(PULL_RELOAD, true)
+        pull.classList.add("ocx-going")
+        location.reload()
+      } else drawPull(0, true)
+      return true
+    }
+
     const forward = (ev) => {
-      const c = canvas()
-      if (!c || !mirror) return
+      if (ev.type === "pointerdown") title.setPointerCapture?.(ev.pointerId)
+      if (pullMove(ev)) return
+      if (!canvas() || !mirror) return
       ev.preventDefault()
-      c.dispatchEvent(
-        new PointerEvent(ev.type, {
+      sendToApp(ev, ev.type)
+      burstFrames()
+    }
+    function sendToApp(ev, type) {
+      canvas()?.dispatchEvent(
+        new PointerEvent(type, {
           bubbles: true,
           cancelable: true,
           clientX: ev.clientX,
@@ -519,7 +655,6 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
           buttons: ev.buttons,
         }),
       )
-      burstFrames()
     }
     for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) title.addEventListener(type, forward)
     title.addEventListener("click", () => {
@@ -563,6 +698,71 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       )
     }
 
+    // ── Swipe between Session and Changes ──
+    // The canvas follows the finger a little, and the tab changes on release. Left to the app: drags
+    // from the screen's edge (the phone's own back gesture), and ones that start on something that
+    // scrolls sideways itself.
+    const SWIPE_LOCK = 14
+    const SWIPE_EDGE = 28
+    let swipe = null
+    const SIDEWAYS = '[role="slider"], [role="tablist"], pre, code, table, [role="table"], [role="grid"], input, textarea'
+    function overSideways(x, y) {
+      for (const el of document.querySelectorAll(SIDEWAYS)) {
+        if (el.closest("[data-ocx]")) continue
+        const box = el.getBoundingClientRect()
+        if (box.height > 28 && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) return true
+      }
+      return false
+    }
+    function endSwipe(commit) {
+      const c = canvas()
+      const s = swipe
+      swipe = null
+      if (!s?.locked || !c) return
+      const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      const from = c.style.transform
+      c.style.transform = ""
+      if (commit) nativeTabs()?.tabs[s.to]?.click()
+      if (!calm) {
+        const start = commit ? `translateX(${s.to > s.at ? 36 : -36}px)` : from
+        c.animate([{ transform: start, opacity: commit ? 0.6 : 1 }, { transform: "none", opacity: 1 }], { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" })
+      }
+    }
+    window.addEventListener("pointerdown", (ev) => {
+      endSwipe(false)
+      if (!perf.gestures || !ev.isPrimary || ev.pointerType !== "touch" || ev.target !== canvas()) return
+      if (!root.classList.contains("ocx-nav") || root.classList.contains("ocx-popup") || root.classList.contains("ocx-keyboard")) return
+      if (ev.clientX < SWIPE_EDGE || ev.clientX > window.innerWidth - SWIPE_EDGE) return
+      const composerTop = document.getElementById("composer")?.getBoundingClientRect().top ?? window.innerHeight
+      if (!shownHidden && ev.clientY >= composerTop) return
+      const at = nativeTabs()?.tabs.findIndex((t) => t.getAttribute("aria-selected") === "true") ?? -1
+      if (at !== 0 && at !== 1) return
+      swipe = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, t: ev.timeStamp, at, to: 1 - at, locked: false }
+    }, { capture: true, passive: true })
+    window.addEventListener("pointermove", (ev) => {
+      if (!swipe || ev.pointerId !== swipe.id) return
+      const dx = ev.clientX - swipe.x
+      const dy = ev.clientY - swipe.y
+      if (!swipe.locked) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_LOCK) return
+        const forwards = swipe.to > swipe.at ? dx < 0 : dx > 0
+        if (!forwards || Math.abs(dx) < Math.abs(dy) * 2 || overSideways(swipe.x, swipe.y)) {
+          swipe = null
+          return
+        }
+        swipe.locked = true
+      }
+      const c = canvas()
+      if (c) c.style.transform = `translateX(${Math.round(dx * 0.35)}px)`
+    }, { capture: true, passive: true })
+    window.addEventListener("pointerup", (ev) => {
+      if (!swipe || ev.pointerId !== swipe.id) return
+      const dx = Math.abs(ev.clientX - swipe.x)
+      const speed = dx / Math.max(1, ev.timeStamp - swipe.t)
+      endSwipe(dx > window.innerWidth * 0.3 || (dx > 48 && speed > 0.45))
+    }, { capture: true, passive: true })
+    window.addEventListener("pointercancel", () => endSwipe(false), { capture: true, passive: true })
+
     // ── Composer: hides while reading back, returns at the bottom or from the arrow ──
     /** Whether the reader has scrolled back far enough for the composer to go. */
     let hidden = false
@@ -572,6 +772,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     let lastMove = 0
     let settleTimer = 0
     let composerBlock = 0
+    let lastBlock = 0
     let lastIntent = 0
     let lastTimelineBottom = null
     let scrolledBack = 0
@@ -738,9 +939,9 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     function popupOpen() {
       const sel = '[role="dialog"], [role="menu"], [role="listbox"], [aria-modal="true"]'
       for (const el of document.querySelectorAll(sel)) if (!el.closest("[data-ocx]")) return true
-      // Tool UI's bottom sheet: plugin nodes can't take a dialog role, so it is a named region
+      // Tool UI's bottom sheets: plugin nodes can't take a dialog role, so each is a named region
       // (a `<section>` in the accessibility tree)
-      if (document.querySelector('section[aria-label="Tool details"]')) return true
+      if (document.querySelector('section[aria-label="Tool details"], section[aria-label="Jump to"]')) return true
       if (nativeTitle()?.getAttribute("aria-expanded") === "true") return true
       return Boolean(document.querySelector('#narrow-view-tabs [aria-expanded="true"]'))
     }
@@ -842,7 +1043,17 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       if (composer && timeline && cbox && !keyboard && perf.hide !== "off") {
         const comp = composer.getBoundingClientRect()
         const tl = timeline.getBoundingClientRect()
-        if (!shownHidden) composerBlock = Math.max(0, Math.round(cbox.bottom - comp.top))
+        // Tool UI's bar for the running turn sits right on the composer and goes with it. It comes and
+        // goes while the composer is hidden, so that is measured then too, once two passes agree: the
+        // app lays out a frame after the canvas resizes.
+        let top = comp.top
+        for (const el of document.querySelectorAll('[role="status"]')) {
+          const box = el.getBoundingClientRect()
+          if (box.height > 20 && box.height < 60 && box.top < comp.top && box.bottom > comp.top - 16) top = box.top
+        }
+        const block = Math.max(0, Math.round(cbox.bottom - top))
+        if (!shownHidden || block === lastBlock) composerBlock = block
+        lastBlock = block
         const fromBottom = tl.bottom - comp.top
         const moved = lastTimelineBottom === null ? 0 : tl.bottom - lastTimelineBottom
         if (moved !== 0) lastMove = performance.now()

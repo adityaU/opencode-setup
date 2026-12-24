@@ -87,6 +87,12 @@ function ensureAccess(fresh = false): Promise<ProxyAccess> {
   }
   return accessAsk
 }
+/** A proxy route's URL, once the proxy to use is known. */
+export async function proxyUrl(path: string, q: string): Promise<string> {
+  await ensureAccess()
+  return route(path, q)
+}
+
 /** A preview route's URL on the current proxy. */
 function route(path: string, q: string): string {
   return `${access.url}${path}?${q}${access.token ? `&t=${access.token}` : ""}`

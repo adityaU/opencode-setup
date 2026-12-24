@@ -6,10 +6,13 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { parseToolCardsNdjson } from "./ndjson"
-import { renderToolRow, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
+import { renderSheetHeader, renderToolDetails, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
+import { createSheetDrag, renderSheet } from "./sheet"
+import { installFeatures } from "./features"
+import { installSettings } from "./settings"
 import { createFilePreviews, webProxy } from "./previews"
 import type { ToolRecord } from "./classify"
-import { groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
+import { eventData, groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
 
 type InlineMode = "auto" | "always" | "off"
 type OpenTarget = "panel" | "neovim"
@@ -92,6 +95,8 @@ export default plugin.defineWindow((ctx) => {
   const showThoughtsPref = Store.Value<boolean>("showThoughts", true)
   const autoExpandShellPref = Store.Value<boolean>("autoExpandShell", false)
   const autoExpandEditPref = Store.Value<boolean>("autoExpandEdit", false)
+  const turnSummaryPref = Store.Value<boolean>("turnSummary", true)
+  const liveBarPref = Store.Value<boolean>("liveBar", true)
 
   const changed = ctx.CreateSignal()
 
@@ -169,6 +174,11 @@ export default plugin.defineWindow((ctx) => {
     const res = store.ingestEvent(evt)
     if (res.needsRefetch) scheduleDebouncedRefetch()
     if (!res.changed) return
+    if (evt.type.startsWith("session.tool.")) {
+      const data = eventData(evt)
+      const rec = typeof data.id === "string" ? store.tools.get(data.id) : undefined
+      if (rec && typeof data.sessionID === "string") features.noteStep(data.sessionID, rec.id, rec)
+    }
     if (res.isDelta) scheduleDeltaFire()
     else changed.Fire()
   }
@@ -458,8 +468,21 @@ export default plugin.defineWindow((ctx) => {
   function closeSheet(): void {
     if (!sheet) return
     sheet = null
+    sheetDrag.reset()
     changed.Fire()
   }
+  // A record is replaced whenever its call changes
+  let sheetRec: ToolRecord | null = null
+  let sheetRecV = 0
+  function recordVersion(rec: ToolRecord): number {
+    if (rec !== sheetRec) {
+      sheetRec = rec
+      sheetRecV++
+    }
+    // A running shell's output is polled apart from its record
+    return rec.status === "running" ? changed.Version() : sheetRecV
+  }
+  const sheetDrag = createSheetDrag(() => changed.Fire(), closeSheet)
 
   function makeHost(view: View, scope: string, sessionId?: string, directory?: string): RenderHost {
     const autoExpandShell = Boolean(autoExpandShellPref.Get())
@@ -562,158 +585,38 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  // ── Settings & Commands ──────────────────────────────────────────
+  // ── Whole turns, settings and commands ───────────────────────────
 
-  ctx.AddSetting({
-    id: "show-inline",
-    title: "Inline footer cards (non-ACP providers)",
-    description: "Auto shows unified cards below replies for providers without in-place ```tool-cards (Claude Agent, ChatGPT, Copilot) with zero duplicates; Off hides footer cards.",
-    render(view) {
-      const mode = normalizeInlineMode(inlineModePref.Get())
-      return view.Memo("setting-inline", `${mode}:${prefsV}`, () =>
-        ui.segmented({
-          value: mode,
-          items: [
-            { id: "auto", label: "Auto" },
-            { id: "always", label: "Always" },
-            { id: "off", label: "Off" },
-          ],
-          onChange: view.Handler((ev) => {
-            inlineModePref.Set(normalizeInlineMode(ev.value))
-            prefsV++
-            changed.Fire()
-          }),
-        }),
-      )
-    },
+  const features = installFeatures(ctx, {
+    store,
+    web,
+    isNarrow,
+    makeHost,
+    sessionDirectory,
+    scopeVersion: getScopeVersion,
+    look: (view) => `${prefsV}:${themeV}:${view.dark ? 1 : 0}`,
+    showSummary: turnSummaryPref,
+    showLiveBar: liveBarPref,
   })
 
-  ctx.AddSetting({
-    id: "open-target",
-    title: "Open file links in",
-    description:
-      "Where read, write and tool file links open. Neovim opens text files in the session's Neovim (starting its tab if needed); PDFs, images, 3D models, media and office files still open in the side panel's file viewer.",
-    render(view) {
-      const target = normalizeOpenTarget(openTargetPref.Get())
-      return view.Memo("setting-open-target", `${target}:${prefsV}`, () =>
-        ui.segmented({
-          value: target,
-          items: [
-            { id: "panel", label: "Side panel" },
-            { id: "neovim", label: "Neovim" },
-          ],
-          onChange: view.Handler((ev) => {
-            openTargetPref.Set(normalizeOpenTarget(ev.value))
-            prefsV++
-            changed.Fire()
-          }),
-        }),
-      )
+  installSettings(ctx, {
+    inlineMode: { get: () => normalizeInlineMode(inlineModePref.Get()), set: (v) => inlineModePref.Set(normalizeInlineMode(v)) },
+    openTarget: { get: () => normalizeOpenTarget(openTargetPref.Get()), set: (v) => openTargetPref.Set(normalizeOpenTarget(v)) },
+    groupMode: { get: () => normalizeGroupMode(groupModePref.Get()), set: (v) => groupModePref.Set(normalizeGroupMode(v)) },
+    showThoughts: showThoughtsPref,
+    expandShell: autoExpandShellPref,
+    expandEdit: autoExpandEditPref,
+    lightCards: web ? lightCardsPref : null,
+    turnSummary: turnSummaryPref,
+    liveBar: liveBarPref,
+    changed,
+    onChange() {
+      prefsV++
+      changed.Fire()
     },
+    makeHost: (view) => makeHost(view, "settings-preview"),
+    version: (view) => `${prefsV}:${themeV}:${view.dark ? 1 : 0}:${getScopeVersion("settings-preview")}`,
   })
-
-  ctx.AddSetting({
-    id: "grouping",
-    title: "Tool grouping",
-    description: "Group all consecutive tool steps by default, limit groups to thoughts, reads, searches and code runs, or turn grouping off.",
-    render(view) {
-      const mode = normalizeGroupMode(groupModePref.Get())
-      return view.Memo("setting-group", `${mode}:${prefsV}`, () =>
-        ui.segmented({
-          value: mode,
-          items: [
-            { id: "context", label: "Context" },
-            { id: "all", label: "All steps" },
-            { id: "none", label: "None" },
-          ],
-          onChange: view.Handler((ev) => {
-            groupModePref.Set(normalizeGroupMode(ev.value))
-            prefsV++
-            changed.Fire()
-          }),
-        }),
-      )
-    },
-  })
-
-  ctx.AddSetting({
-    id: "show-thoughts",
-    title: "Show thought cards",
-    description: "Include expandable reasoning/thought cards alongside tool cards.",
-    render(view) {
-      return view.Memo("setting-thoughts", `${showThoughtsPref.Get()}:${prefsV}`, () =>
-        ui.switch({
-          checked: showThoughtsPref.Get(),
-          label: "Show thought cards",
-          onChange: view.Handler((ev) => {
-            showThoughtsPref.Set(Boolean(ev.checked))
-            prefsV++
-            changed.Fire()
-          }),
-        }),
-      )
-    },
-  })
-
-  ctx.AddSetting({
-    id: "expand-shell",
-    title: "Expand shell outputs by default",
-    description: "Automatically expand completed shell tool cards (running and failed shells always expand).",
-    render(view) {
-      return view.Memo("setting-expand-shell", `${autoExpandShellPref.Get()}:${prefsV}`, () =>
-        ui.switch({
-          checked: autoExpandShellPref.Get(),
-          label: "Expand shell outputs by default",
-          onChange: view.Handler((ev) => {
-            autoExpandShellPref.Set(Boolean(ev.checked))
-            prefsV++
-            changed.Fire()
-          }),
-        }),
-      )
-    },
-  })
-
-  ctx.AddSetting({
-    id: "expand-edit",
-    title: "Expand edit diffs by default",
-    description: "Automatically expand file edit/patch diff cards.",
-    render(view) {
-      return view.Memo("setting-expand-edit", `${autoExpandEditPref.Get()}:${prefsV}`, () =>
-        ui.switch({
-          checked: autoExpandEditPref.Get(),
-          label: "Expand edit diffs by default",
-          onChange: view.Handler((ev) => {
-            autoExpandEditPref.Set(Boolean(ev.checked))
-            prefsV++
-            changed.Fire()
-          }),
-        }),
-      )
-    },
-  })
-
-  if (web) {
-    ctx.AddSetting({
-      id: "phone-light-cards",
-      title: "Phone: lighter tool cards",
-      description:
-        "On phones in Web, tool cards in the timeline draw less, so rows scrolling in cost less: each row is one tap target (its file link is in the details drawer), and a code run's inner calls show in the drawer instead of under the row.",
-      render(view) {
-        return view.Memo("setting-light-cards", `${lightCardsPref.Get()}:${prefsV}`, () =>
-          ui.switch({
-            checked: lightCardsPref.Get(),
-            label: "Lighter tool cards",
-            onChange: view.Handler((ev) => {
-              lightCardsPref.Set(Boolean(ev.checked))
-              prefsV++
-              changed.Fire()
-            }),
-          }),
-        )
-      },
-    })
-  }
 
   ctx.AddCommand({
     id: "toggle-inline",
@@ -862,6 +765,11 @@ export default plugin.defineWindow((ctx) => {
         const fresh = parsed.tools.get(sheet.toolId)
         if (fresh && fresh !== sheet.rec) sheet = { ...sheet, rec: fresh }
       }
+      if (sessionId) {
+        let running: ToolRecord | null = null
+        for (const rec of parsed.tools.values()) if (rec.status === "running" || rec.status === "streaming") running = rec
+        features.noteStep(sessionId, scope, running)
+      }
       const uiV = getScopeVersion(scope)
       const memoKey = `${parsed.revision}:${isNarrow() ? 1 : 0}:${props?.streaming ? 1 : 0}:${uiV}:${prefsV}:${view.dark ? 1 : 0}:${themeV}`
 
@@ -930,63 +838,26 @@ export default plugin.defineWindow((ctx) => {
 
       const scope = "sheet"
       const base = makeHost(view, scope, open.sessionId, open.directory)
-      const topKey = `${open.scope}:${rec.id}`
-      // Inside the sheet rows expand in place, and the tapped row starts open
-      const host: RenderHost = {
-        ...base,
-        narrow: false,
-        openSheet: undefined,
-        fullHeight: true,
-        isExpanded: (key, defaultOpen) => base.isExpanded(key, key === topKey || defaultOpen),
-        toggleExpanded: (key, defaultOpen) => base.toggleExpanded(key, key === topKey || defaultOpen),
-      }
-      const height = props?.height ?? 800
-      const maxH = Math.round(height * 0.86)
-      const bodyH = maxH - 36
-      const close = view.Handler(closeSheet)
-
-      // The press target only fills the space above the sheet: under the sheet it took the sheet's
-      // own presses, so a tap on the sheet closed it. The dimming under it takes none.
-      return ui.box({ w: "full", h: "full" }, [
-        ui.box({ pin: { left: 0, top: 0, right: 0, bottom: 0 }, fill: "#0000008c", enter: "fade", exit: "fade" }),
-        ui.col({ w: "full", h: "full" }, [
-          ui.box({ w: "full", grow: 1, role: "button", label: "Close tool details", onPress: close }),
-          ui.col(
-            {
-              w: "full",
-              maxH,
-              enter: "slide-up spring:0.35",
-              exit: "slide-down",
-              fill: "bg-base",
-              border: "border-weak",
-              corners: [18, 18, 0, 0],
-              shadow: "overlay",
-              role: "region",
-              label: "Tool details",
-            },
-            [
-              ui.row({ w: "full", h: 36, align: "center", px: 6 }, [
-                ui.spacer(),
-                ui.box({ w: 36, h: 4, radius: 2, fill: "border-weak" }),
-                ui.spacer(),
-              ]),
-              ui.box({ pin: { right: 6, top: 2 } }, [
-                ui.iconButton({ icon: "close", label: "Close", variant: "ghost", onPress: close }),
-              ]),
-              // A one-row virtual list, not a scroll box: on Web a touch drag scrolls the host's
-              // lists, but not a plugin's scroll box outside the timeline
-              ui.virtualList({
-                w: "full",
-                maxH: bodyH,
-                count: 1,
-                estimatedRowHeight: 600,
-                version: `${rec.id}:${rec.status}:${changed.Version()}`,
-                renderRow: () => ui.col({ w: "full", pb: 16 }, [renderToolRow(host, rec, open.scope, false, false)]),
-              }),
-            ],
-          ),
-        ]),
-      ])
+      const host: RenderHost = { ...base, narrow: false, openSheet: undefined, fullHeight: true }
+      return renderSheet(view, {
+        label: "Tool details",
+        height: props?.height ?? 800,
+        drag: sheetDrag,
+        onClose: closeSheet,
+        headerHeight: 56,
+        header: renderSheetHeader(host, rec, view.Handler(closeSheet)),
+        // A one-row virtual list, not a scroll box: on Web a touch drag scrolls the host's
+        // lists, but not a plugin's scroll box outside the timeline
+        body: (maxH) => ui.virtualList({
+          w: "full",
+          maxH,
+          count: 1,
+          estimatedRowHeight: 600,
+          // Not the signal's version: dragging the sheet fires it for every move
+          version: `${recordVersion(rec)}:${getScopeVersion(scope)}:${prefsV}:${themeV}:${view.dark ? 1 : 0}`,
+          renderRow: () => ui.col({ w: "full", pb: 16 }, [renderToolDetails(host, rec, open.scope)]),
+        }),
+      })
     },
   })
 
@@ -1017,6 +888,10 @@ export default plugin.defineWindow((ctx) => {
         const snap = messageSnapshot(sessionId, messageId, res)
         const refs = snap?.byMessage.get(messageId)
         if (!refs || refs.length === 0) return null
+        // Opened while a step runs: its events came before this window
+        const last = props.completed ? undefined : refs[refs.length - 1]
+        const step = last?.kind === "tool" ? store.tools.get(last.id) : undefined
+        if (step) features.noteStep(sessionId, step.id, step)
 
         const showThoughts = Boolean(showThoughtsPref.Get())
         const groupMode = normalizeGroupMode(groupModePref.Get())

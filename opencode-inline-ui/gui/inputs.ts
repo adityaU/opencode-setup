@@ -3,10 +3,10 @@
 
 import ui from "@opencode/ui"
 import { arr, clamp, num, rec, sf, sfOr, str, type Rec } from "./parse"
-import { type FormReply } from "./reply"
+import { callbackMessage, type FormReply } from "./reply"
 import {
   type ButtonTone, type Child, type Env, LABEL, WEAK, WEAKER, actionButton, card, copyButton, getS, handler, iconName,
-  noCallback, plain, rich, sentBadge, setS, title, titled, WRAP,
+  answered, noCallback, plain, rich, sentBadge, setAnswered, setS, title, titled, WRAP,
 } from "./kit"
 
 // ── Fields (forms and wizards) ─────────────────────────────────────
@@ -296,21 +296,46 @@ export function buttonBlock(env: Env, d: Rec, path: string): UiNode {
   const cbId = sf(d, "callback_id")
   const v = sf(d, "variant").toLowerCase()
   const tone: ButtonTone = v === "primary" || v === "submit" || v === "contrast" ? "primary" : v === "danger" || v === "destructive" ? "danger" : v === "success" ? "success" : v === "ghost" || v === "ghost-muted" ? "ghost" : "neutral"
-  const sent = getS(env, path, "sent", () => false)
+  // Buttons side by side are one question: the first tap answers it. The rest go quiet, so an old
+  // reply doesn't keep looking open. Tapping the answer again reopens the choice.
+  const group = path.slice(0, Math.max(0, path.lastIndexOf(".")))
+  const answer = answered(env, `choice:${group}`)
+  const mine = answer === path
+  if (mine) {
+    return ui.row({
+      gap: 6, align: "center", justify: "center", px: 12, py: 5, minH: 28, radius: 6,
+      fill: "surface-2", hover: "surface-hover", press: "surface-press", cursor: "pointer", role: "button",
+      label: `Sent: ${plain(label)}. Choose again`, help: "Choose again", focusable: true,
+      onPress: handler(env, () => setAnswered(env, `choice:${group}`, undefined)),
+    }, [
+      ui.icon("check", { size: 13, color: "status-success" }),
+      ui.text(plain(label), { size: 12.5, weight: "medium", color: "text-strong" }, WRAP),
+    ])
+  }
+  if (answer !== undefined) {
+    return ui.row({ gap: 6, align: "center", px: 8, py: 5, minH: 28, label: `Not chosen: ${plain(label)}` }, [
+      ui.text(plain(label), { size: 12.5, color: "text-weaker" }, WRAP),
+    ])
+  }
   return ui.row({ gap: 8, align: "center" }, [
     actionButton({
       text: plain(label),
-      icon: sent ? "check" : iconName(d.icon),
+      icon: iconName(d.icon),
       tone,
-      disabled: sent || !cbId,
+      disabled: !cbId,
       onPress: handler(env, () => {
-        if (!cbId || getS(env, path, "sent", () => false)) return
-        setS(env, path, "sent", true)
+        if (!cbId || answered(env, `choice:${group}`) !== undefined) return
+        setAnswered(env, `choice:${group}`, path)
         env.host.send(label, d.payload !== undefined ? d.payload : d.value !== undefined ? d.value : null)
       }),
     }),
     !cbId ? noCallback() : null,
   ])
+}
+
+/** A form that was sent before a reload: what was sent, since its fields are gone. */
+function sentCard(heading: string, text: string): UiNode {
+  return titled(heading || "Your reply", [sentBadge()], [ui.text(text, { size: 13, color: "text-base", selectable: true }, WRAP)])
 }
 
 export function formBlock(env: Env, d: Rec, path: string): UiNode {
@@ -320,6 +345,8 @@ export function formBlock(env: Env, d: Rec, path: string): UiNode {
   const fields = parseFields(d.fields)
   const store = fieldStore(env, path, fields)
   const sent = getS(env, path, "sent", () => false)
+  const before = sent ? undefined : answered(env, path)
+  if (before !== undefined) return sentCard(heading, before)
   const attempted = getS(env, path, "attempted", () => false)
   const errors = attempted && !sent ? store.errors(fields) : {}
   const submit = (): void => {
@@ -330,6 +357,7 @@ export function formBlock(env: Env, d: Rec, path: string): UiNode {
     }
     setS(env, path, "sent", true)
     const reply: FormReply = { kind: "form", title: heading || undefined, entries: store.entries(fields) }
+    setAnswered(env, path, callbackMessage("", { ...reply, title: undefined }))
     env.host.send(heading || submitLabel, reply)
   }
   return card([
@@ -473,6 +501,8 @@ export function checklistBlock(env: Env, d: Rec, path: string): UiNode | null {
   if (!items.length) return null
   const checked = getS<boolean[]>(env, path, "checked", () => items.map((i) => i.checked))
   const sent = getS(env, path, "sent", () => false)
+  const before = sent ? undefined : answered(env, path)
+  if (before !== undefined) return sentCard(heading || "Checklist", before)
   const count = checked.filter(Boolean).length
   const setAll = (on: boolean): void => setS(env, path, "checked", items.map(() => on))
   return card([
@@ -505,6 +535,7 @@ export function checklistBlock(env: Env, d: Rec, path: string): UiNode | null {
       if (picked.length) entries.push(["Selected", picked.join(", ")])
       if (rest.length) entries.push(["Not selected", rest.join(", ")])
       const reply: FormReply = { kind: "form", title: plain(heading) || "Checklist", entries }
+      setAnswered(env, path, callbackMessage("", { ...reply, title: undefined }))
       env.host.send(heading || "Checklist", reply)
     }),
   ])
@@ -631,6 +662,8 @@ export function wizardBlock(env: Env, d: Rec, path: string): UiNode | null {
   const current = clamp(getS(env, path, "step", () => 0), 0, review)
   const checked = getS<number[]>(env, path, "checked", () => [])
   const sent = getS(env, path, "sent", () => false)
+  const before = sent ? undefined : answered(env, path)
+  if (before !== undefined) return sentCard(heading, before)
   const stepErrors = (i: number): Record<string, string> => store.errors(steps[i] ? steps[i].fields : [])
   const errors = checked.indexOf(current) >= 0 && current < review ? stepErrors(current) : {}
   const goTo = (target: number): void => {
@@ -654,6 +687,7 @@ export function wizardBlock(env: Env, d: Rec, path: string): UiNode | null {
     }
     setS(env, path, "sent", true)
     const reply: FormReply = { kind: "form", title: plain(heading) || undefined, entries: store.entries(all) }
+    setAnswered(env, path, callbackMessage("", { ...reply, title: undefined }))
     env.host.send(heading || submitLabel, reply)
   }
   const names = steps.map((s) => s.title).concat(["Review"])
@@ -699,7 +733,7 @@ export function commandBlock(env: Env, d: Rec, path: string): UiNode {
   const cbId = sf(d, "callback_id")
   const runLabel = sf(d, "run_label") || "Run"
   const multi = command.indexOf("\n") >= 0
-  const sent = getS(env, path, "sent", () => false)
+  const sent = answered(env, path) !== undefined
   return titled(label, [copyButton(env, command, "Copy command")], [
     rich(sf(d, "description"), 12.5, "text-weak"),
     ui.box({ w: "full", radius: 8, fill: "bg-base", border: "border-weak", px: 10, py: 8 }, [
@@ -712,8 +746,8 @@ export function commandBlock(env: Env, d: Rec, path: string): UiNode {
         tone: sent ? "success" : "primary",
         disabled: sent,
         onPress: handler(env, () => {
-          if (getS(env, path, "sent", () => false)) return
-          setS(env, path, "sent", true)
+          if (answered(env, path) !== undefined) return
+          setAnswered(env, path, runLabel)
           env.host.send(multi ? `Run this:\n${command}` : `Run: ${command}`, null)
         }),
       }),

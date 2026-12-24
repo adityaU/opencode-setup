@@ -33,6 +33,11 @@ export interface Host {
   embed(url: string, height: number, st: BlockState): EmbedView
   /** Opens a page in the app's browser, in a tab beside the session; the system's handler when it can't. */
   openSide(url: string): void
+  /** Opens a menu beside the element keyed `anchor`; resolves to the picked item's id. */
+  menu(anchor: string, label: string, items: MenuEntry[]): Promise<string | null>
+  /** What was answered in a widget (a button's label, a form's text), kept across reloads. */
+  answer(key: string): string | undefined
+  setAnswer(key: string, value: string | undefined): void
 }
 
 export interface EmbedView {
@@ -65,6 +70,8 @@ export interface Env {
   readonly st: BlockState
   /** Identity of the code block: prefixes editor keys and drag groups. */
   readonly key: string
+  /** A phone-sized window on Web: wide widgets stack instead of squeezing. */
+  readonly narrow: boolean
 }
 
 export type Child = UiNode | string | number | null | undefined | false
@@ -79,6 +86,16 @@ export function getS<T>(env: Env, path: string, name: string, init: () => T): T 
 
 export function setS(env: Env, path: string, name: string, value: unknown): void {
   env.st.ui[`${path}:${name}`] = value
+  env.host.bump(env.st)
+}
+
+/** What this widget sent, if anything, also before a reload. */
+export function answered(env: Env, path: string): string | undefined {
+  return env.host.answer(`${env.key}|${path}`)
+}
+
+export function setAnswered(env: Env, path: string, value: string | undefined): void {
+  env.host.setAnswer(`${env.key}|${path}`, value)
   env.host.bump(env.st)
 }
 
@@ -458,7 +475,11 @@ export function card(children: Child[], extra?: UiBoxProps): UiNode {
 /** A card with an optional title row: `[title, ...trailing]` over the body. */
 export function titled(heading: string, trailing: Child[], body: Child[], extra?: UiBoxProps): UiNode {
   const head = heading || trailing.some(Boolean)
-    ? ui.row({ w: "full", gap: 8, align: "center" }, [title(heading), ui.spacer(), ...trailing])
+    ? ui.row({ w: "full", gap: 8, align: "center" }, [
+        // It gives way to the controls, which would otherwise run past the card
+        ui.box({ grow: 1, shrink: true, minW: 0 }, [title(heading)]),
+        ...trailing,
+      ])
     : null
   return card([head, ...body], extra)
 }
@@ -499,6 +520,8 @@ export interface ActionButton {
   readonly small?: boolean
   readonly grow?: boolean
   readonly onPress?: UiHandler
+  /** Identity for a menu that opens beside it. */
+  readonly key?: string
 }
 
 const TONE_INK: Record<ButtonTone, Color> = {
@@ -513,6 +536,7 @@ export function actionButton(b: ActionButton): UiNode {
   const tinted = tone !== "neutral" && tone !== "ghost"
   const fg: Color = b.disabled ? "text-weaker" : ink
   return ui.row({
+    key: b.key,
     gap: 6,
     align: "center",
     justify: "center",

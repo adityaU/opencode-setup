@@ -5,7 +5,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::outline::Outlines;
 use crate::preview_token::PreviewTokens;
+use crate::push::Push;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -60,6 +62,10 @@ pub struct ProxyConfig {
     pub assets: Arc<StaticAssets>,
     /// Tokens that open the preview routes to the Web app.
     pub preview_tokens: PreviewTokens,
+    /// Session messages read for their outlines.
+    pub outlines: Outlines,
+    /// Phone notifications.
+    pub push: Push,
 }
 
 impl ProxyConfig {
@@ -94,6 +100,8 @@ impl ProxyConfig {
             upstream_origin,
             assets,
             preview_tokens: PreviewTokens::default(),
+            outlines: Outlines::default(),
+            push: Push::default(),
         })
     }
 }
