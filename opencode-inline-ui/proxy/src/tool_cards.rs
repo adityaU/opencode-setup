@@ -44,16 +44,22 @@ impl Client {
     }
 }
 
-/// Returns true for `GET /api/session/<id>/message`.
+/// Returns true for `GET /api/session/<id>/message`, and for a single message,
+/// `GET /api/session/<id>/message/msg_<id>` (what Tool UI's turn footer reads).
 pub fn is_messages_path(path: &str) -> bool {
     let trimmed = path.strip_suffix('/').unwrap_or(path);
     let Some(rest) = trimmed.strip_prefix("/api/session/") else {
         return false;
     };
-    let Some(id) = rest.strip_suffix("/message") else {
+    let Some((id, tail)) = rest.split_once("/message") else {
         return false;
     };
-    !id.is_empty() && !id.contains('/')
+    let segment = |s: &str| !s.is_empty() && !s.contains('/');
+    let message_ok = match tail.strip_prefix('/') {
+        None => tail.is_empty(),
+        Some(message) => segment(message) && message.starts_with("msg_"),
+    };
+    segment(id) && message_ok
 }
 
 /// Returns true for `GET /api/event` (or legacy `/event`).
@@ -771,10 +777,44 @@ fn message_created(message: &Value) -> Option<i64> {
     message.pointer("/time/created").and_then(Value::as_i64)
 }
 
-/// Adapts tool output and browser widget fences in `/api/session/:id/message` responses.
+/// Adapts one saved message: widget fences for the browser, stamped embedded cards, and its
+/// tool and reasoning parts as ```` ```tool-cards ```` blocks. Returns true when it changed.
+fn rewrite_history_message(message: &mut Map<String, Value>, client: Client) -> bool {
+    let mut changed = false;
+    if client.rune() && message.get("type").and_then(Value::as_str) == Some("assistant") {
+        let owner = message
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| format!("history:{id}"));
+        if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+            let texts = parts
+                .iter_mut()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"));
+            for (ordinal, part) in texts.enumerate() {
+                if let Some(text) = part.get_mut("text") {
+                    if client.routes_widgets() {
+                        changed |= assistant_widgets::rewrite_text(text);
+                    }
+                    if let Some(owner) = &owner {
+                        changed |= stamp_embedded_cards(text, &format!("{owner}:{ordinal}"));
+                    }
+                }
+            }
+        }
+    }
+    changed | rewrite_message(message, client)
+}
+
+/// Adapts tool output and browser widget fences in `/api/session/:id/message` responses
+/// (the list, or one message under `data`).
 /// Returns `Some(rewritten_bytes)` only when at least one message changed.
 pub fn rewrite_messages_json(bytes: &[u8], client: Client) -> Option<Vec<u8>> {
     let mut root: Value = serde_json::from_slice(bytes).ok()?;
+    // One message (`/message/msg_…`): the same rewrite, with nothing to coalesce it with
+    if let Some(message) = root.get_mut("data").and_then(Value::as_object_mut) {
+        let changed = rewrite_history_message(message, client);
+        return if changed { serde_json::to_vec(&root).ok() } else { None };
+    }
     let messages = if root.is_array() {
         root.as_array_mut()?
     } else {
@@ -782,28 +822,7 @@ pub fn rewrite_messages_json(bytes: &[u8], client: Client) -> Option<Vec<u8>> {
     };
     let mut changed = false;
     for message in messages.iter_mut().filter_map(Value::as_object_mut) {
-        if client.rune() && message.get("type").and_then(Value::as_str) == Some("assistant") {
-            let owner = message
-                .get("id")
-                .and_then(Value::as_str)
-                .map(|id| format!("history:{id}"));
-            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
-                let texts = parts
-                    .iter_mut()
-                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"));
-                for (ordinal, part) in texts.enumerate() {
-                    if let Some(text) = part.get_mut("text") {
-                        if client.routes_widgets() {
-                            changed |= assistant_widgets::rewrite_text(text);
-                        }
-                        if let Some(owner) = &owner {
-                            changed |= stamp_embedded_cards(text, &format!("{owner}:{ordinal}"));
-                        }
-                    }
-                }
-            }
-        }
-        changed |= rewrite_message(message, client);
+        changed |= rewrite_history_message(message, client);
     }
 
     if !changed {
@@ -1621,8 +1640,44 @@ mod tests {
         assert!(is_messages_path("/api/session/ses_123/message/"));
         assert!(!is_messages_path("/api/session/ses_123/message/part"));
         assert!(!is_messages_path("/api/session/message"));
+        assert!(is_messages_path("/api/session/ses_123/message/msg_9"));
+        assert!(!is_messages_path("/api/session/ses_123/message/msg_9/part"));
+        assert!(!is_messages_path("/api/session/ses_123/messages"));
         assert!(is_event_stream_path("/api/event"));
         assert!(!is_event_stream_path("/api/events"));
+    }
+
+    #[test]
+    fn rewrites_a_single_message_like_the_list() -> Result<(), String> {
+        // `/message/msg_…` answers with one message under `data`; Tool UI's footer reads it to
+        // skip tools already drawn in place, so they must arrive as tool-cards blocks too
+        let payload = json!({
+            "data": {
+                "id": "msg_1",
+                "type": "assistant",
+                "content": [
+                    { "type": "reasoning", "text": "Looking", "time": { "created": 1000, "completed": 1500 } },
+                    {
+                        "type": "tool",
+                        "id": "call_1",
+                        "name": "skill",
+                        "time": { "created": 2000, "ran": 2001, "completed": 2500 },
+                        "state": { "status": "completed", "input": { "id": "deploy" }, "content": [] }
+                    }
+                ]
+            }
+        });
+        let raw = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let out = rewrite_messages_json(&raw, Client::Browser).ok_or("unchanged")?;
+        let parsed: Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+        let parts = parsed
+            .pointer("/data/content")
+            .and_then(Value::as_array)
+            .ok_or("no content")?;
+        assert!(parts.iter().all(|p| p.get("type").and_then(Value::as_str) == Some("text")), "{parts:?}");
+        let text = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<String>();
+        assert!(text.contains("```tool-cards") && text.contains(r#""name":"skill""#), "{text}");
+        Ok(())
     }
 
     #[test]
