@@ -440,7 +440,9 @@ function renderShellView(host: RenderHost, rec: ToolRecord, stateKey: string): U
 function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string): UiNode {
   const diff = extractEditDiff(rec)
   const split = host.getMode(`${stateKey}:diff`, "unified") === "split"
-  const wrap = host.getMode(`${stateKey}:wrap`, "0") === "1"
+  // Full height (the phone drawer) always wraps: a side-scrolling box there has no height of its
+  // own, so it showed one line, and a touch drag wouldn't scroll it anyway
+  const wrap = host.fullHeight === true || host.getMode(`${stateKey}:wrap`, "0") === "1"
   const showAll = host.getMode(`${stateKey}:diffAll`, "0") === "1"
 
   interface DiffLine {
@@ -600,7 +602,7 @@ function renderEditDiffView(host: RenderHost, rec: ToolRecord, stateKey: string)
         diff.lines.length > 0
           ? paneAction(host, "Split", () => host.setMode(`${stateKey}:diff`, split ? "unified" : "split"), split)
           : null,
-        diff.lines.length > 0
+        diff.lines.length > 0 && !host.fullHeight
           ? paneAction(host, "Wrap", () => host.setMode(`${stateKey}:wrap`, wrap ? "0" : "1"), wrap)
           : null,
         diff.lines.length > 0 ? paneAction(host, "Copy", () => host.copy(diff.lines.join("\n"))) : null,
@@ -728,7 +730,8 @@ function renderFilePreviewView(
         return Math.min(48, Math.max(8, w))
       })
       const totalW = weights.reduce((s, w) => s + w, 0) || 1
-      const wide = nCols > 6
+      // Not in the phone drawer, where a side-scrolling table has no height and no touch scroll
+      const wide = nCols > 6 && !host.fullHeight
       const colWidths: UiSize[] = weights.map((w): UiSize =>
         wide ? Math.min(280, Math.max(96, w * 7)) : nCols === 1 ? "full" : `${Math.max(8, Math.round((w / totalW) * 1000) / 10)}%`,
       )
