@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { InlineUI, createAnswers, type Answer, type Storage } from "./answers.ts"
 
 const PLUGIN_ID = "opencode-inline-ui"
 
@@ -189,6 +190,15 @@ export default Plugin.define({
         content: `${SKILL_CONTENT}\n${EXTRA_WIDGETS}`,
       })
     })
+
+    const answers = createAnswers(ctx.storage as Storage, (answer) => rpc.events.emit("answered", { ...answer }).catch(() => undefined))
+    const rpc = await ctx.rpc.register(InlineUI, {
+      answers: async (input) => ({ answers: await answers.list((input as { sessionID: string }).sessionID) }),
+      answer: (input) => answers.answer(input as Answer & { claim?: boolean }),
+    })
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ types: ["session.deleted"] })) await answers.forget(event.data.sessionID)
+    })().catch(() => undefined)
 
     const sourceProxy = "http://127.0.0.1:4096/_inline-ui/source"
     const inspectSource = async (operation: "list" | "describe", signal: AbortSignal, input?: unknown) => {

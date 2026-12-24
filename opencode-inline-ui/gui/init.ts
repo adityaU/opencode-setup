@@ -9,13 +9,13 @@ import { type BlockState, type EmbedView, type Env, type Host, type ImageRef, er
 import { renderPayload, renderStreaming } from "./render"
 import { DEMO_PAYLOAD } from "./demo"
 import { createLiveStore, proxyFetcher } from "./live"
+import { createAnswers } from "./answers"
 import { registerFileViewers, webProxy } from "./files"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"]
 const MAX_STATES = 400
 const MAX_PARSED = 200
 const MAX_DIFFS = 40
-const MAX_ANSWERS = 300
 const SPARE_EDITORS = 48
 /** Embedded web views (PDFs) kept at once; the least recently drawn closes first. */
 const MAX_EMBEDS = 6
@@ -478,18 +478,33 @@ export default plugin.defineWindow((ctx) => {
     changed.Fire()
   })
 
-  // What was answered where, by code block and widget, so a reply's buttons stay settled after a reload
-  const answers = Store.Value<Record<string, string>>("answers", {})
-  answers.Changed.Connect(() => changed.Fire())
+  // What was answered where, so a reply stays settled after a reload and on every other device
+  const Sessions = ctx.GetService("Sessions")
+  const answers = createAnswers({
+    Server: ctx.GetService("Server"),
+    cache: Store.Value<Record<string, string>>("answerCache", {}),
+    unsent: Store.Value<Record<string, string>>("answers", {}),
+    changed: () => changed.Fire(),
+  })
 
   function makeHost(send: (label: string, payload: unknown) => void): Host {
     return {
       send,
-      answer: (key) => answers.Get()[key],
-      setAnswer(key, value) {
-        const rest = Object.entries(answers.Get()).filter(([k]) => k !== key)
-        const next = value === undefined ? rest : [...rest, [key, value.slice(0, 600)] as [string, string]]
-        answers.Set(Object.fromEntries(next.slice(-MAX_ANSWERS)))
+      answer: (key) => answers.get(key),
+      setAnswer: (key, value) => answers.set(key, value),
+      reply(key, value, label, payload, refused) {
+        const session = Sessions.Routed()?.id
+        void answers.claim(key, value).then((mine) => {
+          if (!mine) {
+            refused()
+            Toast.Show({ title: "Already answered on another device", description: "Your reply wasn't sent.", icon: "speech-bubble" })
+          } else if (Sessions.Routed()?.id !== session) {
+            // The composer is another session's by now
+            answers.set(key, undefined)
+            refused()
+            Toast.Show({ title: "Reply not sent", description: "You switched sessions before it went out.", variant: "error" })
+          } else send(label, payload)
+        })
       },
       async menu(anchorKey, label, items) {
         return Menu.OpenAsync({ anchorKey, label, items, align: "end", minWidth: 210 })
@@ -588,7 +603,7 @@ export default plugin.defineWindow((ctx) => {
         const shape = scanPartial(code)
         if (!shape) return ui.shimmer("Building widget…", { size: 12.5, color: "text-weak" })
         const st = state(key)
-        return view.Memo("ocui-stream", `${hash}:${st.v}`, () => {
+        return view.Memo("ocui-stream", `${hash}:${st.v}:${answers.version(key)}`, () => {
           try {
             return renderStreaming({ view, host, st, key, narrow: isNarrow() }, shape)
           } catch (err) {
@@ -601,7 +616,7 @@ export default plugin.defineWindow((ctx) => {
       const payload = p.payload
       const st = state(key)
       const narrow = isNarrow()
-      const node = view.Memo("ocui", `${hash}:${narrow ? 1 : 0}:${answers.Version()}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`, () => {
+      const node = view.Memo("ocui", `${hash}:${narrow ? 1 : 0}:${answers.version(key)}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`, () => {
         st.images = []
         const env: Env = { view, host, st, key, narrow }
         try {
@@ -623,7 +638,7 @@ export default plugin.defineWindow((ctx) => {
     render(view) {
       changed.Version()
       const st = state("demo:gallery")
-      const node = view.Memo("gallery", `${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion("demo:gallery")}`, () => {
+      const node = view.Memo("gallery", `${st.v}:${answers.version("demo:gallery")}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion("demo:gallery")}`, () => {
         st.images = []
         const env: Env = { view, host: demoHost, st, key: "demo:gallery", narrow: isNarrow() }
         let body: UiNode

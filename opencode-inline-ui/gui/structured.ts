@@ -3,7 +3,7 @@
 import ui from "@opencode/ui"
 import { arr, num, rec, sf, sfOr, str, type Rec } from "./parse"
 import {
-  type Child, type Env, MONO, WEAK, WEAKER, actionButton, copyButton, getS, handler, level, plain, rich, setS, stripAnsi,
+  type Child, type Env, MONO, WEAK, WEAKER, actionButton, adopt, answered, copyButton, getS, handler, level, plain, replyOnce, rich, setAnswered, setS, stripAnsi,
   titled, WRAP,
 } from "./kit"
 
@@ -469,7 +469,7 @@ export function comparisonBlock(env: Env, d: Rec, path: string): UiNode | null {
     return { label: sfOr(c, "label", "name", "title"), values: arr(c.values), better: better === "higher" || better === "lower" ? better : "" }
   })
   const rec_ = sf(d, "recommended").trim().toLowerCase()
-  const chosen = getS<string>(env, path, "chosen", () => "")
+  const chosen = answered(env, path) ?? ""
   const diffOnly = getS<boolean>(env, path, "diff", () => false)
   const hoverCol = getS<number>(env, path, "col", () => -1)
   const n = options.length
@@ -546,9 +546,7 @@ export function comparisonBlock(env: Env, d: Rec, path: string): UiNode | null {
       small: true,
       disabled: Boolean(chosen) && chosen !== o.name,
       onPress: chosen ? undefined : handler(env, () => {
-        if (getS<string>(env, path, "chosen", () => "")) return
-        setS(env, path, "chosen", o.name)
-        env.host.send(`Chose: ${o.name}`, null)
+        if (answered(env, path) === undefined) replyOnce(env, path, o.name, `Chose: ${o.name}`, null)
       }),
     })),
   ]) : null
@@ -591,8 +589,21 @@ function readKanban(d: Rec): KColumn[] {
   })
 }
 
+/** Where every card is, as the ids in each column: "0.0,1.2;0.1;". */
+const layoutOf = (cols: readonly KColumn[]): string => cols.map((c) => c.cards.map((k) => k.id).join(",")).join(";")
+
+/** The board with its cards where `layout` says; as written when the two don't fit. */
+function arrange(cols: KColumn[], layout: string): KColumn[] {
+  const places = layout.split(";").map((ids) => ids.split(",").filter(Boolean))
+  const cards = new Map(cols.reduce((all, c) => all.concat(c.cards), [] as KCard[]).map((k) => [k.id, k]))
+  const placed = places.reduce((n, ids) => n + ids.filter((id) => cards.has(id)).length, 0)
+  if (places.length !== cols.length || placed !== cards.size) return cols
+  return cols.map((c, i) => ({ title: c.title, cards: (places[i] ?? []).map((id) => cards.get(id)).filter((k): k is KCard => k !== undefined) }))
+}
+
 export function kanbanBlock(env: Env, d: Rec, path: string): UiNode | null {
   const cbId = sf(d, "callback_id")
+  adopt(env, path, (layout) => { env.st.ui[`${path}:cols`] = arrange(readKanban(d), layout) })
   const cols = getS<KColumn[]>(env, path, "cols", () => readKanban(d))
   if (!cols.length) return null
   const group = `${env.key}:${path}`
@@ -614,7 +625,9 @@ export function kanbanBlock(env: Env, d: Rec, path: string): UiNode | null {
       cards: i === fromCol ? c.cards.filter((x) => x.id !== cardId) : i === toCol ? c.cards.concat([moved]) : c.cards,
     }))
     setS(env, path, "cols", next)
-    if (cbId) env.host.send(`Moved "${plain(moved.title)}" from ${plain(list[fromCol].title)} to ${plain(list[toCol].title)}`, null)
+    if (!cbId) return
+    setAnswered(env, path, layoutOf(next))
+    env.host.send(`Moved "${plain(moved.title)}" from ${plain(list[fromCol].title)} to ${plain(list[toCol].title)}`, null)
   }
   const columns = cols.map((c, ci) => ui.dropZone({
     key: `kc-${ci}`,

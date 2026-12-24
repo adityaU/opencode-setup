@@ -6,7 +6,7 @@ import { arr, clamp, num, rec, sf, sfOr, str, type Rec } from "./parse"
 import { callbackMessage, type FormReply } from "./reply"
 import {
   type ButtonTone, type Child, type Env, LABEL, WEAK, WEAKER, actionButton, card, copyButton, getS, handler, iconName,
-  answered, noCallback, plain, rich, sentBadge, setAnswered, setS, title, titled, WRAP,
+  adopt, answered, noCallback, plain, replyOnce, rich, sentBadge, setAnswered, setS, title, titled, WRAP,
 } from "./kit"
 
 // ── Fields (forms and wizards) ─────────────────────────────────────
@@ -325,15 +325,14 @@ export function buttonBlock(env: Env, d: Rec, path: string): UiNode {
       disabled: !cbId,
       onPress: handler(env, () => {
         if (!cbId || answered(env, `choice:${group}`) !== undefined) return
-        setAnswered(env, `choice:${group}`, path)
-        env.host.send(label, d.payload !== undefined ? d.payload : d.value !== undefined ? d.value : null)
+        replyOnce(env, `choice:${group}`, path, label, d.payload !== undefined ? d.payload : d.value !== undefined ? d.value : null)
       }),
     }),
     !cbId ? noCallback() : null,
   ])
 }
 
-/** A form that was sent before a reload: what was sent, since its fields are gone. */
+/** A form that was sent before a reload or from another device: what was sent, since its fields are gone. */
 function sentCard(heading: string, text: string): UiNode {
   return titled(heading || "Your reply", [sentBadge()], [ui.text(text, { size: 13, color: "text-base", selectable: true }, WRAP)])
 }
@@ -357,8 +356,7 @@ export function formBlock(env: Env, d: Rec, path: string): UiNode {
     }
     setS(env, path, "sent", true)
     const reply: FormReply = { kind: "form", title: heading || undefined, entries: store.entries(fields) }
-    setAnswered(env, path, callbackMessage("", { ...reply, title: undefined }))
-    env.host.send(heading || submitLabel, reply)
+    replyOnce(env, path, callbackMessage("", { ...reply, title: undefined }), heading || submitLabel, reply)
   }
   return card([
     title(heading),
@@ -372,6 +370,7 @@ export function toggleBlock(env: Env, d: Rec, path: string): UiNode {
   const label = sf(d, "label") || "Toggle"
   const desc = sf(d, "description")
   const cbId = sf(d, "callback_id")
+  adopt(env, path, (value) => { env.st.ui[`${path}:checked`] = value === "on" })
   const checked = getS(env, path, "checked", () => Boolean(d.checked !== undefined ? d.checked : d.value))
   return card([
     ui.row({ w: "full", gap: 12, align: "center" }, [
@@ -385,7 +384,9 @@ export function toggleBlock(env: Env, d: Rec, path: string): UiNode {
         onChange: handler(env, (ev) => {
           const next = ev.checked === true
           setS(env, path, "checked", next)
-          if (cbId) env.host.send(`${label}: ${next ? "ON" : "OFF"}`, { checked: next })
+          if (!cbId) return
+          setAnswered(env, path, next ? "on" : "off")
+          env.host.send(`${label}: ${next ? "ON" : "OFF"}`, { checked: next })
         }),
       }),
     ]),
@@ -405,6 +406,11 @@ export function tagGroupBlock(env: Env, d: Rec, path: string): UiNode | null {
     return { label: sfOr(r, "label", "text"), variant: sf(r, "variant").toLowerCase(), selected: r.selected === true }
   }).filter((t) => t.label)
   if (!tags.length) return null
+  // The selected tags by position: labels may hold any character
+  adopt(env, path, (value) => {
+    const on = new Set(value.split(","))
+    env.st.ui[`${path}:selected`] = tags.filter((_, i) => on.has(String(i))).map((t) => t.label)
+  })
   const selected = getS<string[]>(env, path, "selected", () => tags.filter((t) => t.selected).map((t) => t.label))
   const chips = tags.map((t) => {
     const on = cbId ? selected.indexOf(t.label) >= 0 : t.selected
@@ -426,6 +432,7 @@ export function tagGroupBlock(env: Env, d: Rec, path: string): UiNode | null {
         const cur = getS<string[]>(env, path, "selected", () => [])
         const next = cur.indexOf(t.label) >= 0 ? cur.filter((x) => x !== t.label) : cur.concat([t.label])
         setS(env, path, "selected", next)
+        setAnswered(env, path, tags.flatMap((x, i) => (next.indexOf(x.label) >= 0 ? [String(i)] : [])).join(","))
         env.host.send(t.label, { tag: t.label, selected: next.indexOf(t.label) >= 0, all_selected: next })
       }) : undefined,
     }, [
@@ -450,6 +457,10 @@ export function sliderBlock(env: Env, d: Rec, path: string): UiNode {
   const step = rawStep && rawStep > 0 ? rawStep : 1
   const decimals = (String(step).split(".")[1] || "").length
   const snap = (n: number): number => Number(clamp(min + Math.round((n - min) / step) * step, min, max).toFixed(decimals))
+  adopt(env, path, (raw) => {
+    const n = num(raw)
+    if (n !== undefined) env.st.ui[`${path}:value`] = env.st.ui[`${path}:sent`] = snap(n)
+  })
   const value = getS(env, path, "value", () => snap(num(d.value) ?? num(d.default) ?? min))
   const sentValue = getS<number | null>(env, path, "sent", () => null)
   const shown = (n: number): string => withUnit(n.toFixed(decimals), unit)
@@ -484,6 +495,7 @@ export function sliderBlock(env: Env, d: Rec, path: string): UiNode {
       const cur = getS(env, path, "value", () => min)
       if (!cbId || getS<number | null>(env, path, "sent", () => null) === cur) return
       setS(env, path, "sent", cur)
+      setAnswered(env, path, String(cur))
       env.host.send(`${plain(label)}: ${shown(cur)}`, null)
     }),
   ])
@@ -535,8 +547,7 @@ export function checklistBlock(env: Env, d: Rec, path: string): UiNode | null {
       if (picked.length) entries.push(["Selected", picked.join(", ")])
       if (rest.length) entries.push(["Not selected", rest.join(", ")])
       const reply: FormReply = { kind: "form", title: plain(heading) || "Checklist", entries }
-      setAnswered(env, path, callbackMessage("", { ...reply, title: undefined }))
-      env.host.send(heading || "Checklist", reply)
+      replyOnce(env, path, callbackMessage("", { ...reply, title: undefined }), heading || "Checklist", reply)
     }),
   ])
 }
@@ -547,12 +558,14 @@ export function ratingBlock(env: Env, d: Rec, path: string): UiNode {
   const spoken = plain(label)
   if (sf(d, "style").toLowerCase() === "thumbs") {
     const raw = str(d.value).toLowerCase()
+    adopt(env, path, (value) => { env.st.ui[`${path}:choice`] = env.st.ui[`${path}:sent`] = value })
     const choice = getS<string>(env, path, "choice", () => (raw === "up" || raw === "1" || raw === "true" ? "up" : raw === "down" || raw === "0" || raw === "-1" || raw === "false" ? "down" : ""))
     const sentChoice = getS<string>(env, path, "sent", () => "")
     const pick = (c: "up" | "down"): void => {
       setS(env, path, "choice", c)
       if (!cbId || getS<string>(env, path, "sent", () => "") === c) return
       setS(env, path, "sent", c)
+      setAnswered(env, path, c)
       env.host.send(`${spoken}: ${c === "up" ? "Good" : "Not good"}`, null)
     }
     return card([
@@ -566,6 +579,7 @@ export function ratingBlock(env: Env, d: Rec, path: string): UiNode {
     ])
   }
   const max = clamp(Math.round(num(d.max) ?? 5), 1, 10)
+  adopt(env, path, (raw) => { env.st.ui[`${path}:value`] = env.st.ui[`${path}:sent`] = clamp(num(raw) ?? 0, 0, max) })
   const value = getS(env, path, "value", () => clamp(Math.round(num(d.value) ?? 0), 0, max))
   const sentValue = getS(env, path, "sent", () => 0)
   const stars = Array.from({ length: max }, (_, i) => i + 1).map((n) => ui.box({
@@ -582,6 +596,7 @@ export function ratingBlock(env: Env, d: Rec, path: string): UiNode {
       setS(env, path, "value", n)
       if (getS(env, path, "sent", () => 0) === n) return
       setS(env, path, "sent", n)
+      setAnswered(env, path, String(n))
       env.host.send(`${spoken}: ${n}/${max}`, null)
     }) : undefined,
   }, [ui.text(n <= value ? "★" : "☆", { size: 19, color: n <= value ? "status-warning" : "text-weaker" }, WRAP)]))
@@ -613,6 +628,8 @@ export function datetimeBlock(env: Env, d: Rec, path: string): UiNode {
   const store = fieldStore(env, path, fields)
   const attempted = getS(env, path, "attempted", () => false)
   const sentText = getS<string>(env, path, "sent", () => "")
+  const before = answered(env, path)
+  if (before !== undefined && before !== sentText) return sentCard(plain(label), before.startsWith(`${plain(label)}: `) ? before.slice(plain(label).length + 2) : before)
   const errors = attempted ? store.errors(fields) : {}
   if (range && attempted && !errors.end) {
     const a = str(store.get(fields[0])).trim()
@@ -636,8 +653,13 @@ export function datetimeBlock(env: Env, d: Rec, path: string): UiNode {
     }
     const m = message()
     if (getS<string>(env, path, "sent", () => "") === m) return
+    // Sent from here already: changing it is a new reply, not a second answer to the first
+    const again = getS<string>(env, path, "sent", () => "") !== ""
     setS(env, path, "sent", m)
-    env.host.send(m, null)
+    if (again) {
+      setAnswered(env, path, m)
+      env.host.send(m, null)
+    } else replyOnce(env, path, m, m, null)
   }
   return card([
     range ? ui.text(plain(label), LABEL, WRAP) : null,
@@ -687,8 +709,7 @@ export function wizardBlock(env: Env, d: Rec, path: string): UiNode | null {
     }
     setS(env, path, "sent", true)
     const reply: FormReply = { kind: "form", title: plain(heading) || undefined, entries: store.entries(all) }
-    setAnswered(env, path, callbackMessage("", { ...reply, title: undefined }))
-    env.host.send(heading || submitLabel, reply)
+    replyOnce(env, path, callbackMessage("", { ...reply, title: undefined }), heading || submitLabel, reply)
   }
   const names = steps.map((s) => s.title).concat(["Review"])
   const rail = ui.row({ w: "full", gap: 6, align: "center", wrap: true }, names.map((n, i) => ui.row({ gap: 6, align: "center" }, [
@@ -747,8 +768,7 @@ export function commandBlock(env: Env, d: Rec, path: string): UiNode {
         disabled: sent,
         onPress: handler(env, () => {
           if (answered(env, path) !== undefined) return
-          setAnswered(env, path, runLabel)
-          env.host.send(multi ? `Run this:\n${command}` : `Run: ${command}`, null)
+          replyOnce(env, path, runLabel, multi ? `Run this:\n${command}` : `Run: ${command}`, null)
         }),
       }),
       ui.text("Sends the command to the assistant", WEAKER, WRAP),

@@ -35,9 +35,11 @@ export interface Host {
   openSide(url: string): void
   /** Opens a menu beside the element keyed `anchor`; resolves to the picked item's id. */
   menu(anchor: string, label: string, items: MenuEntry[]): Promise<string | null>
-  /** What was answered in a widget (a button's label, a form's text), kept across reloads. */
+  /** What was answered in a widget (a button's label, a form's text), the same on every device. */
   answer(key: string): string | undefined
   setAnswer(key: string, value: string | undefined): void
+  /** Sends a reply that can be given once. `refused` runs when another device answered first. */
+  reply(key: string, value: string, label: string, payload: unknown, refused: () => void): void
 }
 
 export interface EmbedView {
@@ -89,7 +91,7 @@ export function setS(env: Env, path: string, name: string, value: unknown): void
   env.host.bump(env.st)
 }
 
-/** What this widget sent, if anything, also before a reload. */
+/** What this widget sent, if anything, also before a reload or from another device. */
 export function answered(env: Env, path: string): string | undefined {
   return env.host.answer(`${env.key}|${path}`)
 }
@@ -97,6 +99,24 @@ export function answered(env: Env, path: string): string | undefined {
 export function setAnswered(env: Env, path: string, value: string | undefined): void {
   env.host.setAnswer(`${env.key}|${path}`, value)
   env.host.bump(env.st)
+}
+
+/** Answers the widget once, for every device. */
+export function replyOnce(env: Env, path: string, value: string, label: string, payload: unknown): void {
+  env.host.reply(`${env.key}|${path}`, value, label, payload, () => {
+    delete env.st.ui[`${path}:sent`]
+    env.host.bump(env.st)
+  })
+  env.host.bump(env.st)
+}
+
+/** Runs `take` when the widget's shared answer is new to this window: sent before a reload, or from another device. */
+export function adopt(env: Env, path: string, take: (value: string) => void): void {
+  const value = answered(env, path)
+  const k = `${path}:adopted`
+  if (env.st.ui[k] === value) return
+  env.st.ui[k] = value
+  if (value !== undefined) take(value)
 }
 
 export function handler(env: Env, fn: (ev: UiEvent) => void): UiHandler {

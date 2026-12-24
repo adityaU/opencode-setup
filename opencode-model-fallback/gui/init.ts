@@ -132,7 +132,7 @@ export default plugin.defineWindow((ctx) => {
       { id: `slot-${index}`, title: label, description: SLOTS[index]?.description },
       ui.col({ gap: 6, align: "end" }, [
         ui.select({
-          key: `model-${index}`, label: `${label} model`, w: width, value: slot ? keyOf(slot) : NONE, options,
+          key: `model-${index}`, label: `${label} model`, maxW: width, value: slot ? keyOf(slot) : NONE, options,
           onChange: view.Handler((ev) => {
             const picked = byKey.get(String(ev.value))
             if (picked) put({ providerID: picked.providerID, id: picked.id })
@@ -141,7 +141,7 @@ export default plugin.defineWindow((ctx) => {
         }),
         slot && model && model.variants.length > 0
           ? ui.select({
-              key: `effort-${index}`, label: `${label} effort`, w: width, value: slot.variant ?? DEFAULT_EFFORT,
+              key: `effort-${index}`, label: `${label} effort`, maxW: width, value: slot.variant ?? DEFAULT_EFFORT,
               options: [{ value: DEFAULT_EFFORT, label: "Default effort" }, ...model.variants.map((id) => ({ value: id, label: `${id.charAt(0).toUpperCase()}${id.slice(1)} effort` }))],
               onChange: view.Handler((ev) => {
                 const variant = String(ev.value)
