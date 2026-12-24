@@ -129,12 +129,13 @@ export default plugin.defineWindow((ctx) => {
     if (!alive(pty)) {
       const directory = Sessions.Get(sessionID)?.directory
       if (!directory || !Terminal.Available()) return null
-      // A login shell finds mise's nvim; the session id lets the bridge skip discovery.
+      // The user's own login shell (zsh here, bash on the Linux server) finds mise's nvim; the
+      // session id lets the bridge skip discovery.
       pty = Terminal.Create({
         directory,
         title: "nvim",
-        command: "/bin/zsh",
-        args: ["-lic", `OPENCODE_SESSION_ID=${sessionID} nvim; exec /bin/zsh -l`],
+        command: "/bin/sh",
+        args: ["-c", `exec "\${SHELL:-/bin/sh}" -lic 'OPENCODE_SESSION_ID=${sessionID} nvim; exec "\${SHELL:-/bin/sh}" -l'`],
       })
       paneIds.Set({ ...paneIds.Get(), [sessionID]: pty.Id })
     }
