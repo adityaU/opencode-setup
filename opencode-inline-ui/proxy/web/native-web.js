@@ -22,7 +22,7 @@
 // of its menus or dialogs is open the bars stay and dim, and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 7
+  const VERSION = 8
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -69,12 +69,19 @@
         // Not redefinable here: the app keeps its touch row
       }
     }
+    // Answer as a laptop: a coarse or non-hovering pointer never matches, a fine or hovering one
+    // always does. (Rewriting "coarse" to "fine" answered the wrong question on laptops, which
+    // then drew the phone row.)
+    const NEVER = "((pointer: fine) and (pointer: coarse))"
+    const ALWAYS = "((pointer: fine) or (pointer: coarse) or (pointer: none))"
     const matchMedia = window.matchMedia.bind(window)
     window.matchMedia = (query) =>
       matchMedia(
-        String(query)
-          .replace(/\((any-)?pointer:\s*coarse\)/g, "(pointer: fine)")
-          .replace(/\((any-)?hover:\s*none\)/g, "(hover: hover)"),
+        String(query).replace(/\((?:any-)?(pointer|hover):\s*(coarse|none|fine|hover)\)/g, (feature, kind, value) => {
+          if (value === "coarse" || (kind === "hover" && value === "none")) return NEVER
+          if (value === "fine" || value === "hover") return ALWAYS
+          return feature
+        }),
       )
   }
 

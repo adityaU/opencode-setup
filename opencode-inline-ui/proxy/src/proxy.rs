@@ -11,7 +11,7 @@ use hyper::header::{
     AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderName, HeaderValue,
     IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN, PRAGMA, RANGE, TRANSFER_ENCODING,
-    UPGRADE, WWW_AUTHENTICATE,
+    UPGRADE, VARY, WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
@@ -504,14 +504,29 @@ fn is_upgrade_request(req: &Request<Incoming>) -> bool {
 }
 
 fn may_return_html(req: &Request<Incoming>) -> bool {
-    if req.method() != Method::GET {
-        return false;
-    }
-    let path = req.uri().path();
+    req.method() == Method::GET && page_request(req.uri().path(), req.headers())
+}
+
+/// Whether a GET for `path` may be a page load (so the app's HTML, which gets injected).
+fn page_request(path: &str, headers: &hyper::HeaderMap) -> bool {
     if path.starts_with("/api/") || path.starts_with("/assets/") || path.starts_with("/_") {
         return false;
     }
-    req.headers()
+    // Files (the 29 MB app_bg.wasm, scripts, fonts) keep upstream's compression and
+    // revalidation: the HTML path asks for them uncompressed and drops If-None-Match
+    let file = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| !ext.eq_ignore_ascii_case("html") && !ext.eq_ignore_ascii_case("htm"));
+    if file {
+        return false;
+    }
+    // Browsers say what a request is for; only pages can be the app's HTML
+    if let Some(dest) = headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) {
+        return matches!(dest, "document" | "iframe" | "empty");
+    }
+    headers
         .get(ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_none_or(|a| a.contains("text/html") || a.contains("*/*"))
@@ -827,6 +842,7 @@ async fn rewrite_messages_response(
     client_origin: Option<HeaderValue>,
     upstream_origin: &str,
     client: Client,
+    gzip: bool,
 ) -> Response<ProxyBody> {
     let (mut parts, body) = upstream_res.into_parts();
     let Ok(collected) = body.collect().await else {
@@ -835,6 +851,10 @@ async fn rewrite_messages_response(
     let raw = collected.to_bytes();
     let out_bytes = tool_cards::rewrite_messages_json(&raw, client)
         .map_or(raw, Bytes::from);
+    // History pages run to megabytes of tool output; upstream would have compressed them
+    let gzipped = (gzip && out_bytes.len() > MIN_GZIP_BYTES).then(|| gzip_bytes(&out_bytes)).flatten();
+    let compressed = gzipped.is_some();
+    let out_bytes = gzipped.map_or(out_bytes, Bytes::from);
     parts.headers.remove(CONTENT_LENGTH);
     parts.headers.remove(TRANSFER_ENCODING);
     parts.headers.remove(CONTENT_ENCODING);
@@ -844,10 +864,38 @@ async fn rewrite_messages_response(
     parts
         .headers
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if compressed {
+        parts.headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        parts.headers.insert(VARY, HeaderValue::from_static("accept-encoding, Origin"));
+    }
     if let Ok(len_val) = HeaderValue::from_str(&out_bytes.len().to_string()) {
         parts.headers.insert(CONTENT_LENGTH, len_val);
     }
     Response::from_parts(parts, full_body(out_bytes))
+}
+
+const MIN_GZIP_BYTES: usize = 8 * 1024;
+
+fn gzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 6), flate2::Compression::new(4));
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+/// Whether the client takes gzip (`Accept-Encoding`, before it is forced to identity upstream).
+fn accepts_gzip(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get_all(ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|coding| {
+            let mut parts = coding.split(';');
+            let name = parts.next().unwrap_or_default().trim();
+            let refused = parts.any(|p| matches!(p.trim(), "q=0" | "q=0.0" | "q=0.00" | "q=0.000"));
+            (name.eq_ignore_ascii_case("gzip") || name == "*") && !refused
+        })
 }
 
 /// The event stream's own credentials, for reading a session's history on its behalf.
@@ -983,6 +1031,7 @@ pub async fn handle_request(
         && *req.method() == Method::GET
         && tool_cards::is_event_stream_path(req.uri().path());
     let client = client_kind(req.headers());
+    let gzip = wants_messages && accepts_gzip(req.headers());
     // The event stream reads busy sessions' history with its own credentials (header values
     // share their bytes, so these copies are cheap)
     let history = wants_sse.then(|| HistoryAccess {
@@ -1068,6 +1117,7 @@ pub async fn handle_request(
             client_origin,
             &config.upstream_origin,
             client,
+            gzip,
         )
         .await);
     }
@@ -1149,7 +1199,35 @@ async fn handle_source_request(req: Request<Incoming>, config: &ProxyConfig, is_
 
 #[cfg(test)]
 mod tests {
-    use super::{inject_into_html, is_local_cors_origin, is_loopback_authority, rewrite_upstream_uri};
+    use super::{accepts_gzip, inject_into_html, is_local_cors_origin, is_loopback_authority, page_request, rewrite_upstream_uri};
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> hyper::HeaderMap {
+        let mut map = hyper::HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, hyper::header::HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    #[test]
+    fn only_page_loads_take_the_html_path() {
+        let fetch = headers(&[("accept", "*/*"), ("sec-fetch-dest", "empty")]);
+        assert!(!page_request("/app_bg.wasm", &fetch));
+        assert!(!page_request("/fonts/InterVariable.woff2", &headers(&[("accept", "*/*")])));
+        assert!(!page_request("/app.js", &headers(&[("sec-fetch-dest", "script")])));
+        assert!(page_request("/", &headers(&[("accept", "text/html"), ("sec-fetch-dest", "document")])));
+        assert!(page_request("/session/ses_1", &headers(&[("accept", "text/html")])));
+        assert!(page_request("/index.html", &headers(&[])));
+    }
+
+    #[test]
+    fn reads_gzip_from_accept_encoding() {
+        assert!(accepts_gzip(&headers(&[("accept-encoding", "gzip, deflate, br, zstd")])));
+        assert!(accepts_gzip(&headers(&[("accept-encoding", "br;q=1, gzip;q=0.5")])));
+        assert!(!accepts_gzip(&headers(&[("accept-encoding", "br, gzip;q=0")])));
+        assert!(!accepts_gzip(&headers(&[("accept-encoding", "identity")])));
+        assert!(!accepts_gzip(&headers(&[])));
+    }
 
     #[test]
     fn browser_first_history_page_keeps_recent_tool_steps_together() {
