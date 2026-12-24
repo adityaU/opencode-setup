@@ -12,6 +12,8 @@ import ui from "@opencode/ui"
 let tint: (c: Color, alpha: number) => Color = (c) => c
 
 const PROXY = "http://127.0.0.1:4096"
+/** A preview token is asked for again after this long; the proxy honours it for a day. */
+const ACCESS_TTL_MS = 12 * 60 * 60 * 1000
 /** Frames are drawn at this many pixels per point (Retina). */
 const DEVICE_SCALE = 2
 /** Previews kept at once; the least recently shown goes first. */
@@ -53,6 +55,63 @@ export interface FileServices {
   readonly Audio: AudioService | null
   /** Theme colour with alpha, from the plugin's own palette helper. */
   readonly tint: (c: Color, alpha: number) => Color
+  /** Where the preview routes are, on Web: the session's server, with a token for them. Null on
+   * Desktop, which uses this machine's proxy. Asked again once a token stops working. */
+  readonly proxy: (() => Promise<ProxyAccess | null>) | null
+}
+
+/** A proxy's preview routes: its base URL and the token that opens them, if it needs one. */
+export interface ProxyAccess {
+  readonly url: string
+  readonly token: string | null
+}
+
+const LOCAL_PROXY: ProxyAccess = { url: PROXY, token: null }
+
+// The proxy previews load from: this machine's until `webProxy` has answered
+let proxyAsk: (() => Promise<ProxyAccess | null>) | null = null
+let access: ProxyAccess = LOCAL_PROXY
+let accessAsk: Promise<ProxyAccess> | null = null
+let accessAt = 0
+/** The proxy to load previews from, asking for it first (or again, when `fresh` or old). Shared by
+ * the plugin's previews, so a PDF widget's file finds the same proxy. */
+function ensureAccess(fresh = false): Promise<ProxyAccess> {
+  const ask = proxyAsk
+  if (!ask) return Promise.resolve(LOCAL_PROXY)
+  if (!accessAsk || fresh || Date.now() - accessAt > ACCESS_TTL_MS) {
+    accessAt = Date.now()
+    accessAsk = ask().then(
+      (a) => (access = a ?? LOCAL_PROXY),
+      () => (access = LOCAL_PROXY),
+    )
+  }
+  return accessAsk
+}
+/** A preview route's URL on the current proxy. */
+function route(path: string, q: string): string {
+  return `${access.url}${path}?${q}${access.token ? `&t=${access.token}` : ""}`
+}
+
+
+/** A file's preview URL on the current proxy. */
+export function previewUrl(path: string): string {
+  return route("/_inline-ui/preview", `path=${encodeURIComponent(path)}`)
+}
+
+/** On Web, previews come from the proxy in front of the window's server, opened with a token it
+ * gives the app's own signed-in request: this machine's address is the phone's or the browser's,
+ * not the server's. Null on Desktop, which uses this machine's proxy. */
+export function webProxy(ctx: WindowContext): (() => Promise<ProxyAccess | null>) | null {
+  if (ctx.GetService("App").Platform !== "web") return null
+  const Server = ctx.GetService("Server")
+  const Servers = ctx.GetService("Servers")
+  return async () => {
+    const url = Servers.Endpoint()?.url.replace(/\/+$/, "")
+    if (!url) return null
+    const res = await Server.RequestAsync<{ token?: string }>("GET", "/_inline-ui/preview-token")
+    const token = res.ok ? res.json?.token : undefined
+    return token ? { url, token } : null
+  }
 }
 
 interface MeshMeta {
@@ -413,6 +472,8 @@ export interface FilePreviews {
 /** The previews, without registering them as file viewers. */
 export function createFilePreviews(ctx: WindowContext, svc: FileServices): FilePreviews {
   tint = svc.tint
+  proxyAsk = svc.proxy
+  if (proxyAsk) void ensureAccess()
   const changed = ctx.CreateSignal()
   const files = new Map<string, FileEntry>()
   const embeds = new Map<string, EmbedEntry>()
@@ -461,18 +522,23 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
 
   // ── Loading ──
 
-  function load(f: FileEntry): void {
+  function load(f: FileEntry, retried = false): void {
     const seq = ++f.seq
     f.status = { s: "loading" }
     redraw()
-    const url = `${PROXY}/_inline-ui/preview?${query(f.path, f.directory)}`
     task.spawn(async () => {
       let next: Status
+      await ensureAccess(retried)
+      if (seq !== f.seq) return
+      const url = route("/_inline-ui/preview", query(f.path, f.directory))
+      // A token the proxy no longer honours (it restarted): ask for a new one, once
+      const stale = (status: number) => status === 401 && !retried && proxyAsk !== null
       try {
         if (AUDIO_EXTS.indexOf(f.ext) >= 0) {
-          const info = `${PROXY}/_inline-ui/audio/info?${query(f.path, f.directory)}&bins=${WAVE_BINS}`
+          const info = route("/_inline-ui/audio/info", `${query(f.path, f.directory)}&bins=${WAVE_BINS}`)
           const res = await svc.Http.FetchAsync<AudioMeta>({ url: info, timeout: 120 })
           if (seq !== f.seq) return
+          if (stale(res.status)) return load(f, true)
           if (!res.ok || !res.json || !Array.isArray(res.json.peaks)) throw new Error(res.ok ? "The proxy sent no audio details." : await failure(info, res))
           f.status = { s: "ready", data: { kind: "audio", meta: res.json } }
           redraw()
@@ -481,6 +547,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
         // The headers say what the proxy made (and it keeps the result), so a mesh or a document needs no body here.
         const head = await svc.Http.FetchAsync({ url, method: "HEAD", timeout: 120 })
         if (seq !== f.seq) return
+        if (stale(head.status)) return load(f, true)
         if (!head.ok) throw new Error(await failure(url, head))
         const kind = (head.headers["x-ocui-preview-kind"] || "").toLowerCase()
         const meta = head.headers["x-ocui-preview-meta"]
@@ -512,7 +579,11 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
   }
 
   async function failure(url: string, res: HttpResponse): Promise<string> {
-    if (res.status === 0) return `The local web proxy isn't answering (${PROXY}). Start it with start-opencode-web.sh.`
+    if (res.status === 0) {
+      return access.token
+        ? `The web proxy isn't answering (${access.url}).`
+        : `The local web proxy isn't answering (${PROXY}). Start it with start-opencode-web.sh.`
+    }
     // A HEAD reply has no body; ask again for the reason.
     let text = (res.text || "").trim()
     if (!text) {
@@ -551,7 +622,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     const h = Math.max(16, Math.round(v.h * DEVICE_SCALE))
     const c = v.cam
     const bg = bgHex()
-    return `${PROXY}/_inline-ui/mesh/frame?${query(f.path, f.directory)}&w=${w}&h=${h}&ss=${sharp ? 2 : 1}` +
+    return route("/_inline-ui/mesh/frame", `${query(f.path, f.directory)}&w=${w}&h=${h}&ss=${sharp ? 2 : 1}`) +
       `&yaw=${c.yaw.toFixed(4)}&pitch=${c.pitch.toFixed(4)}&dist=${c.dist.toFixed(4)}&panx=${c.panX.toFixed(4)}&pany=${c.panY.toFixed(4)}` +
       `&mode=${v.mode}&grid=${v.grid ? 1 : 0}&light=${isLight() ? 1 : 0}${bg ? `&bg=${bg}` : ""}&fmt=${sharp ? "png" : "jpeg"}`
   }
@@ -618,7 +689,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
             redraw()
           }
         } else if (!v.shown || !v.error) {
-          v.error = res.status === 0 ? `The local web proxy isn't answering (${PROXY}).` : (res.text || "").trim() || `HTTP ${res.status}`
+          v.error = res.status === 0 ? `The web proxy isn't answering (${access.url}).` : (res.text || "").trim() || `HTTP ${res.status}`
           redraw()
         }
       } catch (err) {
@@ -1041,7 +1112,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
   const audioUi = new Map<string, { hover: number }>()
 
   function streamUrl(f: FileEntry): string {
-    return `${PROXY}/_inline-ui/audio/stream?${query(f.path, f.directory)}`
+    return route("/_inline-ui/audio/stream", query(f.path, f.directory))
   }
 
   function pollPlayer(run: number): void {

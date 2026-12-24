@@ -9,7 +9,7 @@ import { type BlockState, type EmbedView, type Env, type Host, type ImageRef, er
 import { renderPayload, renderStreaming } from "./render"
 import { DEMO_PAYLOAD } from "./demo"
 import { createLiveStore, proxyFetcher } from "./live"
-import { registerFileViewers } from "./files"
+import { registerFileViewers, webProxy } from "./files"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"]
 const MAX_STATES = 400
@@ -536,7 +536,7 @@ export default plugin.defineWindow((ctx) => {
   } catch {
     Audio = null
   }
-  registerFileViewers(ctx, { Http, Images, Theme, Workspace: ctx.GetService("Workspace"), Embeds, open, Audio, tint })
+  registerFileViewers(ctx, { Http, Images, Theme, Workspace: ctx.GetService("Workspace"), Embeds, open, Audio, tint, proxy: webProxy(ctx) })
 
   ctx.AddCommand({
     id: "demo",

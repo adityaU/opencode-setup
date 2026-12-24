@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod mesh;
 mod preview;
+mod preview_token;
 mod proxy;
 mod render3d;
 mod sources;

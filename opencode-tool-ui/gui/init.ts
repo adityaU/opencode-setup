@@ -7,7 +7,7 @@ import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { parseToolCardsNdjson } from "./ndjson"
 import { renderToolRow, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
-import { createFilePreviews } from "./previews"
+import { createFilePreviews, webProxy } from "./previews"
 import type { ToolRecord } from "./classify"
 import { groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
 
@@ -420,6 +420,7 @@ export default plugin.defineWindow((ctx) => {
     // No Open button: the card's file name already opens the file (side panel or Neovim).
     open: null,
     tint,
+    proxy: webProxy(ctx),
   })
   const previewScopes = new Set<string>()
   const tracedPreviews = new Set<string>()

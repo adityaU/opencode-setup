@@ -15,6 +15,7 @@ import {
 import { comparisonBlock, countdownBlock, jsonBlock, kanbanBlock, logBlock } from "./structured"
 import { liveRequest, renderLive } from "./live"
 import { diffBlock } from "./diff"
+import { previewUrl } from "./files"
 
 const MAX_DEPTH = 12
 
@@ -1243,8 +1244,8 @@ function videoBlock(env: Env, d: Rec): UiNode | null {
   ])
 }
 
-/** Where an embedded web view can read a PDF: https and loopback directly, files on this machine through
- *  the local web proxy's preview route. Empty when the web view's URL policy would refuse it. */
+/** Where an embedded web view can read a PDF: https and loopback directly, files on the session's machine through
+ *  its web proxy's preview route. Empty when the web view's URL policy would refuse it. */
 function embeddableUrl(url: string): string {
   const u = url.trim()
   if (/^https:\/\//i.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(u)) return u
@@ -1258,7 +1259,7 @@ function embeddableUrl(url: string): string {
   } else if (u.startsWith("/") && !u.startsWith("//")) {
     path = u
   }
-  return path ? `http://127.0.0.1:4096/_inline-ui/preview?path=${encodeURIComponent(path)}` : ""
+  return path ? previewUrl(path) : ""
 }
 
 function pdfBlock(env: Env, d: Rec): UiNode | null {

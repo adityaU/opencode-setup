@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 use crate::audio;
 use crate::config::ProxyConfig;
 use crate::preview::{self, PreviewError, PreviewKind};
+use crate::preview_token;
 use crate::render3d;
 use crate::tool_cards::{self, Client, SseCardRewriter};
 
@@ -110,13 +111,94 @@ fn is_trusted_local_request(req: &Request<Incoming>) -> bool {
     host_ok && origin_ok
 }
 
-fn attach_preview_cors(headers: &mut hyper::HeaderMap, origin: Option<&HeaderValue>) {
-    if let Some(orig) = origin
-        && let Ok(s) = orig.to_str()
-        && is_local_cors_origin(s)
-        && let Ok(val) = HeaderValue::from_str(s)
+/// A preview request's `Origin` when the preview routes may answer it across origins: a local
+/// page (Desktop's renderer, a loopback page), or any page when the URL carries a valid preview
+/// token. Only this may reach `Access-Control-Allow-Origin`.
+#[derive(Clone, Copy)]
+struct CorsOrigin<'a>(Option<&'a HeaderValue>);
+
+/// The preview token in the request's URL, when it is one this proxy issued and still honours.
+fn has_preview_token(req: &Request<Incoming>, config: &ProxyConfig) -> bool {
+    req.uri()
+        .query()
+        .and_then(preview_token::query_token)
+        .is_some_and(|token| config.preview_tokens.is_valid(token))
+}
+
+fn cors_origin<'a>(req: &'a Request<Incoming>, config: &ProxyConfig) -> CorsOrigin<'a> {
+    let origin = req.headers().get(ORIGIN);
+    let local = origin.is_some_and(|o| o.to_str().is_ok_and(is_local_cors_origin));
+    CorsOrigin(origin.filter(|_| local || has_preview_token(req, config)))
+}
+
+/// `/_inline-ui/preview-token`: a preview token for a client the upstream server accepts, as
+/// `{"token", "expiresIn"}`. Any page may ask, since another server's Web page asks this one, but
+/// only with credentials it sends itself: the answer never allows cookies across origins, so a
+/// foreign page can't use the browser's own session to read a token.
+async fn handle_preview_token_request(
+    req: &Request<Incoming>,
+    config: &ProxyConfig,
+    is_loopback: bool,
+) -> Response<ProxyBody> {
+    let cors = |headers: &mut hyper::HeaderMap| {
+        if let Some(origin) = req.headers().get(ORIGIN).and_then(|o| HeaderValue::from_bytes(o.as_bytes()).ok()) {
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            headers.insert(VARY, HeaderValue::from_static("Origin"));
+        }
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, OPTIONS"));
+        if let Some(asked) = req
+            .headers()
+            .get("access-control-request-headers")
+            .and_then(|h| HeaderValue::from_bytes(h.as_bytes()).ok())
+        {
+            headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, asked);
+        }
+    };
+    let respond = |status: StatusCode, body: String| {
+        let mut res = Response::new(full_body(Bytes::from(body)));
+        *res.status_mut() = status;
+        let headers = res.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        cors(headers);
+        res
+    };
+    if *req.method() == Method::OPTIONS {
+        return respond(StatusCode::NO_CONTENT, String::new());
+    }
+    if *req.method() != Method::GET {
+        return respond(StatusCode::METHOD_NOT_ALLOWED, r#"{"error":"Method not allowed"}"#.to_owned());
+    }
+    let trusted = is_loopback && is_trusted_local_request(req);
+    if !trusted && !verify_upstream_auth(req, config).await {
+        return respond(StatusCode::UNAUTHORIZED, r#"{"error":"Unauthorized"}"#.to_owned());
+    }
+    match config.preview_tokens.issue() {
+        Ok(token) => respond(
+            StatusCode::OK,
+            serde_json::json!({ "token": token.to_hex(), "expiresIn": preview_token::TOKEN_TTL.as_secs() }).to_string(),
+        ),
+        Err(err) => respond(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("No token: {err}") }).to_string(),
+        ),
+    }
+}
+
+/// Whether a preview route may serve this request: a trusted loopback request, a valid preview
+/// token, or credentials the upstream server accepts.
+async fn preview_authorized(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> bool {
+    (is_loopback && is_trusted_local_request(req))
+        || has_preview_token(req, config)
+        || verify_upstream_auth(req, config).await
+}
+
+fn attach_preview_cors(headers: &mut hyper::HeaderMap, origin: CorsOrigin<'_>) {
+    if let Some(val) = origin.0
+        && let Ok(val) = HeaderValue::from_bytes(val.as_bytes())
     {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
     }
     headers.insert(
         ACCESS_CONTROL_ALLOW_METHODS,
@@ -171,7 +253,7 @@ async fn handle_preview_request(
     config: &ProxyConfig,
     is_loopback: bool,
 ) -> Response<ProxyBody> {
-    let origin = req.headers().get(ORIGIN);
+    let origin = cors_origin(req, config);
     if *req.method() == Method::OPTIONS {
         let mut res = Response::new(full_body(Bytes::new()));
         *res.status_mut() = StatusCode::NO_CONTENT;
@@ -183,8 +265,7 @@ async fn handle_preview_request(
         return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
     }
 
-    let trusted = is_loopback && is_trusted_local_request(req);
-    if !trusted && !verify_upstream_auth(req, config).await {
+    if !preview_authorized(req, config, is_loopback).await {
         let mut res = plain_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
         attach_preview_cors(res.headers_mut(), origin);
         return res;
@@ -226,7 +307,7 @@ async fn handle_preview_request(
     }
 }
 
-fn preview_error_response(err: PreviewError, origin: Option<&HeaderValue>) -> Response<ProxyBody> {
+fn preview_error_response(err: PreviewError, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
     let (status, msg): (StatusCode, String) = match err {
         PreviewError::BadRequest(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")),
         PreviewError::Forbidden(m) => (StatusCode::FORBIDDEN, format!("{m}\n")),
@@ -253,7 +334,7 @@ async fn handle_mesh_frame_request(
     config: &ProxyConfig,
     is_loopback: bool,
 ) -> Response<ProxyBody> {
-    let origin = req.headers().get(ORIGIN);
+    let origin = cors_origin(req, config);
     if *req.method() == Method::OPTIONS {
         let mut res = Response::new(full_body(Bytes::new()));
         *res.status_mut() = StatusCode::NO_CONTENT;
@@ -265,8 +346,7 @@ async fn handle_mesh_frame_request(
         return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
     }
 
-    let trusted = is_loopback && is_trusted_local_request(req);
-    if !trusted && !verify_upstream_auth(req, config).await {
+    if !preview_authorized(req, config, is_loopback).await {
         let mut res = plain_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
         attach_preview_cors(res.headers_mut(), origin);
         return res;
@@ -340,7 +420,7 @@ async fn gate_preview_route(
     config: &ProxyConfig,
     is_loopback: bool,
 ) -> Result<(), Response<ProxyBody>> {
-    let origin = req.headers().get(ORIGIN);
+    let origin = cors_origin(req, config);
     if *req.method() == Method::OPTIONS {
         let mut res = Response::new(full_body(Bytes::new()));
         *res.status_mut() = StatusCode::NO_CONTENT;
@@ -353,8 +433,7 @@ async fn gate_preview_route(
             "Method not allowed\n",
         ));
     }
-    let trusted = is_loopback && is_trusted_local_request(req);
-    if !trusted && !verify_upstream_auth(req, config).await {
+    if !preview_authorized(req, config, is_loopback).await {
         let mut res = plain_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
         attach_preview_cors(res.headers_mut(), origin);
         return Err(res);
@@ -362,7 +441,7 @@ async fn gate_preview_route(
     Ok(())
 }
 
-fn bad_audio_query(err: audio::AudioQueryError, origin: Option<&HeaderValue>) -> Response<ProxyBody> {
+fn bad_audio_query(err: audio::AudioQueryError, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
     let mut res = plain_response(StatusCode::BAD_REQUEST, err.message());
     attach_preview_cors(res.headers_mut(), origin);
     res
@@ -377,7 +456,7 @@ async fn handle_audio_info_request(
     if let Err(res) = gate_preview_route(req, config, is_loopback).await {
         return res;
     }
-    let origin = req.headers().get(ORIGIN);
+    let origin = cors_origin(req, config);
     let info_req = match audio::InfoRequest::parse(req.uri().query().unwrap_or("")) {
         Ok(r) => r,
         Err(err) => return bad_audio_query(err, origin),
@@ -410,7 +489,7 @@ async fn handle_audio_stream_request(
     if let Err(res) = gate_preview_route(req, config, is_loopback).await {
         return res;
     }
-    let origin = req.headers().get(ORIGIN);
+    let origin = cors_origin(req, config);
     let target = match audio::AudioTarget::parse(req.uri().query().unwrap_or("")) {
         Ok(t) => t,
         Err(err) => return bad_audio_query(err, origin),
@@ -1012,6 +1091,9 @@ pub async fn handle_request(
     }
     if req.uri().path() == "/_inline-ui/preview" {
         return Ok(handle_preview_request(&req, &config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/preview-token" {
+        return Ok(handle_preview_token_request(&req, &config, is_loopback).await);
     }
     if req.uri().path() == "/_inline-ui/mesh/frame" {
         return Ok(handle_mesh_frame_request(&req, &config, is_loopback).await);

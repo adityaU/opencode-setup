@@ -24,7 +24,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 10
+  const VERSION = 11
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -101,6 +101,8 @@ html.ocx-nav {
   transition: --ocx-hide 260ms var(--ocx-ease);
 }
 html.ocx-nav.ocx-keyboard { --ocx-bar: 0px; }
+/* What shows past the canvas, under the system bars, is the bars' colour too */
+html.ocx-nav, html.ocx-nav body { background: var(--ocx-bg); }
 html.ocx-nav canvas {
   top: calc(-1 * var(--ocx-shift)) !important;
   bottom: auto !important;
@@ -545,6 +547,30 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       return true
     }
 
+    // ── System bars ──
+    // Installed as an app, the phone's status bar takes the page's theme colour and its gesture area
+    // the page background. Both get the title and tab bars' colour, so the app reads as one surface.
+    let pageThemeMetas = null
+    function syncSystemBars(on) {
+      const color = on ? root.style.getPropertyValue("--ocx-bg").trim() : ""
+      let ours = document.querySelector('meta[name="theme-color"][data-ocx]')
+      if (color) {
+        if (!ours) {
+          pageThemeMetas = [...document.querySelectorAll('meta[name="theme-color"]')]
+          for (const meta of pageThemeMetas) meta.remove()
+          ours = document.createElement("meta")
+          ours.name = "theme-color"
+          ours.setAttribute("data-ocx", "")
+          document.head.append(ours)
+        }
+        if (ours.content !== color) ours.content = color
+      } else if (ours) {
+        ours.remove()
+        if (pageThemeMetas) document.head.append(...pageThemeMetas)
+        pageThemeMetas = null
+      }
+    }
+
     // ── Layout pass ──
     let shift = 0
     let a11yRoot = null
@@ -567,6 +593,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       hidden = false
       menuOpen = false
       lastTimelineBottom = null
+      syncSystemBars(false)
     }
 
     /** Where the project row right under the tabs ends (its button plus the same padding below as
@@ -689,6 +716,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       if (!plusOn && menuOpen) setMenu(false)
 
       root.classList.add("ocx-nav")
+      syncSystemBars(true)
     }
 
     let queued = false

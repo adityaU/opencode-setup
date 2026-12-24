@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::preview_token::PreviewTokens;
+
 #[derive(Debug)]
 pub enum ConfigError {
     InvalidBindAddr(String),
@@ -56,6 +58,8 @@ pub struct ProxyConfig {
     pub upstream_authority: String,
     pub upstream_origin: String,
     pub assets: Arc<StaticAssets>,
+    /// Tokens that open the preview routes to the Web app.
+    pub preview_tokens: PreviewTokens,
 }
 
 impl ProxyConfig {
@@ -89,6 +93,7 @@ impl ProxyConfig {
             upstream_authority,
             upstream_origin,
             assets,
+            preview_tokens: PreviewTokens::default(),
         })
     }
 }
