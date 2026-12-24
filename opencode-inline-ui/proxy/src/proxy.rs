@@ -986,9 +986,13 @@ fn rewrite_sse_response(
 /// Rune clients (the Web app and Desktop) share one reducer, so both get converted
 /// history and per-update card snapshots.
 fn client_kind(headers: &hyper::HeaderMap) -> Client {
-    // Same-origin browser fetches carry this header.
+    // Browser fetches carry this header. The Web app also reaches this server from another
+    // server's page (opencode.tail… showing this Mac's sessions through macopencode.tail…): a
+    // cross-origin fetch, which names its page in `Origin`. A typed-in address (`none`) or a
+    // plain link without one stays native.
     if let Some(site) = headers.get("sec-fetch-site") {
-        return if site == "same-origin" { Client::Browser } else { Client::Other };
+        let app_fetch = site == "same-origin" || ((site == "same-site" || site == "cross-site") && headers.contains_key(ORIGIN));
+        return if app_fetch { Client::Browser } else { Client::Other };
     }
     // Desktop's native client sends `ureq/*` for history and no user agent on `/api/event`.
     // CLI and script clients (`Bun/*`, `node`, `curl/*`) keep the native stream.
@@ -1253,6 +1257,16 @@ mod tests {
         };
         assert_eq!(kind(&[("sec-fetch-site", "same-origin"), ("user-agent", "Mozilla/5.0")]), Client::Browser);
         assert_eq!(kind(&[("sec-fetch-site", "cross-site"), ("user-agent", "Mozilla/5.0")]), Client::Other);
+        assert_eq!(kind(&[("sec-fetch-site", "none"), ("user-agent", "Mozilla/5.0")]), Client::Other);
+        // Another server's Web app showing this server's sessions
+        assert_eq!(
+            kind(&[("sec-fetch-site", "same-site"), ("origin", "https://opencode.tail.example.com")]),
+            Client::Browser
+        );
+        assert_eq!(
+            kind(&[("sec-fetch-site", "cross-site"), ("origin", "https://phone.example")]),
+            Client::Browser
+        );
         assert_eq!(kind(&[("user-agent", "ureq/3.5.0")]), Client::Desktop);
         assert_eq!(kind(&[("accept", "text/event-stream")]), Client::Desktop);
         assert_eq!(kind(&[("user-agent", "Bun/1.3.0")]), Client::Other);
