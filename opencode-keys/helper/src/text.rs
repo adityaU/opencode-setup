@@ -1,0 +1,470 @@
+//! Selecting text with Vim's keys. Positions are characters as the reader sees them; the app counts
+//! UTF-16 units, so each character knows both.
+
+use crate::geometry::Rect;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Where the app drew a block's text. Ranges are UTF-16 units.
+pub trait Ruler {
+    fn line_of(&self, block: usize, unit: usize) -> Option<usize>;
+    fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>>;
+    fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Space,
+    Word,
+    Mark,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    byte: usize,
+    unit: usize,
+    kind: Kind,
+}
+
+/// One paragraph, heading or code block. Never empty.
+#[derive(Debug)]
+pub struct Block {
+    text: String,
+    cells: Vec<Cell>,
+    units: usize,
+}
+
+impl Block {
+    pub fn new(text: String) -> Option<Self> {
+        let mut unit = 0;
+        let cells: Vec<Cell> = text
+            .grapheme_indices(true)
+            .map(|(byte, grapheme)| {
+                let kind = match grapheme.chars().next() {
+                    Some(c) if c.is_whitespace() => Kind::Space,
+                    Some(c) if c.is_alphanumeric() || c == '_' => Kind::Word,
+                    _ => Kind::Mark,
+                };
+                let cell = Cell { byte, unit, kind };
+                unit += grapheme.encode_utf16().count();
+                cell
+            })
+            .collect();
+        (!cells.is_empty()).then_some(Self { text, cells, units: unit })
+    }
+
+    fn last(&self) -> usize {
+        self.cells.len().saturating_sub(1)
+    }
+
+    fn unit(&self, cell: usize) -> usize {
+        self.cells.get(cell).map_or(self.units, |cell| cell.unit)
+    }
+
+    fn byte(&self, cell: usize) -> usize {
+        self.cells.get(cell).map_or(self.text.len(), |cell| cell.byte)
+    }
+
+    fn cell_at(&self, unit: usize) -> usize {
+        self.cells.partition_point(|cell| cell.unit <= unit).saturating_sub(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Pos {
+    block: usize,
+    cell: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordNext,
+    WordBack,
+    WordEnd,
+    LineStart,
+    LineEnd,
+    BlockBack,
+    BlockNext,
+    First,
+    Last,
+}
+
+/// A selection over the blocks of one scrolling part. Both ends are included, as in Vim.
+#[derive(Debug)]
+pub struct Selection {
+    blocks: Vec<Block>,
+    anchor: Pos,
+    head: Pos,
+    lines: bool,
+    /// The column Up and Down keep to.
+    goal: Option<f64>,
+}
+
+impl Selection {
+    /// `None` when there is no such block.
+    pub fn new(blocks: Vec<Block>, start: usize) -> Option<Self> {
+        let at = Pos { block: start, cell: 0 };
+        (start < blocks.len()).then_some(Self { blocks, anchor: at, head: at, lines: false, goal: None })
+    }
+
+    pub fn lines(&self) -> bool {
+        self.lines
+    }
+
+    pub fn toggle_lines(&mut self) {
+        self.lines = !self.lines;
+    }
+
+    pub fn swap_ends(&mut self) {
+        std::mem::swap(&mut self.anchor, &mut self.head);
+        self.goal = None;
+    }
+
+    /// Drops the selected part and starts again at the cursor.
+    pub fn restart(&mut self) {
+        self.anchor = self.head;
+        self.lines = false;
+    }
+
+    pub fn apply(&mut self, motion: Motion, ruler: &impl Ruler) {
+        let vertical = matches!(motion, Motion::Up | Motion::Down);
+        if vertical && self.goal.is_none() {
+            self.goal = self.caret(ruler).map(|area| area.x);
+        }
+        if let Some(to) = self.target(motion, ruler) {
+            self.head = to;
+        }
+        if !vertical {
+            self.goal = None;
+        }
+    }
+
+    fn target(&self, motion: Motion, ruler: &impl Ruler) -> Option<Pos> {
+        let head = self.head;
+        match motion {
+            Motion::Left => self.before(head),
+            Motion::Right => self.after(head),
+            Motion::Up | Motion::Down => self.vertical(motion == Motion::Down, ruler),
+            Motion::WordNext => {
+                let kind = self.kind(head)?;
+                let mut at = head;
+                loop {
+                    let next = self.after(at)?;
+                    let here = self.kind(next)?;
+                    let gap = next.block != at.block || self.kind(at)? == Kind::Space;
+                    at = next;
+                    if here != Kind::Space && (here != kind || gap) {
+                        return Some(at);
+                    }
+                }
+            }
+            Motion::WordEnd => {
+                let mut at = self.after(head)?;
+                while self.kind(at)? == Kind::Space {
+                    at = self.after(at)?;
+                }
+                Some(self.run(at, Self::after))
+            }
+            Motion::WordBack => {
+                let mut at = self.before(head)?;
+                while self.kind(at)? == Kind::Space {
+                    at = self.before(at)?;
+                }
+                Some(self.run(at, Self::before))
+            }
+            Motion::LineStart => Some(Pos { cell: self.line(head, ruler)?.start, ..head }),
+            Motion::LineEnd => {
+                let block = self.blocks.get(head.block)?;
+                let line = self.line(head, ruler)?;
+                // The line break itself isn't a place to stop at.
+                let end = line.clone().rev().find(|&cell| block.cells.get(cell).is_some_and(|c| c.kind != Kind::Space));
+                Some(Pos { cell: end.unwrap_or(line.start), ..head })
+            }
+            Motion::BlockBack => {
+                let block = if head.cell > 0 { head.block } else { head.block.checked_sub(1)? };
+                Some(Pos { block, cell: 0 })
+            }
+            Motion::BlockNext => match self.blocks.get(head.block + 1) {
+                Some(_) => Some(Pos { block: head.block + 1, cell: 0 }),
+                None => self.end(),
+            },
+            Motion::First => Some(Pos { block: 0, cell: 0 }),
+            Motion::Last => self.end(),
+        }
+    }
+
+    fn end(&self) -> Option<Pos> {
+        let block = self.blocks.len().checked_sub(1)?;
+        Some(Pos { block, cell: self.blocks.get(block)?.last() })
+    }
+
+    fn kind(&self, at: Pos) -> Option<Kind> {
+        self.blocks.get(at.block)?.cells.get(at.cell).map(|cell| cell.kind)
+    }
+
+    fn after(&self, at: Pos) -> Option<Pos> {
+        if at.cell < self.blocks.get(at.block)?.last() {
+            return Some(Pos { cell: at.cell + 1, ..at });
+        }
+        self.blocks.get(at.block + 1).map(|_| Pos { block: at.block + 1, cell: 0 })
+    }
+
+    fn before(&self, at: Pos) -> Option<Pos> {
+        if let Some(cell) = at.cell.checked_sub(1) {
+            return Some(Pos { cell, ..at });
+        }
+        let block = at.block.checked_sub(1)?;
+        Some(Pos { block, cell: self.blocks.get(block)?.last() })
+    }
+
+    /// The far end of the run of like characters `at` is in, going one way within its block.
+    fn run(&self, mut at: Pos, step: fn(&Self, Pos) -> Option<Pos>) -> Pos {
+        while let Some(next) = step(self, at) {
+            if next.block != at.block || self.kind(next) != self.kind(at) {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// The characters of the drawn line `at` is on.
+    fn line(&self, at: Pos, ruler: &impl Ruler) -> Option<Range<usize>> {
+        let block = self.blocks.get(at.block)?;
+        let line = ruler.line_of(at.block, block.unit(at.cell))?;
+        self.line_cells(at.block, line, ruler)
+    }
+
+    fn line_cells(&self, block: usize, line: usize, ruler: &impl Ruler) -> Option<Range<usize>> {
+        let units = ruler.line_range(block, line)?;
+        let text = self.blocks.get(block)?;
+        (units.start < units.end && units.start < text.units)
+            .then(|| text.cell_at(units.start)..text.cell_at(units.end.saturating_sub(1)) + 1)
+    }
+
+    fn vertical(&self, down: bool, ruler: &impl Ruler) -> Option<Pos> {
+        let head = self.head;
+        let block = self.blocks.get(head.block)?;
+        let line = ruler.line_of(head.block, block.unit(head.cell))?;
+        let near = if down { Some(line + 1) } else { line.checked_sub(1) };
+        let (block, cells) = match near.and_then(|line| self.line_cells(head.block, line, ruler)) {
+            Some(cells) => (head.block, cells),
+            None if down => (head.block + 1, self.line(Pos { block: head.block + 1, cell: 0 }, ruler)?),
+            None => {
+                let above = head.block.checked_sub(1)?;
+                (above, self.line(Pos { block: above, cell: self.blocks.get(above)?.last() }, ruler)?)
+            }
+        };
+        let text = self.blocks.get(block)?;
+        let goal = self.goal.unwrap_or_default();
+        let (mut low, mut high) = (cells.start, cells.end.saturating_sub(1));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let ends = ruler.bounds(block, text.unit(middle)..text.unit(middle + 1))?.right();
+            if ends <= goal { low = middle + 1 } else { high = middle }
+        }
+        Some(Pos { block, cell: low })
+    }
+
+    /// First character and the one after the last, whole lines when selecting by line.
+    fn span(&self, ruler: &impl Ruler) -> (Pos, Pos) {
+        let (mut from, mut to) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        to.cell += 1;
+        if self.lines {
+            from.cell = self.line(from, ruler).map_or(from.cell, |line| line.start);
+            to.cell = self.line(Pos { cell: to.cell - 1, ..to }, ruler).map_or(to.cell, |line| line.end);
+        }
+        (from, to)
+    }
+
+    /// Each block the selection touches, with its selected characters.
+    fn parts(&self, ruler: &impl Ruler) -> impl Iterator<Item = (usize, &Block, Range<usize>)> {
+        let (from, to) = self.span(ruler);
+        self.blocks.iter().enumerate().take(to.block + 1).skip(from.block).map(move |(index, block)| {
+            let start = if index == from.block { from.cell } else { 0 };
+            let end = if index == to.block { to.cell } else { block.cells.len() };
+            (index, block, start..end)
+        })
+    }
+
+    pub fn text(&self, ruler: &impl Ruler) -> String {
+        let mut out = String::new();
+        for (_, block, cells) in self.parts(ruler) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(block.text.get(block.byte(cells.start)..block.byte(cells.end)).unwrap_or_default());
+        }
+        out.truncate(out.trim_end_matches('\n').len());
+        out
+    }
+
+    /// The rectangles to highlight inside `clip`, one per drawn line.
+    pub fn areas(&self, clip: Rect, ruler: &impl Ruler) -> Vec<Rect> {
+        let mut areas = Vec::new();
+        for (index, block, cells) in self.parts(ruler) {
+            let units = block.unit(cells.start)..block.unit(cells.end);
+            let seen = ruler.bounds(index, units.clone()).and_then(|area| area.intersect(clip));
+            let (Some(_), Some(first)) = (seen, ruler.line_of(index, units.start)) else { continue };
+            for line in first.. {
+                let Some(range) = ruler.line_range(index, line) else { break };
+                if range.is_empty() || range.start >= units.end {
+                    break;
+                }
+                let shared = range.start.max(units.start)..range.end.min(units.end);
+                let area = ruler.bounds(index, shared).map(|area| Rect { w: area.w.max(4.0), ..area });
+                areas.extend(area.and_then(|area| area.intersect(clip)));
+            }
+        }
+        areas
+    }
+
+    pub fn caret(&self, ruler: &impl Ruler) -> Option<Rect> {
+        let block = self.blocks.get(self.head.block)?;
+        let units = block.unit(self.head.cell)..block.unit(self.head.cell + 1);
+        ruler.bounds(self.head.block, units).map(|area| Rect { w: area.w.max(2.0), ..area })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text drawn 10 wide and 20 high per UTF-16 unit, one line per line break.
+    struct Page(Vec<&'static str>);
+
+    impl Page {
+        fn ranges(&self, block: usize) -> Vec<Range<usize>> {
+            let mut start = 0;
+            let text = self.0.get(block).copied().unwrap_or_default();
+            text.split_inclusive('\n')
+                .map(|line| {
+                    let from = start;
+                    start += line.encode_utf16().count();
+                    from..start
+                })
+                .collect()
+        }
+
+        fn select(&self, start: usize) -> Selection {
+            let blocks = self.0.iter().filter_map(|text| Block::new((*text).to_owned())).collect();
+            Selection::new(blocks, start).expect_block()
+        }
+    }
+
+    trait ExpectBlock {
+        fn expect_block(self) -> Selection;
+    }
+
+    impl ExpectBlock for Option<Selection> {
+        fn expect_block(self) -> Selection {
+            self.unwrap_or(Selection {
+                blocks: Vec::new(),
+                anchor: Pos { block: 0, cell: 0 },
+                head: Pos { block: 0, cell: 0 },
+                lines: false,
+                goal: None,
+            })
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    impl Ruler for Page {
+        fn line_of(&self, block: usize, unit: usize) -> Option<usize> {
+            self.ranges(block).iter().position(|range| range.contains(&unit))
+        }
+
+        fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>> {
+            // The app answers an empty range past the end.
+            Some(self.ranges(block).get(line).cloned().unwrap_or(0..0))
+        }
+
+        fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect> {
+            let line = self.line_of(block, units.start)?;
+            let from = self.line_range(block, line)?.start;
+            Some(Rect {
+                x: (units.start - from) as f64 * 10.0,
+                y: block as f64 * 200.0 + line as f64 * 20.0,
+                w: units.len() as f64 * 10.0,
+                h: 20.0,
+            })
+        }
+    }
+
+    const ALL: Rect = Rect { x: 0.0, y: 0.0, w: 9999.0, h: 9999.0 };
+
+    fn after(page: &Page, start: usize, motions: &[Motion]) -> String {
+        let mut selection = page.select(start);
+        for &motion in motions {
+            selection.apply(motion, page);
+        }
+        selection.text(page)
+    }
+
+    #[test]
+    fn words() {
+        let page = Page(vec!["let timer = go(x);", "next one"]);
+        assert_eq!(after(&page, 0, &[Motion::WordEnd]), "let");
+        assert_eq!(after(&page, 0, &[Motion::WordNext]), "let t");
+        assert_eq!(after(&page, 0, &[Motion::WordEnd, Motion::WordEnd]), "let timer");
+        assert_eq!(after(&page, 0, &[Motion::WordNext, Motion::WordNext, Motion::WordNext, Motion::WordNext]), "let timer = go(");
+        assert_eq!(after(&page, 1, &[Motion::WordBack]), ");\nn");
+        assert_eq!(after(&page, 1, &[Motion::WordNext, Motion::WordNext]), "next o");
+    }
+
+    #[test]
+    fn lines_and_columns() {
+        let page = Page(vec!["one\nlonger line\nab", "after"]);
+        assert_eq!(after(&page, 0, &[Motion::LineEnd]), "one");
+        assert_eq!(after(&page, 0, &[Motion::LineEnd, Motion::Down]), "one\nlon");
+        // The column survives a shorter line.
+        let mut selection = page.select(0);
+        for motion in [Motion::Down, Motion::Right, Motion::Right, Motion::Right, Motion::Down, Motion::Down] {
+            selection.apply(motion, &page);
+        }
+        assert_eq!(selection.text(&page), "one\nlonger line\nab\nafte");
+        selection.apply(Motion::Up, &page);
+        selection.apply(Motion::Up, &page);
+        assert_eq!(selection.text(&page), "one\nlong");
+    }
+
+    #[test]
+    fn whole_lines() {
+        let page = Page(vec!["one\nlonger line\nab", "after"]);
+        let mut selection = page.select(0);
+        selection.apply(Motion::Down, &page);
+        selection.toggle_lines();
+        assert_eq!(selection.text(&page), "one\nlonger line");
+        assert_eq!(selection.areas(ALL, &page).len(), 2);
+        selection.apply(Motion::BlockNext, &page);
+        assert_eq!(selection.text(&page), "one\nlonger line\nab\nafter");
+        assert_eq!(selection.areas(ALL, &page).len(), 4);
+    }
+
+    #[test]
+    fn wide_characters_stay_whole() {
+        let page = Page(vec!["a👩‍👩‍👧é b"]);
+        assert_eq!(after(&page, 0, &[Motion::Right]), "a👩‍👩‍👧");
+        assert_eq!(after(&page, 0, &[Motion::Right, Motion::Right]), "a👩‍👩‍👧é");
+        assert_eq!(after(&page, 0, &[Motion::Last]), "a👩‍👩‍👧é b");
+    }
+
+    #[test]
+    fn ends_swap_and_stay_inside() {
+        let page = Page(vec!["abc"]);
+        let mut selection = page.select(0);
+        for motion in [Motion::Left, Motion::Up, Motion::Down, Motion::Right, Motion::Right, Motion::Right] {
+            selection.apply(motion, &page);
+        }
+        assert_eq!(selection.text(&page), "abc");
+        selection.swap_ends();
+        selection.apply(Motion::Right, &page);
+        assert_eq!(selection.text(&page), "bc");
+        selection.restart();
+        assert_eq!(selection.text(&page), "b");
+    }
+}

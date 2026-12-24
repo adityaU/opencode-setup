@@ -50,6 +50,8 @@ if [[ "$BUILD" == 1 ]]; then
   (cd "$REPO/opencode-pty-v2" && npm ci --no-audit --no-fund)
   # The Neovim bridge (oc-nvim) that Neovim and the opencode-nvim plugin talk through.
   (cd "$REPO/opencode-nvim/bridge" && cargo build --release)
+  # Keyboard navigation reads OpenCode Desktop through macOS accessibility, so it is for Macs only.
+  if [[ "$(uname)" == Darwin ]]; then (cd "$REPO/opencode-keys/helper" && cargo build --release); fi
 fi
 
 echo "== Installing config into $CONFIG_DIR"
@@ -81,6 +83,10 @@ fi
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$REPO/opencode-inline-ui/start-opencode-web.sh" "$HOME/.local/bin/opencode-web"
 echo "linked     ~/.local/bin/opencode-web"
+if [[ "$(uname)" == Darwin ]]; then
+  ln -sfn "$REPO/opencode-keys/helper/target/release/oc-keys" "$HOME/.local/bin/oc-keys"
+  echo "linked     ~/.local/bin/oc-keys"
+fi
 
 cat <<EOF
 

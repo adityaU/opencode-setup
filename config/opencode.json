@@ -35,6 +35,7 @@
     "file://__OPENCODE_SETUP_DIR__/opencode-tool-ui",
     "file://__OPENCODE_SETUP_DIR__/opencode-nvim",
     "file://__OPENCODE_SETUP_DIR__/opencode-model-fallback",
+    "file://__OPENCODE_SETUP_DIR__/opencode-keys",
     {
       "package": "@plannotator/opencode@latest",
       "options": {

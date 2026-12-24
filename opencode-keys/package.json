@@ -1,0 +1,16 @@
+{
+  "name": "opencode-keys",
+  "version": "0.1.0",
+  "description": "Vimium-style keys for OpenCode Desktop: letters to click anything, j/k scrolling, and selecting and copying text without the mouse.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["src", "gui"],
+  "scripts": {
+    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit",
+    "build:helper": "cd helper && cargo build --release"
+  }
+}

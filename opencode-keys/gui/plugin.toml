@@ -1,0 +1,9 @@
+#:schema /Applications/OpenCode.app/Contents/Resources/plugin-types/plugin.schema.json
+id = "opencode-keys"
+name = "Keyboard navigation"
+version = "0.1.0"
+contract = "1.23"
+entry = "init.ts"
+os = ["macos"]
+capabilities = ["process"]
+description = "Vimium-style keys: f shows letters to click anything, j and k scroll, y and v copy text, Escape leaves the message box."

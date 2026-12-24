@@ -1,0 +1,70 @@
+//! `oc-keys`: the part of keyboard navigation the plugin can't do itself. It reads `OpenCode`'s window
+//! through macOS accessibility, and clicks, scrolls and measures text there.
+//!
+//! ```text
+//! oc-keys [--pid <OpenCode's pid>]     the parent process by default
+//! ```
+//! Requests and events are JSON lines, see `protocol.rs`.
+
+mod labels;
+mod text;
+
+mod geometry;
+mod protocol;
+#[cfg(target_os = "macos")]
+mod escape;
+#[cfg(target_os = "macos")]
+mod scan;
+#[cfg(target_os = "macos")]
+mod session;
+#[cfg(target_os = "macos")]
+mod wheel;
+
+use protocol::Event;
+use std::io::Write;
+use std::process::ExitCode;
+
+/// Writes one event as a line. A closed pipe means the plugin is gone; reading stdin ends then too.
+fn emit(event: &Event) {
+    let mut out = std::io::stdout().lock();
+    if serde_json::to_writer(&mut out, event).is_ok() {
+        let _ = out.write_all(b"\n").and_then(|()| out.flush());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    use std::io::BufRead;
+
+    let mut args = std::env::args().skip_while(|arg| arg != "--pid").skip(1);
+    let given = args.next().and_then(|pid| pid.parse().ok());
+    let Some(pid) = given.or_else(|| i32::try_from(std::os::unix::process::parent_id()).ok()) else {
+        return ExitCode::from(2);
+    };
+    let note = |message: &str| emit(&Event::Note { message: message.to_owned() });
+    if !axuielement::is_process_trusted() {
+        note("Allow OpenCode under System Settings > Privacy & Security > Accessibility, then restart it.");
+        return ExitCode::from(3);
+    }
+    let Some(app) = axuielement::AXUIElement::from_pid(pid) else {
+        note("OpenCode's window can't be read");
+        return ExitCode::FAILURE;
+    };
+    let escape = escape::Watch::start(app.clone(), || emit(&Event::Escape));
+    let mut session = session::Session::new(app);
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        match serde_json::from_str(&line) {
+            Ok(protocol::Request::Watch { on }) => escape.set(on),
+            Ok(request) => session.handle(request, &mut |event| emit(&event)),
+            Err(err) => eprintln!("oc-keys: {err}"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> ExitCode {
+    emit(&Event::Note { message: "Keyboard navigation needs OpenCode Desktop on a Mac".to_owned() });
+    ExitCode::from(3)
+}

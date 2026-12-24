@@ -10,6 +10,7 @@
 !/opencode-tool-ui/
 !/opencode-model-fallback/
 !/opencode-nvim/
+!/opencode-keys/
 !/opencode-pty-v2/
 
 # Build output and dependencies
