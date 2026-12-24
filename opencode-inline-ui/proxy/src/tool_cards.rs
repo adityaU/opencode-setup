@@ -702,6 +702,30 @@ fn shell_rows(body: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether a message of this type ends the turn before it, and its card with it.
+fn is_turn_boundary(kind: Option<&str>) -> bool {
+    matches!(kind, Some("user" | "idle" | "compaction" | "model-switched" | "agent-switched"))
+}
+
+/// Whether a stored message's first tool call or thought joins a card from an older message, by
+/// the same rules as [`coalesce_history`]. Then a page that starts at it cuts that card in two.
+pub fn continues_card(message: &Value) -> bool {
+    let kind = message.get("type").and_then(Value::as_str);
+    if kind != Some("assistant") {
+        return !is_turn_boundary(kind);
+    }
+    let parts = message.get("content").and_then(Value::as_array).into_iter().flatten();
+    for part in parts.filter_map(Value::as_object) {
+        match part.get("type").and_then(Value::as_str) {
+            Some("reasoning") => return true,
+            Some("tool") => return !is_interactive_live_question(part),
+            Some("text") if part.get("text").and_then(Value::as_str).is_none_or(|text| text.trim().is_empty()) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Keep one card for consecutive native steps, anchored to the first message that
 /// contributed tools. Real replies and embedded ACP cards keep their own boundaries.
 /// Background shell results and instruction notices join the card instead of drawing
@@ -729,11 +753,12 @@ fn coalesce_history<'a>(messages: impl Iterator<Item = &'a mut Value>) {
                 }
                 continue;
             }
-            Some("user" | "idle" | "compaction" | "model-switched" | "agent-switched") => {
-                anchor = None;
+            kind => {
+                if is_turn_boundary(kind) {
+                    anchor = None;
+                }
                 continue;
             }
-            _ => continue,
         }
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
@@ -807,28 +832,22 @@ fn rewrite_history_message(message: &mut Map<String, Value>, client: Client) -> 
 
 /// Adapts tool output and browser widget fences in `/api/session/:id/message` responses
 /// (the list, or one message under `data`).
-/// Returns `Some(rewritten_bytes)` only when at least one message changed.
-pub fn rewrite_messages_json(bytes: &[u8], client: Client) -> Option<Vec<u8>> {
-    let mut root: Value = serde_json::from_slice(bytes).ok()?;
+/// Returns true when at least one message changed.
+pub fn rewrite_messages(page: &mut Value, client: Client) -> bool {
     // One message (`/message/msg_…`): the same rewrite, with nothing to coalesce it with
-    if let Some(message) = root.get_mut("data").and_then(Value::as_object_mut) {
-        let changed = rewrite_history_message(message, client);
-        return if changed { serde_json::to_vec(&root).ok() } else { None };
+    if let Some(message) = page.get_mut("data").and_then(Value::as_object_mut) {
+        return rewrite_history_message(message, client);
     }
-    let messages = if root.is_array() {
-        root.as_array_mut()?
-    } else {
-        root.get_mut("data")?.as_array_mut()?
+    let found = if page.is_array() { Some(page) } else { page.get_mut("data") };
+    let Some(messages) = found.and_then(Value::as_array_mut) else {
+        return false;
     };
     let mut changed = false;
     for message in messages.iter_mut().filter_map(Value::as_object_mut) {
         changed |= rewrite_history_message(message, client);
     }
 
-    if !changed {
-        return None;
-    }
-    if client.rune() {
+    if changed && client.rune() {
         let ascending = matches!(
             (messages.first().and_then(message_created), messages.last().and_then(message_created)),
             (Some(first), Some(last)) if first < last
@@ -840,7 +859,7 @@ pub fn rewrite_messages_json(bytes: &[u8], client: Client) -> Option<Vec<u8>> {
         }
         messages.retain(|message| !message.is_null());
     }
-    serde_json::to_vec(&root).ok()
+    changed
 }
 
 // ── Live SSE Event Stream Rewriter (`/api/event`) ──────────────────────────
@@ -929,19 +948,16 @@ impl SseCardRewriter {
     /// Continues the cards the client already has from `history` (that session's newest
     /// `/message` page, as upstream sent it). `None` when it couldn't be read: the stream then
     /// goes on without it.
-    pub fn seed(&mut self, session_id: &str, history: Option<&[u8]>) {
+    pub fn seed(&mut self, session_id: &str, history: Option<Value>) {
         if self.seeded.len() >= MAX_TRACKED_MESSAGES {
             self.seeded.clear();
         }
         self.seeded.insert(session_id.to_owned());
-        let Some(raw) = history else {
+        let Some(mut view) = history else {
             return;
         };
         // What the client drew: the same rewrite its history page went through
-        let rewritten = rewrite_messages_json(raw, self.client);
-        let Ok(view) = serde_json::from_slice::<Value>(rewritten.as_deref().unwrap_or(raw)) else {
-            return;
-        };
+        rewrite_messages(&mut view, self.client);
         let Some(messages) = view.get("data").and_then(Value::as_array).or_else(|| view.as_array()) else {
             return;
         };
@@ -956,12 +972,7 @@ impl SseCardRewriter {
         // The running turn: everything after the last user message or turn boundary
         let start = ordered
             .iter()
-            .rposition(|m| {
-                matches!(
-                    m.get("type").and_then(Value::as_str),
-                    Some("user" | "idle" | "compaction" | "model-switched" | "agent-switched")
-                )
-            })
+            .rposition(|m| is_turn_boundary(m.get("type").and_then(Value::as_str)))
             .map_or(0, |index| index.saturating_add(1));
         let mut open: Option<(&str, u64)> = None;
         for message in ordered.get(start..).unwrap_or_default() {
@@ -1714,6 +1725,12 @@ fn find_frame_boundary(buf: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// The rewrite on a response's bytes; `None` when it left them alone.
+    fn rewrite_messages_json(bytes: &[u8], client: Client) -> Option<Vec<u8>> {
+        let mut root = serde_json::from_slice(bytes).ok()?;
+        rewrite_messages(&mut root, client).then(|| serde_json::to_vec(&root).ok()).flatten()
+    }
+
     use super::*;
 
     /// Feeds a stream that started with its sessions idle: history requests get no page.
@@ -1745,7 +1762,7 @@ mod tests {
                 "state": { "status": "running", "input": { "command": "sleep 5" } }
             }] }
         ] });
-        let raw = serde_json::to_vec(&history).map_err(|e| e.to_string())?;
+        let mut page = Some(history);
         let mut rewriter = SseCardRewriter::new(Client::Browser);
         let mut out = Vec::new();
         for event in [
@@ -1757,7 +1774,7 @@ mod tests {
             out.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
             while let Some(session) = rewriter.take_history_request() {
                 assert_eq!(session, "s");
-                rewriter.seed(&session, Some(&raw));
+                rewriter.seed(&session, page.take());
                 out.extend(rewriter.push_chunk(&[]));
             }
         }

@@ -1,5 +1,5 @@
-//! The proxy's own requests to the OpenCode server behind it, signed in with the service password
-//! OpenCode keeps in `service.json` (the client's own credentials aren't always there: push
+//! The proxy's own requests to the `OpenCode` server behind it, signed in with the service password
+//! `OpenCode` keeps in `service.json` (the client's own credentials aren't always there: push
 //! notifications go out with no client connected).
 
 use std::fmt;

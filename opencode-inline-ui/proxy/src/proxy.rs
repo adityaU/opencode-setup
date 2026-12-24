@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,6 +20,7 @@ use tokio::net::TcpStream;
 
 use crate::audio;
 use crate::config::ProxyConfig;
+use crate::history::{HistoryReader, OlderPages};
 use crate::outline::{OutlineError, SessionId};
 use crate::preview::{self, PreviewError, PreviewKind};
 use crate::preview_token;
@@ -1000,14 +1002,25 @@ async fn rewrite_messages_response(
     upstream_origin: &str,
     client: Client,
     gzip: bool,
+    older: Option<(HistoryReader, OlderPages)>,
 ) -> Response<ProxyBody> {
     let (mut parts, body) = upstream_res.into_parts();
     let Ok(collected) = body.collect().await else {
         return plain_response(StatusCode::BAD_GATEWAY, "Failed reading upstream messages.\n");
     };
     let raw = collected.to_bytes();
-    let out_bytes = tool_cards::rewrite_messages_json(&raw, client)
-        .map_or(raw, Bytes::from);
+    let adapted = match serde_json::from_slice::<serde_json::Value>(&raw) {
+        Ok(mut page) => {
+            let grew = match &older {
+                Some((history, pages)) => history.complete(pages, &mut page).await,
+                None => false,
+            };
+            let changed = tool_cards::rewrite_messages(&mut page, client);
+            (grew || changed).then(|| serde_json::to_vec(&page).ok()).flatten()
+        }
+        Err(_) => None,
+    };
+    let out_bytes = adapted.map_or(raw, Bytes::from);
     // History pages run to megabytes of tool output; upstream would have compressed them
     let gzipped = (gzip && out_bytes.len() > MIN_GZIP_BYTES).then(|| gzip_bytes(&out_bytes)).flatten();
     let compressed = gzipped.is_some();
@@ -1055,47 +1068,12 @@ fn accepts_gzip(headers: &hyper::HeaderMap) -> bool {
         })
 }
 
-/// The event stream's own credentials, for reading a session's history on its behalf.
-struct HistoryAccess {
-    config: Arc<ProxyConfig>,
-    authorization: Option<HeaderValue>,
-    cookie: Option<HeaderValue>,
-}
-
-impl HistoryAccess {
-    /// Upstream's newest `/message` page for `session`, as the client's first page asks for it.
-    async fn fetch(&self, session: &str) -> Option<Bytes> {
-        let stream = TcpStream::connect(self.config.upstream_addr).await.ok()?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri(format!("/api/session/{session}/message?limit=120&order=desc"))
-            .header(HOST, &self.config.upstream_authority)
-            .header(ACCEPT_ENCODING, "identity")
-            .header("x-opencode-capabilities", "experimental-media-uri");
-        if let Some(auth) = &self.authorization {
-            req = req.header(AUTHORIZATION, auth);
-        }
-        if let Some(cookie) = &self.cookie {
-            req = req.header(COOKIE, cookie);
-        }
-        let res = sender.send_request(req.body(full_body(Bytes::new())).ok()?).await.ok()?;
-        if !res.status().is_success() {
-            return None;
-        }
-        Some(res.into_body().collect().await.ok()?.to_bytes())
-    }
-}
-
 fn rewrite_sse_response(
     upstream_res: Response<Incoming>,
     client_origin: Option<HeaderValue>,
     upstream_origin: &str,
     client: Client,
-    history: HistoryAccess,
+    history: HistoryReader,
 ) -> Response<ProxyBody> {
     let (mut parts, mut body) = upstream_res.into_parts();
     parts.headers.remove(CONTENT_LENGTH);
@@ -1111,8 +1089,7 @@ fn rewrite_sse_response(
                         let mut rewritten = rewriter.push_chunk(&data);
                         // A session seen busy for the first time: continue from its history
                         while let Some(session) = rewriter.take_history_request() {
-                            let page = history.fetch(&session).await;
-                            rewriter.seed(&session, page.as_deref());
+                            rewriter.seed(&session, history.newest(&session).await);
                             rewritten.extend(rewriter.push_chunk(&[]));
                         }
                         if !rewritten.is_empty()
@@ -1159,40 +1136,76 @@ fn client_kind(headers: &hyper::HeaderMap) -> Client {
     if desktop { Client::Desktop } else { Client::Other }
 }
 
+/// Opens a connection to upstream, or says why it couldn't.
+async fn connect_upstream(
+    config: &ProxyConfig,
+    upgradable: bool,
+) -> Result<hyper::client::conn::http1::SendRequest<Incoming>, &'static str> {
+    let stream = TcpStream::connect(config.upstream_addr)
+        .await
+        .map_err(|_| "OpenCode upstream server is unreachable.\n")?;
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| "Upstream HTTP handshake failed.\n")?;
+    if upgradable {
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+    } else {
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
+    Ok(sender)
+}
+
+/// Answers the proxy's own addresses; hands anything else back for upstream.
+async fn handle_own_route(
+    req: Request<Incoming>,
+    config: &ProxyConfig,
+    is_loopback: bool,
+) -> ControlFlow<Response<ProxyBody>, Request<Incoming>> {
+    if matches!(req.uri().path(), "/_inline-ui/source/list" | "/_inline-ui/source/fetch" | "/_inline-ui/source/describe") {
+        return ControlFlow::Break(handle_source_request(req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/preview" {
+        return ControlFlow::Break(handle_preview_request(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/preview-token" {
+        return ControlFlow::Break(handle_preview_token_request(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/mesh/frame" {
+        return ControlFlow::Break(handle_mesh_frame_request(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/audio/info" {
+        return ControlFlow::Break(handle_audio_info_request(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/audio/stream" {
+        return ControlFlow::Break(handle_audio_stream_request(&req, config, is_loopback).await);
+    }
+
+    if req.uri().path() == "/_inline-ui/outline" {
+        return ControlFlow::Break(handle_outline_request(&req, config, is_loopback).await);
+    }
+    if matches!(req.uri().path(), "/_inline-ui/push/key" | "/_inline-ui/push/subscribe" | "/_inline-ui/push/unsubscribe") {
+        return ControlFlow::Break(handle_push_request(req, config, is_loopback).await);
+    }
+
+    if let Some(asset_res) = serve_static_asset(req.method(), req.uri().path(), config) {
+        return ControlFlow::Break(asset_res);
+    }
+    ControlFlow::Continue(req)
+}
+
 pub async fn handle_request(
     mut req: Request<Incoming>,
     config: Arc<ProxyConfig>,
     is_loopback: bool,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    if matches!(req.uri().path(), "/_inline-ui/source/list" | "/_inline-ui/source/fetch" | "/_inline-ui/source/describe") {
-        return Ok(handle_source_request(req, &config, is_loopback).await);
-    }
-    if req.uri().path() == "/_inline-ui/preview" {
-        return Ok(handle_preview_request(&req, &config, is_loopback).await);
-    }
-    if req.uri().path() == "/_inline-ui/preview-token" {
-        return Ok(handle_preview_token_request(&req, &config, is_loopback).await);
-    }
-    if req.uri().path() == "/_inline-ui/mesh/frame" {
-        return Ok(handle_mesh_frame_request(&req, &config, is_loopback).await);
-    }
-    if req.uri().path() == "/_inline-ui/audio/info" {
-        return Ok(handle_audio_info_request(&req, &config, is_loopback).await);
-    }
-    if req.uri().path() == "/_inline-ui/audio/stream" {
-        return Ok(handle_audio_stream_request(&req, &config, is_loopback).await);
-    }
-
-    if req.uri().path() == "/_inline-ui/outline" {
-        return Ok(handle_outline_request(&req, &config, is_loopback).await);
-    }
-    if matches!(req.uri().path(), "/_inline-ui/push/key" | "/_inline-ui/push/subscribe" | "/_inline-ui/push/unsubscribe") {
-        return Ok(handle_push_request(req, &config, is_loopback).await);
-    }
-
-    if let Some(asset_res) = serve_static_asset(req.method(), req.uri().path(), &config) {
-        return Ok(asset_res);
-    }
+    req = match handle_own_route(req, &config, is_loopback).await {
+        ControlFlow::Break(res) => return Ok(res),
+        ControlFlow::Continue(req) => req,
+    };
 
     let wants_upgrade = is_upgrade_request(&req);
     let wants_html = !wants_upgrade && may_return_html(&req);
@@ -1203,38 +1216,18 @@ pub async fn handle_request(
         && tool_cards::is_event_stream_path(req.uri().path());
     let client = client_kind(req.headers());
     let gzip = wants_messages && accepts_gzip(req.headers());
-    // The event stream reads busy sessions' history with its own credentials (header values
-    // share their bytes, so these copies are cheap)
-    let history = wants_sse.then(|| HistoryAccess {
-        config: Arc::clone(&config),
-        authorization: req.headers().get(AUTHORIZATION).cloned(),
-        cookie: req.headers().get(COOKIE).cloned(),
-    });
+    // The event stream reads busy sessions' history with its own credentials
+    let history = wants_sse.then(|| HistoryReader::for_stream(Arc::clone(&config), req.headers()));
+    // A page of tool cards ends where a card does
+    let older = (wants_messages && matches!(client, Client::Browser | Client::Desktop))
+        .then(|| OlderPages::of(req.uri()))
+        .flatten()
+        .map(|pages| (HistoryReader::new(Arc::clone(&config), req.headers()), pages));
 
-    let Ok(stream) = TcpStream::connect(config.upstream_addr).await else {
-        return Ok(plain_response(
-            StatusCode::BAD_GATEWAY,
-            "OpenCode upstream server is unreachable.\n",
-        ));
+    let mut sender = match connect_upstream(&config, wants_upgrade).await {
+        Ok(sender) => sender,
+        Err(why) => return Ok(plain_response(StatusCode::BAD_GATEWAY, why)),
     };
-
-    let io = TokioIo::new(stream);
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(io).await else {
-        return Ok(plain_response(
-            StatusCode::BAD_GATEWAY,
-            "Upstream HTTP handshake failed.\n",
-        ));
-    };
-
-    if wants_upgrade {
-        tokio::spawn(async move {
-            let _ = conn.with_upgrades().await;
-        });
-    } else {
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-    }
 
     *req.uri_mut() = rewrite_upstream_uri(req.uri(), wants_messages && client == Client::Browser);
     let client_origin = apply_upstream_headers(
@@ -1289,6 +1282,7 @@ pub async fn handle_request(
             &config.upstream_origin,
             client,
             gzip,
+            older,
         )
         .await);
     }

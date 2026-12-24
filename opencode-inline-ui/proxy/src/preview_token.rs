@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a token is good for. The Web plugins ask again well before it runs out.
-pub const TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const TOKEN_TTL: Duration = Duration::from_hours(24);
 /// Tokens kept at once; past this the ones closest to running out go first.
 const MAX_TOKENS: usize = 256;
 const TOKEN_LEN: usize = 24;
@@ -34,9 +34,9 @@ impl PreviewToken {
             return None;
         }
         let mut bytes = [0u8; TOKEN_LEN];
-        for (byte, pair) in bytes.iter_mut().zip(raw.chunks_exact(2)) {
-            let [hi, lo] = pair else { return None };
-            *byte = (hex_digit(*hi)? << 4) | hex_digit(*lo)?;
+        let (pairs, _) = raw.as_chunks::<2>();
+        for (byte, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
+            *byte = (hex_digit(hi)? << 4) | hex_digit(lo)?;
         }
         Some(Self(bytes))
     }

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead as _, KeyInit as _};
-use aes_gcm::{Aes128Gcm, Nonce};
+use aes_gcm::Aes128Gcm;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hkdf::Hkdf;
@@ -206,7 +206,7 @@ fn encrypt(sub: &Subscription, text: &[u8], ephemeral: &SecretKey, salt: [u8; 16
 
     // 2 marks the last record
     let record = [text, &[2]].concat();
-    let sealed = Aes128Gcm::new(&key.into()).encrypt(Nonce::from_slice(&nonce), record.as_slice()).map_err(|_| PushError::Crypto)?;
+    let sealed = Aes128Gcm::new(&key.into()).encrypt(&nonce.into(), record.as_slice()).map_err(|_| PushError::Crypto)?;
     let id_len = u8::try_from(ours.as_bytes().len()).map_err(|_| PushError::Crypto)?;
     Ok([&salt, RECORD_SIZE.to_be_bytes().as_slice(), &[id_len], ours.as_bytes(), &sealed].concat())
 }

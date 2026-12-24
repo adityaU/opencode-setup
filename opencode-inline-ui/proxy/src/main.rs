@@ -3,6 +3,7 @@
 mod assistant_widgets;
 mod audio;
 mod config;
+mod history;
 mod mesh;
 mod outline;
 mod preview;

@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -454,15 +454,17 @@ impl Turn<'_> {
         let mut out = String::from(if self.ok { "Finished" } else { "Stopped" });
         let minutes = self.end.map(|end| end.saturating_sub(self.at) / 60_000).filter(|m| *m > 0);
         if let Some(minutes) = minutes {
-            out.push_str(&format!(" in {minutes} min"));
+            let _ = write!(out, " in {minutes} min");
         }
         match self.files.len() {
             0 => {}
             1 => out.push_str(" · 1 file changed"),
-            n => out.push_str(&format!(" · {n} files changed")),
+            n => {
+                let _ = write!(out, " · {n} files changed");
+            }
         }
         if !self.failures.is_empty() {
-            out.push_str(&format!(" · {} failed", self.failures.len()));
+            let _ = write!(out, " · {} failed", self.failures.len());
         }
         out
     }
