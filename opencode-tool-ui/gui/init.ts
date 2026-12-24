@@ -452,6 +452,9 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  // On phones, tool cards in the timeline draw less: see `RenderHost.light`
+  const lightCardsPref = Store.Value<boolean>("phoneLightCards", true)
+
   function closeSheet(): void {
     if (!sheet) return
     sheet = null
@@ -537,6 +540,7 @@ export default plugin.defineWindow((ctx) => {
         bumpScope(scope)
       },
       narrow: isNarrow(),
+      light: isNarrow() && lightCardsPref.Get(),
       openSheet(rec, scopeKey) {
         sheet = { toolId: rec.id, rec, scope: scopeKey, sessionId, directory }
         changed.Fire()
@@ -688,6 +692,28 @@ export default plugin.defineWindow((ctx) => {
       )
     },
   })
+
+  if (web) {
+    ctx.AddSetting({
+      id: "phone-light-cards",
+      title: "Phone: lighter tool cards",
+      description:
+        "On phones in Web, tool cards in the timeline draw less, so rows scrolling in cost less: each row is one tap target (its file link is in the details drawer), and a code run's inner calls show in the drawer instead of under the row.",
+      render(view) {
+        return view.Memo("setting-light-cards", `${lightCardsPref.Get()}:${prefsV}`, () =>
+          ui.switch({
+            checked: lightCardsPref.Get(),
+            label: "Lighter tool cards",
+            onChange: view.Handler((ev) => {
+              lightCardsPref.Set(Boolean(ev.checked))
+              prefsV++
+              changed.Fire()
+            }),
+          }),
+        )
+      },
+    })
+  }
 
   ctx.AddCommand({
     id: "toggle-inline",
@@ -870,7 +896,10 @@ export default plugin.defineWindow((ctx) => {
     const id = `${sessionId}:${messageId}`
     const key = `${res.generation}:${res.status}:${store.liveRevision}`
     const hit = messageSnaps.get(id)
-    if (hit && hit.key === key) return hit.snap
+    // The store may have dropped some of its records to stay within memory: read the message again
+    const complete = (snap: SessionSnapshot) =>
+      (snap.byMessage.get(messageId) ?? []).every((ref) => ref.kind !== "tool" || store.tools.has(ref.id))
+    if (hit && hit.key === key && complete(hit.snap)) return hit.snap
     const body = res.json as { data?: unknown } | undefined
     if (body === undefined) return hit?.snap ?? null
     const message = body && typeof body === "object" && "data" in body ? body.data : body

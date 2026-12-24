@@ -92,12 +92,73 @@ export default plugin.defineWindow((ctx) => {
   // The Web proxy's phone bars (`proxy/web/native-web.js`) are page elements outside the canvas, so
   // they can't ask the theme. This invisible node hands them its colors through the accessibility tree.
   // Web only: Desktop has no such page.
-  if (ctx.GetService("App").Platform === "web") ctx.AddSlot({
+  const web = ctx.GetService("App").Platform === "web"
+  // Phone speed settings, for the same page script: it reads them from the node beside the colors.
+  const Store = ctx.GetService("Store")
+  const fpsPref = Store.Value<boolean>("phoneFpsMeter", false)
+  const hidePref = Store.Value<string>("phoneComposerHide", "settle")
+  const densityPref = Store.Value<string>("phoneDensity", "2")
+  const phoneV = () => `${fpsPref.Version()}.${hidePref.Version()}.${densityPref.Version()}`
+  for (const pref of [fpsPref, hidePref, densityPref]) pref.Changed.Connect(() => changed.Fire())
+  if (web) {
+    const phoneSetting = (
+      id: string,
+      title: string,
+      description: string,
+      pref: StoreValue<string>,
+      items: { id: string; label: string }[],
+    ): void => {
+      ctx.AddSetting({
+        id,
+        title,
+        description,
+        render(view) {
+          const value = items.some((it) => it.id === pref.Get()) ? pref.Get() : items[0].id
+          return view.Memo(id, `${value}:${pref.Version()}`, () =>
+            ui.segmented({ value, items, onChange: view.Handler((ev) => pref.Set(String(ev.value))) }),
+          )
+        },
+      })
+    }
+    phoneSetting(
+      "phone-composer-hide",
+      "Phone: hide the composer",
+      "On phones in Web, scrolling back hides the composer to show more of the conversation. Each hide or return resizes the app, which costs a frame. When scrolling stops waits for the scroll to end so that frame never lands mid-scroll.",
+      hidePref,
+      [
+        { id: "settle", label: "When scrolling stops" },
+        { id: "scroll", label: "While scrolling" },
+        { id: "off", label: "Never" },
+      ],
+    )
+    phoneSetting(
+      "phone-density",
+      "Phone: render resolution",
+      "On phones in Web with very sharp screens, Faster draws at 2x instead of the screen's full density: about 40% fewer pixels each frame, with slightly softer text.",
+      densityPref,
+      [
+        { id: "2", label: "Faster (2x)" },
+        { id: "native", label: "Sharpest" },
+      ],
+    )
+    ctx.AddSetting({
+      id: "phone-fps",
+      title: "Phone: FPS meter",
+      description: "On phones in Web, shows frames per second, slow frames (over 16.7 ms) and stutters (over 50 ms) in the corner.",
+      render(view) {
+        return view.Memo("phone-fps", `${fpsPref.Get()}:${fpsPref.Version()}`, () =>
+          ui.switch({ checked: fpsPref.Get(), label: "FPS meter", onChange: view.Handler((ev) => fpsPref.Set(Boolean(ev.checked))) }),
+        )
+      },
+    })
+  }
+
+  if (web) ctx.AddSlot({
     id: "theme-bridge",
     at: "window.overlay",
     render(view) {
       changed.Version()
-      return view.Memo("theme-bridge", `${themeV}:${view.dark ? 1 : 0}`, () => {
+      return view.Memo("theme-bridge", `${themeV}:${view.dark ? 1 : 0}:${phoneV()}`, () => {
         const colors = {
           bg: Theme.Resolve("bg-weak"),
           fg: Theme.Resolve("text-chrome"),
@@ -109,7 +170,11 @@ export default plugin.defineWindow((ctx) => {
           surface: Theme.Resolve("surface-1"),
           raised: Theme.Resolve("surface-2"),
         }
-        return ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1, role: "img", label: `inline-ui-theme ${JSON.stringify(colors)}` })
+        const phone = { fps: fpsPref.Get() === true, hide: hidePref.Get(), dpr: densityPref.Get() }
+        return ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1 }, [
+          ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1, role: "img", label: `inline-ui-theme ${JSON.stringify(colors)}` }),
+          ui.box({ pin: { left: 0, top: 0 }, w: 1, h: 1, role: "img", label: `inline-ui-phone ${JSON.stringify(phone)}` }),
+        ])
       })
     },
   })

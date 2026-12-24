@@ -5,6 +5,7 @@
 
 import { asObj, type ReasoningRecord, type ToolFileItem, type ToolRecord } from "./classify"
 import type { MessagePartRef } from "./store"
+import { capReasoning, capTool } from "./limits"
 
 export interface ParsedToolCardsBlock {
   readonly blockKey: string
@@ -14,8 +15,20 @@ export interface ParsedToolCardsBlock {
   readonly reasonings: Map<string, ReasoningRecord>
 }
 
-const MAX_CACHE = 160
+// Parses kept: one per block (a streaming block's older revisions go), within a character budget,
+// since each holds its source text and the records made from it
+const MAX_CACHE = 64
+const MAX_CACHE_CHARS = 3_000_000
 const parseCache = new Map<string, ParsedToolCardsBlock>()
+const cacheChars = new Map<string, number>()
+const blockCacheKey = new Map<string, string>()
+let cachedChars = 0
+
+function dropCached(key: string): void {
+  cachedChars -= cacheChars.get(key) ?? 0
+  cacheChars.delete(key)
+  parseCache.delete(key)
+}
 let nextRevision = 0
 
 function hashLine(text: string): string {
@@ -178,6 +191,9 @@ export function parseToolCardsNdjson(code: string, messageId?: string, blockInde
     }
   }
 
+  tools.forEach((rec, tid) => tools.set(tid, capTool(rec)))
+  reasonings.forEach((rec, rid) => reasonings.set(rid, capReasoning(rec)))
+
   const result: ParsedToolCardsBlock = {
     // Older fences have no marker. Their first complete event stays fixed while output streams.
     blockKey: blockId ? `block:${blockId}` : `legacy:${hashLine(firstEvent)}`,
@@ -187,10 +203,23 @@ export function parseToolCardsNdjson(code: string, messageId?: string, blockInde
     reasonings,
   }
 
+  const blockOwner = `${owner}\0${result.blockKey}`
+  const older = blockCacheKey.get(blockOwner)
+  if (older !== undefined && older !== cacheKey) dropCached(older)
+  blockCacheKey.delete(blockOwner)
+  blockCacheKey.set(blockOwner, cacheKey)
   parseCache.set(cacheKey, result)
-  if (parseCache.size > MAX_CACHE) {
+  cacheChars.set(cacheKey, cacheKey.length)
+  cachedChars += cacheKey.length
+  while (parseCache.size > 1 && (parseCache.size > MAX_CACHE || cachedChars > MAX_CACHE_CHARS)) {
     const first = parseCache.keys().next()
-    if (!first.done) parseCache.delete(first.value)
+    if (first.done) break
+    dropCached(first.value)
+  }
+  while (blockCacheKey.size > MAX_CACHE * 4) {
+    const first = blockCacheKey.keys().next()
+    if (first.done) break
+    blockCacheKey.delete(first.value)
   }
   return result
 }

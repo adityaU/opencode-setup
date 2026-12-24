@@ -62,6 +62,8 @@ export interface RenderHost {
   bump(): void
   /** A phone-sized window: tool rows open their details in a bottom sheet instead of in place. */
   readonly narrow?: boolean
+  /** Phones: rows draw less in the timeline (one tap target, no inner calls); the details drawer has the rest. */
+  readonly light?: boolean
   /** Opens the bottom sheet with one tool call's details (narrow windows only). */
   openSheet?(rec: ToolRecord, scopeKey: string): void
   /** Outputs at full height, with no scroll areas of their own: the bottom sheet scrolls them as
@@ -1500,7 +1502,8 @@ export function renderToolRow(
 
   // When a row has a clickable file link, avoid nested `onPress` handlers (which conflict in Rune):
   // use sibling press targets: [icon + verb -> toggle], [file link -> openFile], [trailing -> toggle].
-  const headerRow = s.file
+  const light = host.light === true && openSheet !== undefined
+  const headerRow = s.file && !light
     ? ui.row(CARD_ROW_SPLIT_STYLE, [
         ui.row(
           {
@@ -1575,7 +1578,7 @@ export function renderToolRow(
         ],
       )
 
-  const nestedCalls = s.category === "code" && !nestedCall ? nestedScriptRecords(rec) : []
+  const nestedCalls = s.category === "code" && !nestedCall && !light ? nestedScriptRecords(rec) : []
 
   const contentKids: Child[] = [headerRow]
   if (expanded) {

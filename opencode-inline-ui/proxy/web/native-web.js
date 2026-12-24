@@ -14,6 +14,8 @@
 // - Scrolling back through the conversation hides the composer (the canvas grows below the screen
 //   edge); a jump arrow, or scrolling to the bottom, brings it back.
 // - A framed + button sits over the composer's own + and offers attach, commands, context and shell.
+// - Speed settings from the Inline UI plugin: the app draws at most 2x the CSS pixels, the composer
+//   hides only once scrolling stops (each hide resizes the canvas), and an FPS meter.
 //
 // Colors come from the OpenCode theme: the Inline UI GUI plugin resolves them and leaves them in
 // the accessibility tree (its `theme-bridge` slot), since page elements can't ask the app. Until
@@ -24,7 +26,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 11
+  const VERSION = 12
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -43,6 +45,62 @@
   /** How far back the reader must scroll before the composer hides. */
   const HIDE_AFTER_PX = 40
   const FRAME_MIN_MS = 250
+  /** How long the timeline must be still before a hidden composer is shown or hidden ("settle" mode). */
+  const SETTLE_MS = 180
+
+  // ── Phone speed settings ──
+  // Chosen in the Inline UI plugin's settings, which publishes them in the accessibility tree; kept
+  // here too, since the resolution must be known before the app boots.
+  const PERF_KEY = "inline-ui:phone-perf"
+  const PERF_DEFAULTS = { fps: false, hide: "settle", dpr: "2" }
+  function normalizePerf(raw) {
+    const p = raw && typeof raw === "object" ? raw : {}
+    return {
+      fps: p.fps === true,
+      hide: p.hide === "scroll" || p.hide === "off" ? p.hide : "settle",
+      dpr: p.dpr === "native" ? "native" : "2",
+    }
+  }
+  let perf = PERF_DEFAULTS
+  try {
+    perf = normalizePerf(JSON.parse(localStorage.getItem(PERF_KEY) || "null"))
+  } catch {
+    // Unreadable: the defaults
+  }
+
+  // ── Render resolution ──
+  // The app draws at the screen's pixel density. Capped at 2, a 2.6x phone draws ~40% fewer pixels
+  // each frame, which the browser scales up. It reads the density from `devicePixelRatio`, the
+  // canvas's device-pixel size from its ResizeObserver, and watches a resolution media query.
+  const REAL_DPR = window.devicePixelRatio || 1
+  const dprCap = () => (perf.dpr === "2" && REAL_DPR > 2 ? 2 : REAL_DPR)
+  if (REAL_DPR > 2) {
+    try {
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, get: dprCap })
+      const NativeObserver = window.ResizeObserver
+      const scaled = (entry) => {
+        const box = entry.contentBoxSize?.[0]
+        if (!box) return Reflect.get(entry, "devicePixelContentBoxSize", entry)
+        const k = dprCap()
+        return Object.freeze([Object.freeze({ inlineSize: Math.round(box.inlineSize * k), blockSize: Math.round(box.blockSize * k) })])
+      }
+      const wrap = (entry) =>
+        new Proxy(entry, {
+          get(target, prop) {
+            if (prop === "devicePixelContentBoxSize") return scaled(target)
+            const value = Reflect.get(target, prop, target)
+            return typeof value === "function" ? value.bind(target) : value
+          },
+        })
+      window.ResizeObserver = class extends NativeObserver {
+        constructor(callback) {
+          super((entries, observer) => callback(dprCap() === REAL_DPR ? entries : entries.map(wrap), observer))
+        }
+      }
+    } catch {
+      // Not redefinable here: the app keeps the screen's density
+    }
+  }
 
   // The bars need the app's title bar on top (Settings > General > Bottom navigation off).
   // Set once per browser, so a later choice in Settings sticks; with it on, the bars stay out.
@@ -80,13 +138,19 @@
     const NEVER = "((pointer: fine) and (pointer: coarse))"
     const ALWAYS = "((pointer: fine) or (pointer: coarse) or (pointer: none))"
     const matchMedia = window.matchMedia.bind(window)
+    // The app watches "(resolution: Ndppx)" for its density changing: asked with the capped density,
+    // it is told about the screen's, so the capped density reads as current
+    const density = (n) => (Math.abs(Number(n) - dprCap()) < 1e-6 ? String(REAL_DPR) : n)
     window.matchMedia = (query) =>
       matchMedia(
-        String(query).replace(/\((?:any-)?(pointer|hover):\s*(coarse|none|fine|hover)\)/g, (feature, kind, value) => {
-          if (value === "coarse" || (kind === "hover" && value === "none")) return NEVER
-          if (value === "fine" || value === "hover") return ALWAYS
-          return feature
-        }),
+        String(query)
+          .replace(/\((?:any-)?(pointer|hover):\s*(coarse|none|fine|hover)\)/g, (feature, kind, value) => {
+            if (value === "coarse" || (kind === "hover" && value === "none")) return NEVER
+            if (value === "fine" || value === "hover") return ALWAYS
+            return feature
+          })
+          .replace(/\(resolution:\s*([\d.]+)dppx\)/g, (_, n) => `(resolution: ${density(n)}dppx)`)
+          .replace(/\(-webkit-device-pixel-ratio:\s*([\d.]+)\)/g, (_, n) => `(-webkit-device-pixel-ratio: ${density(n)})`),
       )
   }
 
@@ -106,7 +170,7 @@ html.ocx-nav, html.ocx-nav body { background: var(--ocx-bg); }
 html.ocx-nav canvas {
   top: calc(-1 * var(--ocx-shift)) !important;
   bottom: auto !important;
-  height: calc(100% + var(--ocx-shift) - var(--ocx-bar) + var(--ocx-hide)) !important;
+  height: calc(100% + var(--ocx-shift) - var(--ocx-bar) + var(--ocx-hide) - var(--ocx-nudge, 0px)) !important;
 }
 html.ocx-nav .ocx-a11y-root { transform: translateY(calc(-1 * var(--ocx-shift))); }
 .ocx-title, .ocx-tabbar, .ocx-jump, .ocx-plus, .ocx-menu { display: none; }
@@ -189,6 +253,12 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
   font: 500 15px/1 ${FONT}; text-align: left; -webkit-tap-highlight-color: transparent;
 }
 .ocx-menu button span:first-child { width: 20px; text-align: center; color: var(--ocx-muted); }
+.ocx-fps {
+  position: fixed; left: 8px; bottom: calc(var(--ocx-bar, 0px) + 8px); z-index: 2147483002;
+  padding: 4px 7px; border-radius: 7px; pointer-events: none; white-space: pre;
+  background: #000000b3; color: #fff; font: 500 10.5px/1.35 ui-monospace, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
 @media (prefers-reduced-motion: reduce) {
   html.ocx-nav, .ocx-jump, .ocx-menu, .ocx-tab, .ocx-tab svg, .ocx-tabbar, .ocx-plus span, .ocx-menu button { transition: none !important; }
 }
@@ -286,6 +356,79 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     menu.setAttribute("aria-label", "Add to message")
 
     document.body.append(title, bar, jump, plus, menu)
+
+    // ── FPS meter ──
+    // Frames the page gets per second, and the ones that ran long: over 16.7 ms misses even 60 Hz,
+    // over 50 ms is a visible stutter. Counted over the last second; the worst over the last five.
+    let meter = null
+    let meterFrame = 0
+    function setMeter(on) {
+      if (!on) {
+        if (meterFrame) cancelAnimationFrame(meterFrame)
+        meterFrame = 0
+        meter?.remove()
+        meter = null
+        return
+      }
+      if (meter) return
+      meter = own("div", "ocx-fps")
+      meter.setAttribute("aria-hidden", "true")
+      document.body.append(meter)
+      const times = []
+      let last = 0
+      let shown = 0
+      const tick = (now) => {
+        meterFrame = requestAnimationFrame(tick)
+        if (document.visibilityState !== "visible") {
+          last = 0
+          return
+        }
+        if (last) times.push([now, now - last])
+        last = now
+        while (times.length && now - times[0][0] > 5000) times.shift()
+        if (now - shown < 500 || !meter) return
+        shown = now
+        const second = times.filter(([at]) => now - at <= 1000)
+        const spent = second.reduce((sum, [, d]) => sum + d, 0)
+        const fps = spent > 0 ? Math.round((second.length * 1000) / spent) : 0
+        const slow = second.filter(([, d]) => d > 16.7).length
+        const stutter = second.filter(([, d]) => d > 50).length
+        const worst = Math.round(times.reduce((m, [, d]) => Math.max(m, d), 0))
+        meter.textContent = `${fps} fps  slow ${slow}  stutter ${stutter}\nworst ${worst} ms  ${dprCap().toFixed(2)}x of ${REAL_DPR.toFixed(2)}x`
+      }
+      meterFrame = requestAnimationFrame(tick)
+    }
+
+    // ── Settings from the plugin ──
+    let perfRaw = ""
+    /** Reads the settings the Inline UI plugin publishes, and applies the ones that changed. */
+    function readPerf() {
+      const node = document.querySelector('[aria-label^="inline-ui-phone "]')
+      const raw = node?.getAttribute("aria-label")?.slice("inline-ui-phone ".length) ?? ""
+      if (!raw || raw === perfRaw) return
+      perfRaw = raw
+      if (node.getAttribute("aria-hidden") !== "true") node.setAttribute("aria-hidden", "true")
+      let next
+      try {
+        next = normalizePerf(JSON.parse(raw))
+      } catch {
+        return
+      }
+      const densityChanged = next.dpr !== perf.dpr
+      perf = next
+      try {
+        localStorage.setItem(PERF_KEY, JSON.stringify(perf))
+      } catch {
+        // Storage blocked: applies for this page only
+      }
+      setMeter(perf.fps)
+      if (densityChanged && REAL_DPR > 2) {
+        // The app sizes its canvas when its ResizeObserver reports: a one-pixel nudge makes it report
+        setVar("--ocx-nudge", "1px")
+        requestAnimationFrame(() => requestAnimationFrame(() => setVar("--ocx-nudge", "0px")))
+      }
+    }
+    setMeter(perf.fps)
 
     // ── The app's own elements, found again every pass: it replaces them freely ──
     const canvas = () => document.querySelector("canvas")
@@ -411,7 +554,13 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     }
 
     // ── Composer: hides while reading back, returns at the bottom or from the arrow ──
+    /** Whether the reader has scrolled back far enough for the composer to go. */
     let hidden = false
+    /** Whether it is gone now: follows `hidden`, in "settle" mode once the timeline is still. */
+    let shownHidden = false
+    let applyNow = false
+    let lastMove = 0
+    let settleTimer = 0
     let composerBlock = 0
     let lastIntent = 0
     let lastTimelineBottom = null
@@ -433,6 +582,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         }
       }
       hidden = false
+      applyNow = true
       scrolledBack = 0
       schedule()
     })
@@ -591,6 +741,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       a11yRoot?.classList.remove("ocx-a11y-root")
       shift = 0
       hidden = false
+      shownHidden = false
       menuOpen = false
       lastTimelineBottom = null
       syncSystemBars(false)
@@ -610,6 +761,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     }
 
     function update() {
+      readPerf()
       const found = nativeTabs()
       const titleBtn = nativeTitle()
       if (!found || found.tabs.length === 0 || !titleBtn || window.innerWidth >= NARROW_MAX || !applyTheme()) {
@@ -675,12 +827,13 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       // Composer hiding
       const composer = document.getElementById("composer")
       const timeline = document.getElementById("timeline")
-      if (composer && timeline && cbox && !keyboard) {
+      if (composer && timeline && cbox && !keyboard && perf.hide !== "off") {
         const comp = composer.getBoundingClientRect()
         const tl = timeline.getBoundingClientRect()
-        if (!hidden) composerBlock = Math.max(0, Math.round(cbox.bottom - comp.top))
+        if (!shownHidden) composerBlock = Math.max(0, Math.round(cbox.bottom - comp.top))
         const fromBottom = tl.bottom - comp.top
         const moved = lastTimelineBottom === null ? 0 : tl.bottom - lastTimelineBottom
+        if (moved !== 0) lastMove = performance.now()
         lastTimelineBottom = tl.bottom
         const reading = performance.now() - lastIntent < SCROLL_INTENT_MS
         if (hidden) {
@@ -696,15 +849,29 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         hidden = false
         lastTimelineBottom = null
       }
-      root.classList.toggle("ocx-hidden", hidden)
+      // Hiding or showing the composer resizes the canvas, and the app lays everything out again.
+      // In "settle" mode that waits until the timeline is still, so it never lands mid-scroll.
+      if (hidden !== shownHidden) {
+        const waited = performance.now() - Math.max(lastMove, lastIntent)
+        if (perf.hide !== "settle" || applyNow || waited >= SETTLE_MS || popup) {
+          shownHidden = hidden
+        } else if (!settleTimer) {
+          settleTimer = setTimeout(() => {
+            settleTimer = 0
+            schedule()
+          }, SETTLE_MS - waited + 16)
+        }
+      }
+      applyNow = false
+      root.classList.toggle("ocx-hidden", shownHidden)
       // A hidden composer lets the canvas run on under the tab bar. A popup drawn at the canvas's
       // bottom, such as Tool UI's sheet, would then go under it too, so it gets the room back.
-      setVar("--ocx-hide", hidden && !popup ? `${composerBlock}px` : "0px")
+      setVar("--ocx-hide", shownHidden && !popup ? `${composerBlock}px` : "0px")
 
       // A framed + square over the composer's own +, as the old layout had it, opening our menu.
       // As large as fits before the agent picker, centred on the app's button.
       const attach = composer?.querySelector('button[aria-label="Add images and files"]')?.getBoundingClientRect()
-      const plusOn = Boolean(!hidden && attach && attach.height > 0 && attach.bottom > 0 && attach.top < window.innerHeight)
+      const plusOn = Boolean(!shownHidden && attach && attach.height > 0 && attach.bottom > 0 && attach.top < window.innerHeight)
       root.classList.toggle("ocx-plus-on", plusOn)
       if (plusOn && attach) {
         const cx = attach.left + attach.width / 2

@@ -3,6 +3,7 @@
 // output streams (`/api/shell/:id/output`), and full file text (`/api/fs/read/...`).
 // Optimized for O(1) per-message footer renders with per-message version tracking.
 
+import { BoundedMap, capReasoning, capTool, toolWeight } from "./limits"
 import {
   asObj,
   classifyTool,
@@ -116,8 +117,10 @@ function normalizeStatus(raw: unknown): ToolStatus {
 }
 
 export class ToolStore {
-  readonly tools = new Map<string, ToolRecord>()
-  readonly reasonings = new Map<string, ReasoningRecord>()
+  // Bounded: a long session's tool outputs alone can pass Web's 64 MB plugin heap. A dropped record
+  // comes back when its message is read again.
+  readonly tools = new BoundedMap<string, ToolRecord>(1500, 6_000_000, capTool, toolWeight)
+  readonly reasonings = new BoundedMap<string, ReasoningRecord>(1500, 2_000_000, capReasoning, (r) => r.text.length)
   readonly shellStreams = new Map<string, { text: string; cursor: number; active: boolean; messageId?: string }>()
   readonly fileTexts = new Map<string, { status: "loading" | "ready" | "error"; text: string }>()
   private readonly liveOrder = new Map<string, MessagePartRef[]>()
@@ -636,7 +639,8 @@ export class ToolStore {
             const chunk = typeof payload.output === "string" ? payload.output : ""
             const nextCursor = typeof payload.cursor === "number" ? payload.cursor : entry.cursor
             if (chunk && nextCursor >= entry.cursor) {
-              entry.text += chunk
+              // A live shell shows its latest output: keep the last part of a long one
+              entry.text = entry.text.length + chunk.length > 200_000 ? (entry.text + chunk).slice(-128_000) : entry.text + chunk
               entry.cursor = nextCursor
               stagnant = 0
               this.bumpMessage(entry.messageId)
@@ -676,7 +680,7 @@ export class ToolStore {
 
     const entry: { status: "loading" | "ready" | "error"; text: string } = { status: "loading", text: "" }
     this.fileTexts.set(clean, entry)
-    if (this.fileTexts.size > 40) {
+    if (this.fileTexts.size > 12) {
       const first = this.fileTexts.keys().next()
       if (!first.done) this.fileTexts.delete(first.value)
     }
@@ -687,7 +691,7 @@ export class ToolStore {
           "GET",
           `/api/fs/read/${Server.EncodeUri(base)}?location%5Bdirectory%5D=${Server.EncodeUri(dir)}`,
         )
-        if (res && res.ok && typeof res.text === "string" && res.text.length <= 1_000_000) {
+        if (res && res.ok && typeof res.text === "string" && res.text.length <= 400_000) {
           entry.status = "ready"
           entry.text = res.text
         } else {
