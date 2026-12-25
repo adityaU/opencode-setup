@@ -579,13 +579,14 @@ export default plugin.defineWindow((ctx) => {
     }).join(".")
   }
 
-  /** The load state of the images a block drew last time, so it rebuilds as they land. */
+  /** Which images a block drew last time and their load state, so it rebuilds as they land. The state alone isn't
+   *  enough: another tab's image landing would look like the first tab's, long loaded. */
   function imageVersion(st: BlockState): string {
     if (!st.images.length) return ""
     return st.images.map((src) => {
       const ref = imageRef(src)
-      return ref.state ? ref.state.status[0] : "-"
-    }).join("")
+      return `${ref.id ?? ""}${ref.state ? ref.state.status : "-"}`
+    }).join()
   }
 
   ctx.AddCodeBlock({
