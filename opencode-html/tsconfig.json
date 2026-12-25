@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "isolatedModules": true,
+    "types": ["node"],
+    "typeRoots": ["../opencode-inline-ui/node_modules/@types"],
+    "baseUrl": ".",
+    "paths": {
+      "@opencode/plugin": ["../opencode-inline-ui/node_modules/@opencode/plugin/dist/promise/index.d.ts"],
+      "@ai-sdk/provider": ["../opencode-inline-ui/node_modules/@ai-sdk/provider/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}

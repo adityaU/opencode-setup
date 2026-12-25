@@ -1,0 +1,16 @@
+{
+  "name": "opencode-html",
+  "version": "0.1.0",
+  "description": "Lets the model draw its own HTML, CSS and JavaScript in the chat, in the current theme's colours and with saved templates.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["src", "gui"],
+  "scripts": {
+    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit",
+    "build:mcp": "cd mcp && cargo build --release"
+  }
+}

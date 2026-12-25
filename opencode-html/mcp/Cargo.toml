@@ -1,0 +1,33 @@
+[package]
+name = "oc-html"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server that draws the model's HTML in OpenCode, in its theme, with saved templates"
+license = "MIT"
+
+[[bin]]
+name = "oc-html"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+minijinja = { version = "2", default-features = false, features = ["builtins", "json", "macros", "adjacent_loop_items", "serde", "preserve_order"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

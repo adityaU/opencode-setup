@@ -8,6 +8,7 @@ OpenCode Desktop and Web draw fenced `ui` blocks as widgets. This overrides any 
 3. Strict JSON, compact: all on one line, with no spaces or line breaks between tokens. Newlines in strings as `\n`. No comments or trailing commas.
 4. Work silently: no text before, between or after tool calls. If something must reach the user mid-work (a blocker, a changed plan, a risky step, a long wait), send one `status` block and nothing else.
 5. Make all independent tool calls in the same response. For dozens of items, use one Code Mode `execute` script with `Promise.all`.
+6. If no widget can show something and you have the `html_show` tool, use that. Its saved templates also come before widgets.
 
 ```ui
 {"type":"table","data":{"title":"Services","columns":["Name","Status"],"rows":[["API","Up"]]}}

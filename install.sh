@@ -50,6 +50,8 @@ if [[ "$BUILD" == 1 ]]; then
   (cd "$REPO/opencode-pty-v2" && npm ci --no-audit --no-fund)
   # The Neovim bridge (oc-nvim) that Neovim and the opencode-nvim plugin talk through.
   (cd "$REPO/opencode-nvim/bridge" && cargo build --release)
+  # The MCP server that draws the model's own HTML in the chat.
+  (cd "$REPO/opencode-html/mcp" && cargo build --release)
   # Keyboard navigation reads OpenCode Desktop through macOS accessibility, so it is for Macs only.
   if [[ "$(uname)" == Darwin ]]; then (cd "$REPO/opencode-keys/helper" && cargo build --release); fi
 fi

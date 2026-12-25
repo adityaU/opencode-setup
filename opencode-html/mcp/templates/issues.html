@@ -1,0 +1,30 @@
+<style>
+.issue{display:grid;gap:6px;padding:12px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px}
+.issue .title{color:var(--strong);font-weight:600}
+.issue .key{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.issue .meta{gap:6px 14px;font-size:12px;color:var(--muted)}
+:where(.issue .meta b){font-weight:500;color:var(--text)}
+</style>
+<div class="stack">
+{%- for i in issues %}
+{%- set s = (i.status or "")|lower %}
+{%- set p = (i.priority or "")|lower %}
+<div class="issue">
+<div class="row">
+{%- if i.type %}<span class="badge">{{ i.type }}</span>{% endif %}
+{%- if i.url %}<a class="key" href="{{ i.url }}">{{ i.key }}</a>{% else %}<span class="key">{{ i.key }}</span>{% endif %}
+{%- if i.status %}<span class="right badge {% if s in ["done","closed","resolved","merged","released"] %}success{% elif s in ["blocked","rejected","failed"] %}danger{% elif s in ["to do","todo","open","backlog","new"] %}{% else %}info{% endif %}">{{ i.status }}</span>{% endif %}
+</div>
+<div class="title">{{ i.title }}</div>
+{%- if i.summary %}<div>{{ i.summary }}</div>{% endif %}
+{%- if i.priority or i.assignee or i.due or i.updated or i.labels %}
+<div class="row meta">
+{%- if i.priority %}<span>Priority <b class="{% if p in ["highest","critical","blocker","urgent"] %}danger{% elif p == "high" %}warning{% endif %}">{{ i.priority }}</b></span>{% endif %}
+{%- if i.assignee %}<span>Assignee <b>{{ i.assignee }}</b></span>{% endif %}
+{%- if i.due %}<span>Due <b>{{ i.due }}</b></span>{% endif %}
+{%- if i.updated %}<span>Updated <b>{{ i.updated }}</b></span>{% endif %}
+{%- for l in i.labels or [] %}<span class="badge">{{ l }}</span>{% endfor %}
+</div>{% endif %}
+</div>
+{%- endfor %}
+</div>
