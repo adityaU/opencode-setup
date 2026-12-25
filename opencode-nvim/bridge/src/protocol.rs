@@ -30,6 +30,8 @@ pub enum Request {
     Interrupt,
     /// The cursor left Neovim's edge split in `dir`: `OpenCode` takes the keyboard.
     Navigate { dir: Direction },
+    /// The pane Neovim is in should get wider, or else narrower.
+    Resize { wider: bool },
     /// Neovim's current location, for the Desktop pill and the agent's default target.
     Focus { file: Option<String>, line: Option<u32> },
     /// The answer to an agent tool request.
@@ -77,6 +79,8 @@ mod tests {
         assert!(matches!(envelope.request, Request::Mention { from: Some(4), to: Some(9), .. }));
         let nav: Envelope = serde_json::from_str(r#"{"id":4,"op":"navigate","dir":"h"}"#)?;
         assert!(matches!(nav.request, Request::Navigate { dir: Direction::H }));
+        let wider: Envelope = serde_json::from_str(r#"{"id":6,"op":"resize","wider":true}"#)?;
+        assert!(matches!(wider.request, Request::Resize { wider: true }));
         assert!(serde_json::from_str::<Envelope>(r#"{"id":5,"op":"bind","session":"nope"}"#).is_err());
         Ok(())
     }

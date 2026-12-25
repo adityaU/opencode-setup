@@ -148,6 +148,10 @@ impl Bridge {
         let Some(session) = &self.session else {
             return;
         };
+        if self.terminal.is_none() {
+            // OpenCode may list a new terminal only after Neovim has started in it
+            self.terminal = session::terminal(&self.server, session, self.pid).await;
+        }
         let input = json!({
             "sessionID": session, "instance": self.instance, "cwd": self.cwd, "terminal": self.terminal,
         });
@@ -220,6 +224,11 @@ impl Bridge {
                 let session = self.bound()?;
                 let input = json!({ "sessionID": session, "instance": self.instance, "dir": dir });
                 self.call("navigate", &input).await.map_err(text)
+            }
+            Request::Resize { wider } => {
+                let session = self.bound()?;
+                let input = json!({ "sessionID": session, "instance": self.instance, "wider": wider });
+                self.call("resize", &input).await.map_err(text)
             }
             Request::Focus { file, line } => {
                 let session = self.bound()?;

@@ -49,7 +49,7 @@ pub enum Request {
     },
 }
 
-/// A text field with the keyboard, other than the message box.
+/// What has the keyboard and keeps its keys, other than the message box.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Field {
@@ -58,6 +58,8 @@ pub enum Field {
     Terminal {
         id: Option<String>,
     },
+    /// A web page in the app's browser.
+    Page,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -65,6 +67,16 @@ pub struct Hint {
     pub label: String,
     pub x: f64,
     pub y: f64,
+}
+
+/// The window's columns, left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pane {
+    Sidebar,
+    /// The conversation, and any page without columns.
+    Main,
+    Side,
 }
 
 /// `[x, y, width, height]` in the overlay.
@@ -84,13 +96,20 @@ pub enum Event {
     List {
         row: Area,
     },
-    /// The keyboard is in some other text field.
+    /// The keyboard is with something that keeps its keys.
     Away {
         field: Field,
     },
     /// The side panel shows this terminal, which should get the keyboard.
     Terminal {
         id: String,
+    },
+    /// The side panel shows a web page, which should get the keyboard.
+    Page,
+    /// The column the keys are in should get wider, or else narrower.
+    Resize {
+        pane: Pane,
+        wider: bool,
     },
     /// There is no column that way.
     Edge {
@@ -108,7 +127,7 @@ pub enum Event {
     Copy {
         text: String,
     },
-    /// Escape went down while the message box had the keyboard.
+    /// Escape went down in the message box, or while there was a selection or letters.
     Escape,
     Note {
         message: String,

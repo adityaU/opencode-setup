@@ -2,7 +2,7 @@
 
 use crate::geometry::Rect;
 use crate::protocol::{Area, Event};
-use crate::scan::{self, Pane, Region, Scan, Text, Want};
+use crate::scan::{self, Pane, Region, Scan, Text, Want, is_within};
 use crate::text::{Block, Motion, Ruler, Selection};
 use crate::wheel::{Way, Wheel};
 use axuielement::{AXRange, AXUIElement, AXValue};
@@ -38,16 +38,41 @@ impl Frame {
     }
 }
 
+struct Piece {
+    text: AXUIElement,
+    /// The box it scrolls in by itself, such as a tool's output, by its place in `Drawn::regions`.
+    boxed: Option<usize>,
+}
+
 /// Measures texts by asking the app.
-struct Drawn(Vec<AXUIElement>);
+struct Drawn {
+    pieces: Vec<Piece>,
+    regions: Vec<AXUIElement>,
+}
 
 impl Drawn {
     fn ask(&self, block: usize, name: &str, parameter: &AXValue) -> Option<AXValue> {
-        self.0.get(block)?.parameterized_attribute(name, parameter).ok()?
+        self.pieces.get(block)?.text.parameterized_attribute(name, parameter).ok()?
     }
 
     fn frame(&self, block: usize) -> Option<Rect> {
-        self.0.get(block)?.rect_attribute("AXFrame").ok()?.map(scan::rect)
+        self.pieces.get(block)?.text.rect_attribute("AXFrame").ok()?.map(scan::rect)
+    }
+
+    /// The box a block scrolls in by itself.
+    fn boxed(&self, block: usize) -> Option<Rect> {
+        self.region(self.pieces.get(block)?.boxed?)
+    }
+
+    fn region(&self, at: usize) -> Option<Rect> {
+        self.regions.get(at)?.rect_attribute("AXFrame").ok()?.map(scan::rect)
+    }
+
+    /// Every such box.
+    fn boxes(&self) -> Vec<Rect> {
+        let mut all: Vec<usize> = self.pieces.iter().filter_map(|piece| piece.boxed).collect();
+        all.dedup();
+        all.into_iter().filter_map(|at| self.region(at)).collect()
     }
 }
 
@@ -72,6 +97,13 @@ impl Ruler for Drawn {
         let area = self.ask(block, "AXBoundsForRange", &AXValue::from_range(range)?)?.as_rect().map(scan::rect)?;
         // What is gone from the page is measured as nothing.
         (area.h > 0.0).then_some(area)
+    }
+
+    fn shown(&self, block: usize, area: Rect) -> Option<Rect> {
+        match self.boxed(block) {
+            Some(within) => area.intersect(within),
+            None => Some(area),
+        }
     }
 }
 
@@ -121,19 +153,20 @@ pub struct Reading {
     /// Where the cursor was at the last look, and since when.
     seen: Option<(Rect, Instant)>,
     trip: Option<Trip>,
+    /// The column is changing its size, so its texts must be read again once they rest.
+    reshaped: bool,
 }
 
 /// The part of a column to scroll: the one picked while it is there, or else the largest.
-pub fn scrolled(regions: &[Region], pane: Pane, picked: Option<(f64, f64)>) -> Option<Rect> {
-    let here = || regions.iter().filter(|region| region.pane == pane).map(|region| region.area);
-    let smallest = |a: &Rect, b: &Rect| a.area().total_cmp(&b.area());
+pub fn scrolled(regions: &[Region], pane: Pane, picked: Option<Rect>) -> Option<Rect> {
+    let here = || regions.iter().filter(|region| region.pane == pane && region.is_tall()).map(|region| region.area);
     picked
-        .and_then(|point| here().filter(|area| area.contains(point)).min_by(smallest))
-        .or_else(|| here().max_by(smallest))
+        .and_then(|picked| here().find(|area| area.is_near(picked)))
+        .or_else(|| here().max_by(|a, b| a.area().total_cmp(&b.area())))
 }
 
 impl Reading {
-    pub fn read(app: &AXUIElement, width: f64, pane: Pane, picked: Option<(f64, f64)>, start: &Start) -> Option<Self> {
+    pub fn read(app: &AXUIElement, width: f64, pane: Pane, picked: Option<Rect>, start: &Start) -> Option<Self> {
         let Scan { window, texts, regions, panes, .. } = scan::scan(app, Want::AllText)?;
         let (pane, region) = match start {
             Start::Text(text) => (text.pane, text.region),
@@ -142,8 +175,11 @@ impl Reading {
         };
         let column = || panes.iter().find(|column| column.pane == pane).map(|column| column.area);
         let clip = region.or_else(column).unwrap_or(window);
-        let texts: Vec<Text> =
-            texts.into_iter().filter(|text| text.pane == pane && (region.is_none() || text.region == region)).collect();
+        let around = region.and_then(|area| regions.iter().position(|region| region.pane == pane && region.area == area));
+        let texts: Vec<Text> = texts
+            .into_iter()
+            .filter(|text| text.pane == pane && around.is_none_or(|around| is_within(&regions, text.within, around)))
+            .collect();
         let find = |frame: Rect| texts.iter().position(|text| text.frame.is_near(frame));
         let first = match start {
             Start::Text(picked) => find(picked.frame)?,
@@ -158,13 +194,13 @@ impl Reading {
             Start::Text(_) | Start::Middle => None,
         };
         let mut blocks = Vec::with_capacity(texts.len());
-        let mut elements = Vec::with_capacity(texts.len());
+        let mut pieces = Vec::with_capacity(texts.len());
         for text in texts {
             // Never empty: blank texts are not collected, so positions stay right.
             blocks.push(Block::new(text.value)?);
-            elements.push(text.element);
+            pieces.push(Piece { text: text.element, boxed: text.within.filter(|&at| Some(at) != around) });
         }
-        let drawn = Drawn(elements);
+        let drawn = Drawn { pieces, regions: regions.into_iter().map(|region| region.element).collect() };
         let selection = match &kept {
             Some((old, ends)) => old
                 .selection
@@ -182,6 +218,7 @@ impl Reading {
             read_at: Instant::now(),
             seen: None,
             trip: None,
+            reshaped: false,
         };
         if matches!(start, Start::Middle) {
             reading.selection.begin(clip.center().1, &reading.drawn);
@@ -207,7 +244,7 @@ impl Reading {
     }
 
     pub fn event(&self) -> Event {
-        let place = |area: Rect| area.intersect(self.clip).map(|area| self.frame.area(area));
+        let place = |area: Rect| self.in_view(area).map(|area| self.frame.area(area));
         let caret = self.selection.caret(&self.drawn).and_then(place);
         match self.select {
             Select::Nothing => {
@@ -222,6 +259,11 @@ impl Reading {
                 }
             }
         }
+    }
+
+    /// The part in view of an area in the cursor's text.
+    fn in_view(&self, area: Rect) -> Option<Rect> {
+        self.drawn.shown(self.selection.at(), area)?.intersect(self.clip)
     }
 
     pub fn press(&mut self, key: &str, wheel: Option<&Wheel>) -> Outcome {
@@ -308,13 +350,25 @@ impl Reading {
         let (Some(wheel), Some(before), Some(now)) = (wheel, before, self.selection.caret(&self.drawn)) else {
             return Outcome::Stay;
         };
+        // A box in the page first shows the line itself; the page scrolls once the box is out of the way.
+        if self.trip.is_none()
+            && let Some(within) = self.drawn.boxed(self.selection.at())
+            && let Some(area) = within.intersect(self.clip)
+        {
+            let hidden = (now.y - within.y).min(0.0) + (now.bottom() - within.bottom()).max(0.0);
+            if hidden.abs() >= 1.0 {
+                wheel.turn(area, Vec::new(), Way::Left(hidden));
+                return Outcome::Stay;
+            }
+        }
         let off = now.center().1 - self.clip.center().1;
         let moved = now.y - before.y;
         let outside = now.y < self.clip.y + MARGIN || now.bottom() > self.clip.bottom() - MARGIN;
         if let Some(trip) = &self.trip {
-            wheel.turn(self.clip, Way::Left(if trip.to == Motion::First { -EDGE } else { EDGE }));
+            let far = if trip.to == Motion::First { -EDGE } else { EDGE };
+            wheel.turn(self.clip, self.drawn.boxes(), Way::Left(far));
         } else if outside || moved > 1.0 && off > 0.0 || moved < -1.0 && off < 0.0 {
-            wheel.turn(self.clip, Way::Left(off));
+            wheel.turn(self.clip, self.drawn.boxes(), Way::Left(off));
         }
         Outcome::Stay
     }
@@ -355,6 +409,16 @@ impl Reading {
         self.trip.is_some()
     }
 
+    pub fn reshape(&mut self) {
+        self.reshaped = true;
+        // Counts the rest from now
+        self.seen = None;
+    }
+
+    pub fn is_reshaped(&self) -> bool {
+        self.reshaped
+    }
+
     pub fn travelling(&self) -> bool {
         self.trip.is_some()
     }
@@ -364,7 +428,7 @@ impl Reading {
         let Some(caret) = self.selection.caret(&self.drawn) else {
             return false;
         };
-        if self.selecting() || caret.intersect(self.clip).is_some() {
+        if self.selecting() || self.in_view(caret).is_some() {
             return false;
         }
         let y = if caret.y < self.clip.y { self.clip.y + caret.h } else { self.clip.bottom() - caret.h };

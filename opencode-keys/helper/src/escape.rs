@@ -1,5 +1,5 @@
-//! Notices Escape in the message box, which the app keeps from plugins. It asks macOS about that one
-//! key, and only while the message box has the keyboard; no other key is ever looked at.
+//! Notices Escape where the app keeps it from plugins: in the message box, and after a click elsewhere
+//! during a selection. It asks macOS about that one key, and only then; no other key is ever looked at.
 
 use crate::session::in_front;
 use axuielement::AXUIElement;

@@ -21,6 +21,8 @@ export const OcNvim = Rpc.define({
       output: empty,
     },
     navigate: { input: obj({ sessionID: str, instance: str, dir }, ["sessionID", "dir"]), output: empty },
+    /** Makes the pane Neovim is in wider or narrower. */
+    resize: { input: obj({ sessionID: str, instance: str, wider: { type: "boolean" } }, ["sessionID", "wider"]), output: empty },
     enter: { input: obj({ sessionID: str, from: dir }, ["sessionID", "from"]), output: obj({ entered: { type: "boolean" } }, ["entered"]) },
     respond: { input: obj({ request: str }, ["request"]), output: empty },
     status: {
@@ -36,6 +38,7 @@ export const OcNvim = Rpc.define({
   events: {
     mention: { schema: obj({ sessionID: str, path: str, from: int, to: int, preview: optStr }, ["sessionID", "path"]) },
     navigate: { schema: obj({ sessionID: str, instance: str, dir }, ["sessionID", "dir"]) },
+    resize: { schema: obj({ sessionID: str, instance: str, wider: { type: "boolean" } }, ["sessionID", "wider"]) },
     enter: { schema: obj({ sessionID: str, instance: str, from: dir }, ["sessionID", "instance", "from"]) },
     request: { schema: obj({ sessionID: str, instance: str, request: str, method: str, args: empty }, ["sessionID", "instance", "request", "method"]) },
     location: { schema: obj({ sessionID: str, instance: str, terminal: optStr, file: optStr, line: int, attached: { type: "boolean" } }, ["sessionID", "instance", "attached"]) },

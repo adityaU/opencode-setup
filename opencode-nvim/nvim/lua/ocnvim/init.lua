@@ -390,6 +390,11 @@ function M.setup(opts)
         end, { desc = "Move to split or OpenCode pane " .. dir })
       end
     end
+    for _, key in ipairs({ "<", ">" }) do
+      map("n", "<C-w>" .. key, function()
+        require("ocnvim.nav").resize(key)
+      end, { desc = "Resize split or OpenCode pane" })
+    end
     nav_keys()
     -- LazyVim maps <C-h/j/k/l> to window moves on VeryLazy; take them back afterwards.
     vim.api.nvim_create_autocmd("User", {

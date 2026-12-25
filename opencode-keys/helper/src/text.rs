@@ -10,6 +10,8 @@ pub trait Ruler {
     fn line_of(&self, block: usize, unit: usize) -> Option<usize>;
     fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>>;
     fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect>;
+    /// The part of `area`, a place in the block, that shows in the box the block scrolls in, if any.
+    fn shown(&self, block: usize, area: Rect) -> Option<Rect>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +147,11 @@ impl Selection {
         [self.anchor.block, self.head.block]
     }
 
+    /// The block the cursor is in.
+    pub fn at(&self) -> usize {
+        self.head.block
+    }
+
     /// Whether the cursor is so close to an end that there may be more text beyond it.
     pub fn near_end(&self) -> bool {
         const NEAR: usize = 2;
@@ -179,13 +186,15 @@ impl Selection {
         let away = |area: Rect| (area.y - y).max(y - area.bottom()).max(0.0);
         let goal = self.goal.unwrap_or_default();
         let beside = |area: Rect| (area.x - goal).max(goal - area.right()).max(0.0);
-        let (index, block, _) = self
+        let (index, block, area) = self
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(index, block)| Some((index, block, ruler.bounds(index, 0..block.units)?)))
+            .filter_map(|(index, block)| Some((index, block, ruler.shown(index, ruler.bounds(index, 0..block.units)?)?)))
             .filter(|(.., area)| !area.is_empty())
             .min_by(|(.., a), (.., b)| away(*a).total_cmp(&away(*b)).then(beside(*a).total_cmp(&beside(*b))))?;
+        // Lines scrolled out of the block's box are drawn over what is around it.
+        let y = y.clamp(area.y, (area.bottom() - 1.0).max(area.y));
         let (mut low, mut high) = (0, ruler.line_of(index, block.unit(block.last()))?);
         while low < high {
             let middle = low + (high - low) / 2;
@@ -381,8 +390,8 @@ impl Selection {
         let mut areas = Vec::new();
         for (index, block, cells) in self.parts(ruler) {
             let units = block.unit(cells.start)..block.unit(cells.end);
-            let seen = ruler.bounds(index, units.clone()).and_then(|area| area.intersect(clip));
-            let (Some(_), Some(first)) = (seen, ruler.line_of(index, units.start)) else {
+            let seen = ruler.bounds(index, units.clone()).and_then(|area| ruler.shown(index, area)?.intersect(clip));
+            let (Some(seen), Some(first)) = (seen, ruler.line_of(index, units.start)) else {
                 continue;
             };
             for line in first.. {
@@ -394,7 +403,7 @@ impl Selection {
                 }
                 let shared = range.start.max(units.start)..range.end.min(units.end);
                 let area = ruler.bounds(index, shared).map(|area| Rect { w: area.w.max(4.0), ..area });
-                areas.extend(area.and_then(|area| area.intersect(clip)));
+                areas.extend(area.and_then(|area| area.intersect(seen)));
             }
         }
         areas
@@ -462,14 +471,57 @@ mod tests {
 
         fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect> {
             let line = self.line_of(block, units.start)?;
+            let last = self.line_of(block, units.end.saturating_sub(1).max(units.start))?;
             let from = self.line_range(block, line)?.start;
             Some(Rect {
-                x: (units.start - from) as f64 * 10.0,
+                x: if last > line { 0.0 } else { (units.start - from) as f64 * 10.0 },
                 y: block as f64 * 200.0 + line as f64 * 20.0,
                 w: units.len() as f64 * 10.0,
-                h: 20.0,
+                h: (last + 1 - line) as f64 * 20.0,
             })
         }
+
+        fn shown(&self, _block: usize, area: Rect) -> Option<Rect> {
+            Some(area)
+        }
+    }
+
+    /// A page whose second block scrolls in a box that shows only its first line.
+    struct Boxed(Page);
+
+    impl Ruler for Boxed {
+        fn line_of(&self, block: usize, unit: usize) -> Option<usize> {
+            self.0.line_of(block, unit)
+        }
+
+        fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>> {
+            self.0.line_range(block, line)
+        }
+
+        fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect> {
+            self.0.bounds(block, units)
+        }
+
+        fn shown(&self, block: usize, area: Rect) -> Option<Rect> {
+            if block == 1 { area.intersect(Rect { x: 0.0, y: 200.0, w: 100.0, h: 20.0 }) } else { Some(area) }
+        }
+    }
+
+    #[test]
+    fn hidden_lines_of_a_box() {
+        let page = Boxed(Page(vec!["above", "one\ntwo\nthree", "below"]));
+        let mut on = page.0.select(1);
+        for _ in 0..2 {
+            on.apply(Motion::Down, &page);
+        }
+        // All of it is copied, and only the line in view is marked.
+        on.toggle_lines();
+        assert_eq!(on.text(&page), "one\ntwo\nthree");
+        assert_eq!(on.areas(ALL, &page).len(), 1);
+        // Below the box is nearer to its last line in view than to a hidden one.
+        on.begin(230.0, &page);
+        on.toggle_lines();
+        assert_eq!(on.text(&page), "one");
     }
 
     const ALL: Rect = Rect { x: 0.0, y: 0.0, w: 9999.0, h: 9999.0 };

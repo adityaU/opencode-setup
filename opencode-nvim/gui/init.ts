@@ -23,6 +23,9 @@ const asString = (value: unknown): string | undefined => (typeof value === "stri
 const asInt = (value: unknown): number | undefined => (typeof value === "number" && Number.isInteger(value) ? value : undefined)
 const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1)
 
+/** What one press of Ctrl-w < or > adds to a pane. */
+const RESIZE_STEP = 40
+
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
@@ -84,6 +87,8 @@ export default plugin.defineWindow((ctx) => {
   const paneIds = Store.Value<Record<string, string>>("paneTerminals", {})
   const panes = new Map<string, PtySession>()
   let dragFrom: number | null = null
+  /** The pane's width as drawn: a small window gives it less than it asks for. */
+  let drawnWidth = 640
 
   // `Running` is missing on some hosts' sessions; treat those as alive.
   const alive = (pty: PtySession | null | undefined): pty is PtySession =>
@@ -211,6 +216,18 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  const resizePane = (sessionID: string, by: number): boolean => {
+    if (!paneOpen.Get() || !alive(panes.get(sessionID))) return false
+    paneWidth.Set(Math.max(320, drawnWidth + by))
+    return true
+  }
+
+  /** The part of the window Neovim is in: its own pane, or else the side panel with its tab. */
+  const resize = (sessionID: string, by: number) => {
+    // One in a terminal outside OpenCode has no part of this window
+    if (!resizePane(sessionID, by) && attached.get(sessionID)?.terminal && Layout.RegionOpen()) Layout.ResizeSide(Layout.SideWidth() + by)
+  }
+
   /** Gives Neovim the keyboard; `key` is the Ctrl key pressed in OpenCode. */
   const enterNvim = (sessionID: string, key: Dir): boolean => {
     if (paneOpen.Get() && alive(panes.get(sessionID))) {
@@ -264,6 +281,8 @@ export default plugin.defineWindow((ctx) => {
       return
     }
 
+    if (name === "resize") return void resize(sessionID, data.wider === true ? RESIZE_STEP : -RESIZE_STEP)
+
     if (name === "navigate") {
       // Neovim's edge split hands the keyboard over. The terminal sits right of or
       // below the session, so h and k land in the composer.
@@ -272,8 +291,10 @@ export default plugin.defineWindow((ctx) => {
     }
   })
 
-  // Ctrl-l / Ctrl-j from the composer go to Neovim; anywhere else the key keeps its
-  // usual meaning (`run` returning false declines it).
+  // Ctrl-l / Ctrl-j from the composer go to Neovim; anywhere else the key keeps its usual
+  // meaning. Switched off there, since a terminal never gets a key that `run` declined.
+  const composing = ctx.CreateSignal()
+  Composer.FocusChanged.Connect(() => composing.Fire())
   for (const key of ["l", "j"] as const) {
     ctx.AddCommand({
       id: `enter-${key}`,
@@ -283,9 +304,13 @@ export default plugin.defineWindow((ctx) => {
       editable: true,
       hidden: true,
       requiresSession: true,
+      enabled: () => {
+        composing.Version()
+        return Composer.Focused()
+      },
       run() {
         const sessionID = routed()
-        if (!sessionID || !Composer.Focused() || !enterNvim(sessionID, key)) return false
+        if (!sessionID || !enterNvim(sessionID, key)) return false
       },
     })
   }
@@ -327,6 +352,7 @@ export default plugin.defineWindow((ctx) => {
       const pty = paneFor(sessionID)
       if (!pty) return null
       const width = Math.max(320, Math.min(paneWidth.Get(), (props.width ?? 1600) - 480))
+      drawnWidth = width
       const height = props.height
       const handle = ui.box(
         {
@@ -394,8 +420,11 @@ export default plugin.defineWindow((ctx) => {
     openTab: (sessionID: string) => openNeovimTab(sessionID),
     /** Moves the keyboard to the session's Neovim; false when none is known. */
     focus: (sessionID: string) => enterNvim(sessionID, "l"),
-    /** The terminal the session's Neovim runs in. */
-    terminal: (sessionID: string) => attached.get(sessionID)?.terminal ?? paneIds.Get()[sessionID],
+    /** Makes Neovim's own pane wider or narrower; false when it isn't open. */
+    resize: resizePane,
+    /** The terminal the session's Neovim runs in; null when it isn't known which. */
+    terminal: (sessionID: string) =>
+      attached.get(sessionID)?.terminal ?? paneIds.Get()[sessionID] ?? (attached.has(sessionID) ? null : undefined),
   })
 
   ctx.AddSlot({

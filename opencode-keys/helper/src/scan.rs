@@ -2,6 +2,7 @@
 
 use crate::geometry::Rect;
 use crate::protocol::Field;
+pub use crate::protocol::Pane;
 use axuielement::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue};
 use std::time::Duration;
 
@@ -57,20 +58,13 @@ impl Role {
     }
 }
 
-/// The window's columns, left to right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
-    Sidebar,
-    /// The conversation, and any page without columns.
-    Main,
-    Side,
-}
-
 /// What an element's identifier says about it.
 enum Mark {
     Pane(Pane),
     /// The panel showing a terminal, with the terminal's id.
     Terminal(String),
+    /// A web page in the app's browser.
+    Page,
     /// A button for a session, or for one of its parts.
     Session(String),
     None,
@@ -84,6 +78,7 @@ impl Mark {
         match id {
             "sidebar" => Self::Pane(Pane::Sidebar),
             "side-region" => Self::Pane(Pane::Side),
+            "browser-surface" => Self::Page,
             _ if id.contains("ses_") => Self::Session(id.to_owned()),
             _ => Self::None,
         }
@@ -117,9 +112,32 @@ pub struct Target {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Region {
+pub struct Column {
     pub area: Rect,
     pub pane: Pane,
+}
+
+/// A part that scrolls, such as the conversation, or a tool's output inside it.
+#[derive(Debug)]
+pub struct Region {
+    pub element: AXUIElement,
+    /// Empty while it is out of view.
+    pub area: Rect,
+    pub pane: Pane,
+    /// The one around it, by its place in `Scan::regions`.
+    outer: Option<usize>,
+}
+
+impl Region {
+    /// Whether it is worth choosing by itself.
+    pub fn is_tall(&self) -> bool {
+        self.area.h >= MIN_SCROLL
+    }
+}
+
+/// Whether `inner` is the region `outer`, or somewhere inside it.
+pub fn is_within(regions: &[Region], inner: Option<usize>, outer: usize) -> bool {
+    std::iter::successors(inner, |&at| regions.get(at)?.outer).any(|at| at == outer)
 }
 
 #[derive(Debug)]
@@ -129,8 +147,10 @@ pub struct Text {
     pub frame: Rect,
     /// The part of it in view.
     pub area: Option<Rect>,
-    /// The scrolling part it is in.
+    /// The largest scrolling part around it that is worth choosing.
     pub region: Option<Rect>,
+    /// The smallest one, by its place in `Scan::regions`.
+    pub within: Option<usize>,
     pub pane: Pane,
 }
 
@@ -140,9 +160,11 @@ pub struct Scan {
     pub targets: Vec<Target>,
     pub texts: Vec<Text>,
     pub regions: Vec<Region>,
-    pub panes: Vec<Region>,
+    pub panes: Vec<Column>,
     /// The terminal showing in the side panel.
     pub terminal: Option<String>,
+    /// Whether a web page shows there.
+    pub page: bool,
 }
 
 struct Node {
@@ -179,14 +201,17 @@ pub fn rect(from: axuielement::AXRect) -> Rect {
     Rect { x: from.origin.x, y: from.origin.y, w: from.size.width, h: from.size.height }
 }
 
-/// The text field the keyboard is in, if it is in one.
+/// What the keyboard is in, if that keeps its keys.
 pub fn focused_field(app: &AXUIElement) -> Option<Field> {
     let focused = app.element_attribute("AXFocusedUIElement").ok()??;
+    let id = focused.string_attribute("AXIdentifier").ok().flatten();
+    if matches!(id.as_deref().map(Mark::parse), Some(Mark::Page)) {
+        return Some(Field::Page);
+    }
     let role = focused.string_attribute("AXRole").ok()??;
     if Role::parse(&role) != Role::Field {
         return None;
     }
-    let id = focused.string_attribute("AXIdentifier").ok().flatten();
     Some(if id.as_deref() == Some("terminal-rows") {
         Field::Terminal { id: terminal_around(focused) }
     } else {
@@ -226,6 +251,7 @@ struct Place {
     pane: Pane,
     clip: Rect,
     region: Option<Rect>,
+    within: Option<usize>,
     depth: usize,
 }
 
@@ -245,20 +271,24 @@ impl Walk {
             Mark::Pane(pane) => {
                 inside.pane = pane;
                 let shown = area.filter(|area| area.w >= MIN_PANE);
-                self.scan.panes.extend(shown.map(|area| Region { area, pane }));
+                self.scan.panes.extend(shown.map(|area| Column { area, pane }));
             }
             Mark::Terminal(id) if place.pane == Pane::Side && area.is_some() => self.scan.terminal = Some(id),
             Mark::Session(id) => session = Some(id),
-            Mark::Terminal(_) | Mark::None => {}
+            Mark::Page if place.pane == Pane::Side && area.is_some() => self.scan.page = true,
+            Mark::Terminal(_) | Mark::Page | Mark::None => {}
         }
         match node.role {
             Role::Scroll => {
-                let Some(area) = area else { return };
-                inside.clip = area;
-                if area.h >= MIN_SCROLL {
-                    inside.region = Some(area);
-                    self.scan.regions.push(Region { area, pane: place.pane });
+                let area = area.unwrap_or_default();
+                if area.is_empty() && self.want != Want::AllText {
+                    return;
                 }
+                let region = Region { element, area, pane: place.pane, outer: place.within };
+                inside.clip = area;
+                inside.within = Some(self.scan.regions.len());
+                inside.region = place.region.or_else(|| region.is_tall().then_some(area));
+                self.scan.regions.push(region);
             }
             Role::Control | Role::Field => {
                 if self.want == Want::Clickable
@@ -285,6 +315,7 @@ impl Walk {
                         frame: node.frame,
                         area,
                         region: place.region,
+                        within: place.within,
                         pane: place.pane,
                     });
                 }
@@ -333,7 +364,7 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
             continue;
         };
         let mut walk = Walk { want, scan: Scan { window: node.frame, ..Scan::default() } };
-        let place = Place { pane: Pane::Main, clip: node.frame, region: None, depth: 0 };
+        let place = Place { pane: Pane::Main, clip: node.frame, region: None, within: None, depth: 0 };
         // The window's own children are the page and its traffic lights; only the page has more inside.
         for child in node.children {
             if matches!(Node::read(&child), Some(child) if child.role == Role::Other && !child.children.is_empty()) {
@@ -343,7 +374,7 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
         let found = match want {
             Want::Clickable => walk.scan.targets.len(),
             Want::Text | Want::AllText => walk.scan.texts.len(),
-            Want::Regions => walk.scan.regions.len(),
+            Want::Regions => walk.scan.regions.iter().filter(|region| region.is_tall()).count(),
         };
         if found > 0 {
             return Some(walk.scan);

@@ -12,11 +12,13 @@ type HelperEvent =
   | { ev: "idle" }
   | { ev: "read"; caret: Area | null; block: Area | null }
   | { ev: "list"; row: Area }
-  | { ev: "away"; field: { kind: "text" } | { kind: "terminal"; id: string | null } }
+  | { ev: "away"; field: { kind: "text" } | { kind: "page" } | { kind: "terminal"; id: string | null } }
   | { ev: "hints"; typed: string; hints: { label: string; x: number; y: number }[] }
   | { ev: "select"; lines: boolean; areas: Area[]; caret: Area | null }
   | { ev: "terminal"; id: string }
+  | { ev: "page" }
   | { ev: "edge"; toward: Toward }
+  | { ev: "resize"; pane: "sidebar" | "main" | "side"; wider: boolean }
   | { ev: "copy"; text: string }
   | { ev: "escape" }
   | { ev: "note"; message: string }
@@ -32,9 +34,22 @@ type Screen =
 
 /** Has the keyboard in normal mode. The app's Cmd shortcuts pass it, except while it takes every key. */
 const SINK = "ocx-keys"
+/** A web page in the side panel. The app keeps pages from plugins; the extension in `page/` has the keys there. */
+const PAGE = "browser-surface"
 const HELPER = 'exec "$HOME/.local/bin/oc-keys"'
 /** An Escape this soon after a picker closed was meant for the picker. */
 const PICKER_MS = 300
+/** Escape can arrive both as a key and from the helper; within this it is the same press. */
+const ESCAPE_MS = 250
+/** What one key press adds to a pane. */
+const RESIZE_STEP = 40
+
+/** The label while something else keeps its keys. */
+const AWAY: Record<"text" | "terminal" | "page", [name: string, fill: Color, hint: string]> = {
+  text: ["INSERT", "status-success", ""],
+  terminal: ["TERMINAL", "status-info", ""],
+  page: ["BROWSER", "status-info", ""],
+}
 
 const WHAT: Record<Pick, string> = {
   press: "Type the letters to click",
@@ -52,9 +67,10 @@ const HELP: [keys: string, what: string][] = [
   ["y", "Copy the marked paragraph or code block"],
   ["v  V", "Select text or whole lines, then y copies. o goes to the other end"],
   ["s", "Put the cursor anywhere by its letters"],
-  ["f", "Click anything by its letters"],
+  ["f", "Click anything by its letters. In a web page this needs our browser extension"],
   ["Y", "Copy any text by its letters"],
   ["S", "Choose which scrolling part to move in"],
+  ["<  >", "Make this pane narrower, wider. Also after Ctrl+W"],
   ["Enter  o", "In the sidebar: open the marked row"],
 ]
 
@@ -83,13 +99,15 @@ const KEYS: [key: string, id: string, title: string, bind?: string][] = [
   ["s", "jump", "Put the cursor by letters"],
   ["Y", "copy", "Copy a text by letters", "shift+y"],
   ["S", "region", "Choose the part to move in", "shift+s"],
+  ["<", "narrower", "Make this pane narrower", "shift+,"],
+  [">", "wider", "Make this pane wider", "shift+."],
   ["i", "compose", "Write a message"],
   ["a", "append", "Write a message"],
   ["?", "help", "Show all keys", "shift+/"],
 ]
 
 /** What Shift types on the keys above, for key events that only say the key. */
-const SHIFTED: Record<string, string> = { "4": "$", "[": "{", "]": "}", "/": "?" }
+const SHIFTED: Record<string, string> = { "4": "$", "[": "{", "]": "}", "/": "?", ",": "<", ".": ">" }
 
 const CHIP = Object.freeze({ px: 4, py: 1, radius: 4, fill: "status-warning", border: "border-strong" })
 const CHIP_TEXT = Object.freeze({ size: 11, weight: "semibold" as const, mono: true })
@@ -102,8 +120,10 @@ const CARD = Object.freeze({ pad: 16, radius: 12, gap: 8, fill: "bg-strong", bor
 interface Neovim {
   /** Moves the keyboard to its leftmost split; false when the session has no Neovim. */
   focus(sessionID: string): boolean
-  /** The terminal it runs in. */
-  terminal?(sessionID: string): string | undefined
+  /** The terminal it runs in; null when it isn't known which. */
+  terminal?(sessionID: string): string | null | undefined
+  /** Makes its own pane at the window's edge wider or narrower; false when it isn't open. */
+  resize?(sessionID: string, by: number): boolean
 }
 
 export default plugin.defineWindow((ctx) => {
@@ -122,6 +142,9 @@ export default plugin.defineWindow((ctx) => {
   let pick: Pick = "press"
   let width = 0
   let pickerClosed = 0
+  let escaped = 0
+  /** Ctrl+W was pressed; the next key is about the panes. */
+  let windows = false
   let helper: ProcessHandle | undefined
   /** It stopped by itself; only a key starts it again, so its note isn't shown over and over. */
   let broken = false
@@ -136,7 +159,7 @@ export default plugin.defineWindow((ctx) => {
       case "select":
         return [on.lines ? "V-LINE" : "VISUAL", "status-warning", on.lines ? "y copies the lines, Esc cancels" : "y copies, Esc cancels"]
       case "away":
-        return on.field.kind === "terminal" ? ["TERMINAL", "status-info", ""] : ["INSERT", "status-success", ""]
+        return AWAY[on.field.kind]
       case "list":
         return ["NORMAL", "accent", "Enter opens the session, Ctrl+L goes back"]
       default:
@@ -182,8 +205,17 @@ export default plugin.defineWindow((ctx) => {
       System.CopyText(event.text)
       return note(`Copied ${event.text.length.toLocaleString("en")} characters`)
     }
-    if (event.ev === "escape") return void leave()
+    if (event.ev === "escape") {
+      if (Composer.Focused()) leave()
+      else if (System.Now() - escaped > ESCAPE_MS) cancel()
+      return
+    }
     if (event.ev === "terminal") return enterTerminal(event.id)
+    if (event.ev === "page") {
+      show({ ev: "away", field: { kind: "page" } })
+      return void Layout.Focus(PAGE)
+    }
+    if (event.ev === "resize") return resize(event.pane, event.wider ? RESIZE_STEP : -RESIZE_STEP)
     // Neovim may run without showing, or in its own pane at the window's edge
     if (event.ev === "edge") {
       // First, so that taking the keyboard back can't take it from Neovim; the cursor is told again after this
@@ -203,10 +235,18 @@ export default plugin.defineWindow((ctx) => {
 
   const enterTerminal = (terminal: string) => {
     const id = Sessions.Routed()?.id
-    show({ ev: "idle" })
+    show(id ? { ev: "away", field: { kind: "terminal", id: terminal } } : { ev: "idle" })
     if (!id) return
     if (Neovim.Get()?.terminal?.(id) === terminal) enterNeovim()
     else Terminal.Select(id, terminal, true)
+  }
+
+  /** The conversation has what the panes beside it leave. The app has no way to size its sidebar from a plugin. */
+  const resize = (pane: "sidebar" | "main" | "side", by: number) => {
+    if (pane === "sidebar") return note("The sidebar can only be resized with the mouse")
+    const id = Sessions.Routed()?.id
+    if (Layout.RegionOpen()) Layout.ResizeSide(Layout.SideWidth() + (pane === "side" ? by : -by))
+    else if (id) Neovim.Get()?.resize?.(id, -by)
   }
 
   const start = (): ProcessHandle => {
@@ -261,14 +301,14 @@ export default plugin.defineWindow((ctx) => {
     send({ op: "pane", toward, width, session: Sessions.Routed()?.id })
   }
 
-  /** Whether Ctrl+H or Ctrl+L is ours where the sink doesn't have the keyboard. A text field keeps both keys, and so does Neovim. */
+  /** Whether Ctrl+H or Ctrl+L is ours. Other text fields keep both, and so does Neovim: it hands over at its own edge. */
   const crossing = (toward: Toward) => {
-    if (Composer.Focused()) return true
-    if (screen.ev !== "away") return !Layout.RegionFocused()
-    const { field } = screen
-    if (field.kind === "text" || field.id === null || toward === "right") return false
+    if (Composer.Focused() || screen.ev !== "away") return true
+    if (screen.field.kind === "page") return true
+    if (toward === "right" || screen.field.kind === "text" || screen.field.id === null) return false
     const id = Sessions.Routed()?.id
-    return !id || Neovim.Get()?.terminal?.(id) !== field.id
+    const nvim = id && Neovim.Get()?.terminal?.(id)
+    return nvim !== null && nvim !== screen.field.id
   }
 
   const LETTERS: Record<string, () => void> = {
@@ -282,6 +322,16 @@ export default plugin.defineWindow((ctx) => {
   }
 
   const press = (key: string) => {
+    if (windows) {
+      // Vim's window keys
+      windows = false
+      if (key === "h" || key === "l") return cross(key === "h" ? "left" : "right")
+      if (key !== "<" && key !== ">") return
+    }
+    if (key === "Escape") {
+      if (System.Now() - escaped < ESCAPE_MS) return
+      escaped = System.Now()
+    }
     if (screen.ev === "help") {
       show({ ev: "idle" })
       return follow(false)
@@ -292,7 +342,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   // Commands work wherever no text field has the keyboard, and Settings > Shortcuts can change them.
-  const bind = (id: string, title: string, key: string, run: () => void | false) =>
+  const bind = (id: string, title: string, key: string, run: () => void | false, enabled?: () => boolean) =>
     ctx.AddCommand({
       id,
       title: `Keys: ${title}`,
@@ -301,6 +351,7 @@ export default plugin.defineWindow((ctx) => {
       hidden: true,
       // Bare keys still go to a focused text field; without this the app types them into the message box
       editable: true,
+      enabled,
       run,
     })
 
@@ -309,18 +360,62 @@ export default plugin.defineWindow((ctx) => {
       Layout.Focus(SINK)
       press(key)
     })
-  bind("pane-left", "Move left: side panel, conversation, sidebar", "ctrl+h", () => (crossing("left") ? cross("left") : false))
-  bind("pane-right", "Move right: sidebar, conversation, side panel", "ctrl+l", () => (crossing("right") ? cross("right") : false))
+  for (const [toward, id, title, chord] of [
+    ["left", "pane-left", "Move left: side panel, conversation, sidebar", "ctrl+h"],
+    ["right", "pane-right", "Move right: sidebar, conversation, side panel", "ctrl+l"],
+  ] as const) {
+    // Switched off where it isn't ours: a terminal never gets a key that a command declined
+    bind(id, title, chord, () => cross(toward), () => (changed.Version(), crossing(toward)))
+  }
+
+  /** Ends a selection, the letters or the key list. */
+  const cancel = () => {
+    if (!catching(screen)) return false
+    Layout.Focus(SINK)
+    press("Escape")
+  }
+
+  // The sink hears Escape itself, but a mouse click takes the keyboard from it
+  ctx.AddCommand({
+    id: "cancel",
+    title: "Keys: Cancel the selection",
+    section: "navigation",
+    bind: "escape",
+    editable: true,
+    hidden: true,
+    enabled: () => {
+      changed.Version()
+      return catching(screen)
+    },
+    run: cancel,
+  })
+
+  // Not in text fields, where it deletes a word, nor in a terminal
+  ctx.AddCommand({
+    id: "windows",
+    title: "Keys: Move between panes or resize them (then h, l, < or >)",
+    section: "navigation",
+    bind: "ctrl+w",
+    hidden: true,
+    enabled: () => {
+      changed.Version()
+      return screen.ev !== "insert" && screen.ev !== "away"
+    },
+    run: () => {
+      Layout.Focus(SINK)
+      windows = true
+    },
+  })
 
   // Vim's other Escape
   ctx.AddCommand({
     id: "leave",
-    title: "Keys: Leave the message box",
+    title: "Keys: Leave the message box, or cancel the selection",
     section: "navigation",
     bind: "ctrl+[",
     editable: true,
     hidden: true,
-    run: () => leave(),
+    run: () => (Composer.Focused() ? leave() : cancel()),
   })
 
   Composer.PickerChanged.Connect((open) => {
@@ -331,6 +426,7 @@ export default plugin.defineWindow((ctx) => {
     // A new helper is told the mode as it starts, and a move between columns tells it itself
     if (helper?.Running()) void ((!on && screen.ev === "wait") || follow(on))
     else if (!broken) start()
+    windows = false
     if (on) show({ ev: "insert" })
     else if (screen.ev === "insert") show({ ev: "idle" })
   })
@@ -356,11 +452,10 @@ export default plugin.defineWindow((ctx) => {
     ...caret(on.caret),
   ]
 
-  /** The cursor, and a line beside the text `y` copies. */
+  /** The cursor, and a line beside the text `y` copies. No fill: that would look selected. */
   const reading = ({ block, caret: at }: Extract<Screen, { ev: "read" }>) => [
     ...(block
       ? [
-          ui.box({ key: "block", pin: { left: block[0] - 6, top: block[1] }, w: block[2] + 12, h: block[3], radius: 4, fill: "accent", opacity: 0.08 }),
           ui.box({ key: "rule", pin: { left: block[0] - 8, top: block[1] }, w: 2, h: block[3], radius: 1, fill: "accent" }),
         ]
       : []),
@@ -417,7 +512,9 @@ export default plugin.defineWindow((ctx) => {
           captureKeys: catching(now),
           onKeyDown: view.Handler((event) => {
             const { key, shift, ctrl, meta, alt } = event as unknown as SurfaceKeyEvent
+            if (ctrl && key === "[") return void cancel()
             if (ctrl && (key === "h" || key === "l")) return void cross(key === "h" ? "left" : "right")
+            if (ctrl && key === "w") return void (windows = true)
             if (ctrl && (key === "d" || key === "u")) return press(key)
             if (!ctrl && !meta && !alt) press(shift && key.length === 1 ? (SHIFTED[key] ?? key.toUpperCase()) : key)
           }),

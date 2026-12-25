@@ -8,7 +8,7 @@
     ".": "./src/index.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
-  "files": ["src", "gui"],
+  "files": ["src", "gui", "page"],
   "scripts": {
     "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit",
     "build:helper": "cd helper && cargo build --release"

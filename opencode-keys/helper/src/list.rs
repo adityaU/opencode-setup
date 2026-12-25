@@ -125,7 +125,7 @@ impl List {
             "k" | "u" | "ArrowUp" if was - row.area.h >= clip.y && row.area.y - clip.y < NEAR => -row.area.h * 3.0,
             _ => return,
         };
-        wheel.turn(clip, Way::More(far));
+        wheel.turn(clip, Vec::new(), Way::More(far));
     }
 }
 

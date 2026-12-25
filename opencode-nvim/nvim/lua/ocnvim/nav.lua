@@ -23,6 +23,22 @@ function M.move(dir)
   end
 end
 
+---Ctrl-w < and > across Neovim splits and OpenCode's panes: with nothing beside this split, the pane
+---Neovim is in changes instead, by one step per count.
+---@param key "<"|">"
+function M.resize(key)
+  local count = vim.v.count1
+  local alone = vim.fn.winnr("h") == vim.fn.winnr() and vim.fn.winnr("l") == vim.fn.winnr()
+  local oc = require("ocnvim")
+  if not alone or not oc.state.session then
+    vim.cmd(count .. "wincmd " .. key)
+    return
+  end
+  for _ = 1, count do
+    oc.request({ op = "resize", wider = key == ">" })
+  end
+end
+
 ---OpenCode moved the keyboard in after the user pressed `key` there: land on the split
 ---nearest to where they came from (pressing `l` in OpenCode enters at the leftmost split).
 ---@param key "h"|"j"|"k"|"l"

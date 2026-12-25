@@ -52,7 +52,8 @@ enum Keyboard {
     Here,
     /// In a text field, which keeps its keys.
     Text,
-    Terminal,
+    /// In a terminal or a web page, in the side panel.
+    Side,
 }
 
 pub struct Session<E: FnMut(&Event)> {
@@ -64,8 +65,10 @@ pub struct Session<E: FnMut(&Event)> {
     shown: Option<Event>,
     width: f64,
     mode: Mode,
-    /// A point in the part picked for scrolling.
-    picked: Option<(f64, f64)>,
+    /// The column the keys are in.
+    pane: Pane,
+    /// The part picked for scrolling.
+    picked: Option<Rect>,
     /// The session that is open, where the cursor starts in the sidebar.
     open: Option<String>,
     /// Where the keyboard is, and when that was last asked.
@@ -87,6 +90,7 @@ impl<E: FnMut(&Event)> Session<E> {
             shown: None,
             width: 0.0,
             mode: Mode::Off,
+            pane: Pane::Main,
             picked: None,
             open: None,
             keyboard: Keyboard::Here,
@@ -144,6 +148,8 @@ impl<E: FnMut(&Event)> Session<E> {
     /// Only once per change, so a resting cursor sends nothing.
     fn show(&mut self, event: Event) {
         if self.shown.as_ref() != Some(&event) {
+            // These end with Escape wherever a click has left the keyboard, which plugins aren't told of.
+            self.escape.set(matches!(event, Event::Select { .. } | Event::Hints { .. }));
             (self.emit)(&event);
             self.shown = Some(event);
         }
@@ -157,6 +163,7 @@ impl<E: FnMut(&Event)> Session<E> {
     fn enter(&mut self, pane: Pane) {
         scan::wake(&self.app);
         self.asked = None;
+        self.pane = pane;
         self.mode = if pane == Pane::Sidebar { Mode::List(None) } else { Mode::Read(None) };
         if self.elsewhere() {
             return;
@@ -167,6 +174,7 @@ impl<E: FnMut(&Event)> Session<E> {
 
     fn seek(&mut self, pane: Pane) {
         self.retry = Instant::now() + Duration::from_secs(1);
+        self.pane = pane;
         self.mode = if pane == Pane::Sidebar {
             Mode::List(List::read(&self.app, self.width, &Place::Session(self.open.as_deref())))
         } else {
@@ -174,7 +182,7 @@ impl<E: FnMut(&Event)> Session<E> {
         };
     }
 
-    /// Whether another text field has the keyboard, telling the plugin when it does.
+    /// Whether something else that keeps its keys has the keyboard, telling the plugin when it does.
     fn elsewhere(&mut self) -> bool {
         if self.asked.is_none_or(|asked| asked.elapsed() >= ELSEWHERE) {
             self.asked = Some(Instant::now());
@@ -182,7 +190,7 @@ impl<E: FnMut(&Event)> Session<E> {
             self.keyboard = match field {
                 None => Keyboard::Here,
                 Some(Field::Text) => Keyboard::Text,
-                Some(Field::Terminal { .. }) => Keyboard::Terminal,
+                Some(Field::Terminal { .. } | Field::Page) => Keyboard::Side,
             };
             if let Some(field) = field {
                 self.show(Event::Away { field });
@@ -225,6 +233,12 @@ impl<E: FnMut(&Event)> Session<E> {
                     let pane = on.pane;
                     self.seek(pane);
                 }
+                Look::Still if on.is_reshaped() && on.rested() > Duration::from_millis(200) => {
+                    if !reread(&self.app, self.width, on) {
+                        let pane = on.pane;
+                        self.seek(pane);
+                    }
+                }
                 Look::Still if on.travelling() && on.rested() > Duration::from_millis(90) => {
                     if reread(&self.app, self.width, on) {
                         on.arrive(wheel);
@@ -244,7 +258,13 @@ impl<E: FnMut(&Event)> Session<E> {
                     }
                 }
             }
-            Mode::Read(None) if self.retry <= Instant::now() => self.seek(Pane::Main),
+            Mode::Read(None) if self.retry <= Instant::now() => {
+                self.seek(self.pane);
+                // Nothing to read there, or no longer such a column
+                if matches!(self.mode, Mode::Read(None)) {
+                    self.pane = Pane::Main;
+                }
+            }
             // The sidebar is gone
             Mode::List(None) => self.seek(Pane::Main),
             Mode::Read(None) => {}
@@ -253,12 +273,15 @@ impl<E: FnMut(&Event)> Session<E> {
     }
 
     fn key(&mut self, key: &str) {
+        if matches!(key, "<" | ">") {
+            return self.resize(key == ">");
+        }
         let front = self.in_front();
         // The wheel turns whatever window is under the pointer, so it must be this app's.
         let wheel = front.then_some(&self.wheel);
         match &mut self.mode {
             Mode::Off | Mode::List(None) => return,
-            Mode::Read(None) => self.seek(Pane::Main),
+            Mode::Read(None) => self.seek(self.pane),
             Mode::Read(Some(on)) => {
                 if on.look() == Look::Lost {
                     let pane = on.pane;
@@ -284,6 +307,7 @@ impl<E: FnMut(&Event)> Session<E> {
                 let clicked = on.press(key, wheel).map(Click::run);
                 if let Some(done) = clicked {
                     self.mode = Mode::Read(None);
+                    self.pane = Pane::Main;
                     self.settle();
                     if done.is_err() {
                         self.note("Couldn't open that");
@@ -295,6 +319,19 @@ impl<E: FnMut(&Event)> Session<E> {
         self.refresh();
     }
 
+    fn resize(&mut self, wider: bool) {
+        let pane = match &mut self.mode {
+            Mode::Off | Mode::Hints { .. } => return,
+            Mode::List(_) => Pane::Sidebar,
+            Mode::Read(None) => self.pane,
+            Mode::Read(Some(on)) => {
+                on.reshape();
+                on.pane
+            }
+        };
+        (self.emit)(&Event::Resize { pane, wider });
+    }
+
     /// Gives a click time to change the page before the cursor looks for its place.
     fn settle(&mut self) {
         self.asked = None;
@@ -304,10 +341,11 @@ impl<E: FnMut(&Event)> Session<E> {
 
     fn cross(&mut self, toward: Toward) {
         let here = match &self.mode {
-            _ if self.keyboard == Keyboard::Terminal => Pane::Side,
+            _ if self.keyboard == Keyboard::Side => Pane::Side,
             Mode::Read(Some(on)) => on.pane,
             Mode::List(_) => Pane::Sidebar,
-            Mode::Off | Mode::Read(None) | Mode::Hints { .. } => Pane::Main,
+            Mode::Read(None) => self.pane,
+            Mode::Off | Mode::Hints { .. } => Pane::Main,
         };
         self.escape.set(false);
         scan::wake(&self.app);
@@ -320,9 +358,12 @@ impl<E: FnMut(&Event)> Session<E> {
             (Pane::Side, Toward::Right) | (Pane::Sidebar, Toward::Left) => None,
         };
         match next {
-            Some(Pane::Side) if let Some(id) = found.and_then(|found| found.terminal) => {
-                (self.emit)(&Event::Terminal { id });
+            Some(Pane::Side) if let Some(inside) = found.and_then(inside) => {
+                (self.emit)(&inside);
+                self.pane = Pane::Side;
                 self.mode = Mode::Read(None);
+                // The plugin shows where the keyboard is before it is seen here.
+                self.shown = None;
                 self.settle();
             }
             Some(pane) => {
@@ -422,13 +463,13 @@ impl<E: FnMut(&Event)> Session<E> {
                 self.uncover();
             }
             Goal::Region(region) => {
-                self.picked = Some(region.area.center());
+                self.picked = Some(region.area);
                 self.enter(region.pane);
             }
             Goal::Cursor(text) => {
                 let reading = Reading::read(&self.app, self.width, text.pane, None, &Start::Text(&text));
                 if reading.is_some() {
-                    self.picked = text.region.map(Rect::center);
+                    self.picked = text.region;
                     self.mode = Mode::Read(reading.map(Box::new));
                 } else {
                     self.note("That text just changed. Try again.");
@@ -449,6 +490,11 @@ fn reread(app: &AXUIElement, width: f64, on: &mut Box<Reading>) -> bool {
     true
 }
 
+/// What in the side panel takes the keyboard itself.
+fn inside(found: Scan) -> Option<Event> {
+    found.terminal.map(|id| Event::Terminal { id }).or_else(|| found.page.then_some(Event::Page))
+}
+
 /// Whether the keyboard is with this app.
 pub fn in_front(app: &AXUIElement) -> bool {
     matches!(app.bool_attribute("AXFrontmost"), Ok(Some(true)))
@@ -460,6 +506,6 @@ fn goals(found: Scan, pick: Pick) -> Vec<(Rect, Goal)> {
         Pick::Press => found.targets.into_iter().map(|target| (target.area, Goal::Click(target.click))).collect(),
         Pick::Copy => texts.map(|(at, text)| (at, Goal::Copy(text.value))).collect(),
         Pick::Cursor => texts.map(|(at, text)| (at, Goal::Cursor(text))).collect(),
-        Pick::Region => found.regions.into_iter().map(|region| (region.area, Goal::Region(region))).collect(),
+        Pick::Region => found.regions.into_iter().filter(Region::is_tall).map(|region| (region.area, Goal::Region(region))).collect(),
     }
 }

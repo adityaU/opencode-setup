@@ -30,9 +30,29 @@ impl Way {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
+struct Over {
+    area: Rect,
+    /// Parts in it that scroll by themselves. They move as it does, so only their sides count.
+    inner: Vec<Rect>,
+}
+
+impl Over {
+    /// Where to turn: under the pointer if that scrolls the right part.
+    fn point(&self, pointer: (f64, f64)) -> (f64, f64) {
+        const EDGE: f64 = 6.0;
+        let taken = |x: f64| self.inner.iter().any(|inner| x >= inner.x && x < inner.right());
+        if self.area.contains(pointer) && !taken(pointer.0) {
+            return pointer;
+        }
+        let (x, y) = self.area.center();
+        (if taken(x) { self.area.x + EDGE } else { x }, y)
+    }
+}
+
+#[derive(Debug)]
 struct Turn {
-    over: Rect,
+    over: Over,
     way: Way,
 }
 
@@ -45,9 +65,10 @@ impl Wheel {
         Self(turns)
     }
 
-    pub fn turn(&self, over: Rect, way: Way) {
+    /// Scrolls `area`, and none of the parts `inner` in it.
+    pub fn turn(&self, area: Rect, inner: Vec<Rect>, way: Way) {
         // Fails only once the thread is gone, as the helper stops.
-        let _ = self.0.send(Turn { over, way });
+        let _ = self.0.send(Turn { over: Over { area, inner }, way });
     }
 }
 
@@ -57,7 +78,7 @@ fn glide(inbox: &Receiver<Turn>) {
         while left.abs() >= 1.0 {
             let step = if left.abs() < 4.0 { left } else { left * EASE };
             let step = step.signum() * step.abs().max(1.0).round();
-            post(over, step);
+            post(&over, step);
             left -= step;
             match inbox.recv_timeout(FRAME) {
                 Ok(turn) => {
@@ -72,7 +93,7 @@ fn glide(inbox: &Receiver<Turn>) {
 }
 
 #[allow(clippy::cast_possible_truncation)] // A float cast saturates, and steps are screens at most.
-fn post(over: Rect, step: f64) {
+fn post(over: &Over, step: f64) {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
         return;
     };
@@ -81,9 +102,26 @@ fn post(over: Rect, step: f64) {
     };
     // The wheel turns whatever is under the pointer, so the pointer moves there unless it already is.
     let pointer = event.location();
-    if !over.contains((pointer.x, pointer.y)) {
-        let (x, y) = over.center();
-        event.set_location(CGPoint::new(x, y));
+    let to = over.point((pointer.x, pointer.y));
+    if to != (pointer.x, pointer.y) {
+        event.set_location(CGPoint::new(to.0, to.1));
     }
     event.post(CGEventTapLocation::HID);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Over;
+    use crate::geometry::Rect;
+
+    #[test]
+    fn keeps_off_inner_parts() {
+        let area = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+        let plain = Over { area, inner: Vec::new() };
+        assert_eq!(plain.point((20.0, 30.0)), (20.0, 30.0));
+        assert_eq!(plain.point((200.0, 30.0)), (50.0, 50.0));
+        let holding = Over { area, inner: vec![Rect { x: 10.0, y: 40.0, w: 80.0, h: 20.0 }] };
+        assert_eq!(holding.point((20.0, 30.0)), (6.0, 50.0));
+        assert_eq!(holding.point((95.0, 30.0)), (95.0, 30.0));
+    }
 }

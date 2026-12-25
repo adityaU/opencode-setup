@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "OpenCode page keys",
+  "version": "0.1.0",
+  "description": "f shows letters on links and buttons; j k d u gg G scroll. Runs in the page only: it stores and sends nothing.",
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["keys.js"], "run_at": "document_start", "all_frames": true, "match_about_blank": true }]
+}

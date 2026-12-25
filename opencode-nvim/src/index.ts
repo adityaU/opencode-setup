@@ -59,8 +59,11 @@ export default Plugin.define({
         // Bridges re-attach every 20 s; only a new one counts as the latest touched.
         const known = instances.get(key(sessionID, instance))
         if (known) {
-          known.terminal = terminal
+          const learned = terminal !== undefined && terminal !== known.terminal
+          known.terminal = terminal ?? known.terminal
           known.heard = Date.now()
+          // `focus` can come first, and Neovim can start before its terminal is listed
+          if (learned) await registration.events.emit("location", { sessionID, instance, terminal, attached: true })
           return {}
         }
         instances.set(key(sessionID, instance), { sessionID, instance, cwd: asString(input.cwd), terminal, seen: Date.now(), heard: Date.now() })
@@ -117,6 +120,13 @@ export default Plugin.define({
         const dir = asString(input.dir)
         if (!sessionID || !dir) return {}
         await registration.events.emit("navigate", { sessionID, instance: asString(input.instance) ?? "", dir: dir as "h" })
+        return {}
+      },
+      resize: async (raw) => {
+        const input = asRecord(raw)
+        const sessionID = asString(input.sessionID)
+        if (!sessionID) return {}
+        await registration.events.emit("resize", { sessionID, instance: asString(input.instance) ?? "", wider: input.wider === true })
         return {}
       },
       enter: async (raw) => {
