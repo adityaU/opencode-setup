@@ -169,7 +169,7 @@ export default plugin.defineWindow((ctx) => {
         if (!problem && !loading) void load()
         return ui.col({ w: "full", gap: 10, align: "start" }, [
           ui.text(problem ? `Couldn't load these settings: ${problem}` : "Loading…", { size: 13, color: "text-weak", wrap: true }),
-          problem ? ui.button({ label: "Try again", onPress: view.Handler(() => { problem = ""; void load() }) }) : null,
+          problem ? ui.button({ text: "Try again", onPress: view.Handler(() => { problem = ""; void load() }) }) : null,
         ])
       }
       const narrow = Layout.Narrow()

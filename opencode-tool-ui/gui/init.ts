@@ -9,6 +9,7 @@ import { parseToolCardsNdjson } from "./ndjson"
 import { renderSheetHeader, renderToolDetails, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
 import { createSheetDrag, renderSheet } from "./sheet"
 import { installFeatures } from "./features"
+import { hasExtension, sameExtensions, VIEWER_EXTENSIONS } from "./extensions"
 import { installSettings } from "./settings"
 import { createFilePreviews, webProxy } from "./previews"
 import { HTML_TOOLS, installHtmlViews, isHtml } from "./html"
@@ -30,17 +31,6 @@ function normalizeOpenTarget(raw: unknown): OpenTarget {
   return raw === "neovim" ? "neovim" : "panel"
 }
 
-// Files that need a viewer rather than a text editor: they always open in the side panel's file viewer.
-const PREVIEW_EXTENSIONS = new Set(
-  (
-    "pdf png jpg jpeg gif webp bmp tif tiff heic heif avif ico icns svg psd ai sketch fig " +
-    "mp4 mov m4v webm mkv avi mp3 wav flac m4a aac ogg opus " +
-    "stl obj 3mf step stp iges igs glb gltf fbx ply usdz 3ds blend dae f3d scad " +
-    "doc docx xls xlsx ppt pptx key pages numbers odt ods odp rtf epub " +
-    "zip tar gz tgz bz2 xz 7z rar dmg pkg iso ttf otf woff woff2 sqlite db"
-  ).split(" "),
-)
-
 // Images the card used to load itself; the proxy now draws them, as it does in the file panel.
 const PROXY_IMAGE_EXTENSIONS = new Set("png jpg jpeg gif webp bmp ico avif svg".split(" "))
 
@@ -50,11 +40,7 @@ function extOf(path: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : ""
 }
 
-function isPreviewFile(path: string): boolean {
-  const name = path.slice(path.lastIndexOf("/") + 1)
-  const dot = name.lastIndexOf(".")
-  return dot > 0 && PREVIEW_EXTENSIONS.has(name.slice(dot + 1).toLowerCase())
-}
+const isPreviewFile = (path: string): boolean => hasExtension(path, VIEWER_EXTENSIONS)
 
 function normalizeGroupMode(raw: unknown): GroupMode {
   return raw === "context" || raw === "none" ? raw : "all"
@@ -92,6 +78,12 @@ export default plugin.defineWindow((ctx) => {
   // on turns that already render ```tool-cards in-place.
   const inlineModePref = Store.Value<InlineMode>("inlineFallbackMode", "auto")
   const openTargetPref = Store.Value<OpenTarget>("openTarget", "panel")
+  // Null while it is the default, so that later additions to that reach it too
+  const panelExtensionsPref = Store.Value<string[] | null>("panelExtensions", null)
+  const panelExtensions = (): readonly string[] => {
+    const saved = panelExtensionsPref.Get()
+    return Array.isArray(saved) ? saved.filter((ext) => typeof ext === "string") : VIEWER_EXTENSIONS
+  }
   const groupModePref = Store.Value<GroupMode>("groupMode", "all")
   const showThoughtsPref = Store.Value<boolean>("showThoughts", true)
   const autoExpandShellPref = Store.Value<boolean>("autoExpandShell", false)
@@ -231,7 +223,7 @@ export default plugin.defineWindow((ctx) => {
     return `${directory.replace(/\/+$/, "")}/${clean}`
   }
 
-  /** Opens a tool card's file link where the "Open file links in" setting says. */
+  /** Opens a tool card's file link where the "Open files in" setting says. */
   // The Neovim plugin's window contract (plugins can't run each other's commands).
   interface NeovimContract {
     openTab(sessionId: string): unknown
@@ -256,7 +248,7 @@ export default plugin.defineWindow((ctx) => {
     const sid = activeSessionId(sessionId)
     const dir = directory || sessionDirectory(sid)
     const abs = absolutePath(path, dir)
-    if (isPreviewFile(abs) || !sid) return openInSidePanel(path, sessionId, directory, line)
+    if (!sid || hasExtension(abs, panelExtensions())) return openInSidePanel(path, sessionId, directory, line)
     void openInNeovim(sid, abs, dir, line, path).catch((err) => {
       diag(`openInNeovim threw: ${String(err)}`)
       Toast.Show({ title: "Couldn't open in Neovim", description: String(err), variant: "error", duration: 4 })
@@ -405,7 +397,7 @@ export default plugin.defineWindow((ctx) => {
 
     Toast.Show({
       title: "Can't show this file in the side panel",
-      description: `${clean} is outside the session's folder. Set "Open file links in" to Neovim to open it there.`,
+      description: `${clean} is outside the session's folder. Set "Open files in" to Neovim to open it there.`,
       duration: 4,
     })
   }
@@ -606,6 +598,10 @@ export default plugin.defineWindow((ctx) => {
   installSettings(ctx, {
     inlineMode: { get: () => normalizeInlineMode(inlineModePref.Get()), set: (v) => inlineModePref.Set(normalizeInlineMode(v)) },
     openTarget: { get: () => normalizeOpenTarget(openTargetPref.Get()), set: (v) => openTargetPref.Set(normalizeOpenTarget(v)) },
+    panelExtensions: {
+      get: panelExtensions,
+      set: (v) => panelExtensionsPref.Set(sameExtensions(v, VIEWER_EXTENSIONS) ? null : [...v]),
+    },
     groupMode: { get: () => normalizeGroupMode(groupModePref.Get()), set: (v) => groupModePref.Set(normalizeGroupMode(v)) },
     showThoughts: showThoughtsPref,
     expandShell: autoExpandShellPref,

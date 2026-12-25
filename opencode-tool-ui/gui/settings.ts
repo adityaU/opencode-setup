@@ -3,6 +3,7 @@
 
 import ui from "@opencode/ui"
 import type { ToolRecord } from "./classify"
+import { parseExtensions, sameExtensions, VIEWER_EXTENSIONS } from "./extensions"
 import { renderUnifiedCard, type RenderHost } from "./render"
 import { groupToolAndReasoningParts, type GroupMode, type MessagePartRef } from "./store"
 import type { ReasoningRecord } from "./classify"
@@ -15,6 +16,7 @@ interface Choice {
 export interface SettingsDeps {
   readonly inlineMode: Choice
   readonly openTarget: Choice
+  readonly panelExtensions: { get(): readonly string[]; set(value: readonly string[]): void }
   readonly groupMode: { get(): GroupMode; set(value: string): void }
   readonly showThoughts: StoreValue<boolean>
   readonly expandShell: StoreValue<boolean>
@@ -47,6 +49,11 @@ interface Row extends OfferedRow {
 }
 
 const PAGE = "look"
+const EXTENSIONS = {
+  id: "panel-extensions",
+  title: "Always open in the side panel",
+  description: "File types that don't go to Neovim, by extension, with spaces between them. Saved as you type.",
+}
 
 // ── The sample ──
 const at = 1_700_000_000_000
@@ -87,11 +94,11 @@ export function installSettings(ctx: WindowContext, deps: SettingsDeps): void {
     flag("show-thoughts", "Show thoughts", "The model's reasoning, as rows you can open.", deps.showThoughts),
     flag("expand-shell", "Open command output", "Finished commands show their output without a tap. Running and failed ones always do.", deps.expandShell),
     flag("expand-edit", "Open file changes", "Edits show their changed lines without a tap.", deps.expandEdit),
-    choice("open-target", "Open files in", "Neovim is the session's own, started if needed. Images, PDFs, 3D models and media always open in the side panel.", deps.openTarget, [
-      { id: "panel", label: "Side panel" }, { id: "neovim", label: "Neovim" },
-    ]),
     choice("show-inline", "Cards under replies", "For providers that don't place their steps inside the reply. Automatic adds them only where they're missing.", deps.inlineMode, [
       { id: "auto", label: "Automatic" }, { id: "always", label: "Always" }, { id: "off", label: "Never" },
+    ]),
+    choice("open-target", "Open files in", "Neovim is the session's own, started if needed. You can choose file types that still open in the side panel.", deps.openTarget, [
+      { id: "panel", label: "Side panel" }, { id: "neovim", label: "Neovim" },
     ]),
   ]
   const turns = (): Row[] => [
@@ -131,18 +138,48 @@ export function installSettings(ctx: WindowContext, deps: SettingsDeps): void {
     ])
   }
 
+  // Typing keeps its own text; only what it means is saved
+  const extensions = ctx.CreateEditor(deps.panelExtensions.get().join(" "))
+  const saveExtensions = (list: readonly string[]): void => {
+    deps.panelExtensions.set(list)
+    deps.onChange()
+  }
+  extensions.Changed.Connect((text) => saveExtensions(parseExtensions(text)))
+  const extensionList = (view: View): UiNode =>
+    ui.col({ key: EXTENSIONS.id, w: "full", gap: 8 }, [
+      ui.row({ w: "full", gap: 12, align: "center" }, [
+        ui.col({ grow: 1, shrink: true, minW: 0, gap: 2 }, [
+          ui.text(EXTENSIONS.title, { size: 13, weight: "medium", color: "text-strong" }),
+          ui.text(EXTENSIONS.description, { size: 12, color: "text-weak", wrap: true }),
+        ]),
+        ui.button({
+          text: "Restore defaults",
+          disabled: sameExtensions(deps.panelExtensions.get(), VIEWER_EXTENSIONS),
+          onPress: view.Handler(() => {
+            extensions.SetText(VIEWER_EXTENSIONS.join(" "))
+            saveExtensions(VIEWER_EXTENSIONS)
+          }),
+        }),
+      ]),
+      ui.field({ editor: extensions, multiline: true, mono: true, w: "full", label: EXTENSIONS.title, placeholder: "None: every file opens in Neovim" }),
+    ])
+
   const all = (): Row[] => [...cards(), ...turns(), ...phone()]
   ctx.AddSettingsPage({
     id: PAGE,
     title: "Tools and replies",
     description: "How tool steps, turns and widgets look and behave.",
     icon: "sliders",
-    entries: all().map((row) => ({ id: row.id, title: row.title, description: row.description, keywords: "tool output inline ui phone" })),
+    entries: [
+      ...all().map(({ id, title, description }) => ({ id, title, description, keywords: "tool output inline ui phone" })),
+      { ...EXTENSIONS, keywords: "neovim nvim file type exempt exception" },
+    ],
     render(view) {
       deps.changed.Version()
       return ui.col({ w: "full", gap: 28, pb: 24 }, [
         preview(view),
         list(view, "Tool steps", cards()),
+        deps.openTarget.get() === "neovim" ? extensionList(view) : null,
         list(view, "Turns", turns()),
         list(view, "Phone", phone()),
       ])
@@ -156,6 +193,6 @@ export function installSettings(ctx: WindowContext, deps: SettingsDeps): void {
     id: "open-page",
     title: "Tools and replies",
     description: "These settings have their own page, with a preview.",
-    render: (view) => ui.button({ label: "Open", onPress: view.Handler(() => Layout.OpenSettings(PAGE)) }),
+    render: (view) => ui.button({ text: "Open", onPress: view.Handler(() => Layout.OpenSettings(PAGE)) }),
   })
 }
