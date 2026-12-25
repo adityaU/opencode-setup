@@ -1,9 +1,10 @@
-//! `oc-html`: an MCP server whose one tool draws the model's HTML in `OpenCode`'s chat.
+//! `oc-html`: an MCP server that draws the model's HTML in `OpenCode`'s chat, and keeps its templates.
 //!
 //! `--allow https://*.example.com` lets it load pictures and libraries from more addresses.
 
 mod protocol;
 mod server;
+mod shape;
 mod templates;
 mod theme;
 

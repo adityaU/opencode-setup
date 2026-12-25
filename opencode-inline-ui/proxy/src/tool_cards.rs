@@ -243,14 +243,18 @@ fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// The `html` server's tool. Desktop draws the model's HTML right in the chat when it gets the call
+/// The `html` server's tools that draw. Desktop draws the model's HTML right in the chat when it gets the call
 /// itself; Web can't, so there Tool UI marks the place for `web/html-frames.js`.
-const HTML_TOOL: &str = "html_show";
+const HTML_TOOLS: [&str; 2] = ["html_show", "html_update"];
 
 /// Whether the client draws this call itself, so it stays out of the cards.
 fn stays_native(part: &Map<String, Value>, client: Client) -> bool {
     is_interactive_live_question(part)
-        || (client == Client::Desktop && part.get("name").or_else(|| part.get("tool")).and_then(Value::as_str) == Some(HTML_TOOL))
+        || (client == Client::Desktop && part
+                .get("name")
+                .or_else(|| part.get("tool"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| HTML_TOOLS.contains(&name)))
 }
 
 fn is_interactive_live_question(part: &Map<String, Value>) -> bool {
@@ -1488,7 +1492,7 @@ impl SseCardRewriter {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_owned();
-            if (self.client == Client::Desktop && name == HTML_TOOL)
+            if (self.client == Client::Desktop && HTML_TOOLS.contains(&name.as_str()))
                 || matches!(name.to_ascii_lowercase().as_str(), "question" | "ask_question" | "askuserquestion")
             {
                 self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
@@ -1832,9 +1836,13 @@ mod tests {
             json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m","id":"c2","input":{"html":"x"}}}),
             json!({"type":"session.tool.success","data":{"sessionID":"s","assistantMessageID":"m","id":"c2","content":[]}}),
         ];
-        let stream = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+        let stream = events.each_ref().map(|event| format!("data: {event}\n\n")).concat();
         let live = |client| sse_events(&feed(&mut SseCardRewriter::new(client), stream.as_bytes()));
         assert_eq!(live(Client::Desktop), events);
+        for name in HTML_TOOLS {
+            let call = Map::from_iter([("type".to_owned(), json!("tool")), ("name".to_owned(), json!(name))]);
+            assert!(stays_native(&call, Client::Desktop) && !stays_native(&call, Client::Browser), "{name}");
+        }
         assert!(live(Client::Browser).iter().all(|event| event.pointer("/type") != Some(&json!("session.tool.called"))));
         Ok(())
     }

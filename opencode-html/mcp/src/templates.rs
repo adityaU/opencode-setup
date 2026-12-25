@@ -1,10 +1,11 @@
 //! Named layouts, so that the same kind of thing always looks the same. A file each, in Jinja.
 
+use crate::shape::Shape;
 use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
 /// Come with the server; a file of the same name replaces one.
@@ -41,43 +42,60 @@ impl fmt::Display for Name {
     }
 }
 
-/// Which keys some data has: `{issues:[{key,title}]}`.
-pub fn shape(data: &Map<String, Value>) -> String {
+/// A layout and which data it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    shape: String,
+    pub html: String,
+}
+
+impl Template {
+    pub fn new(html: String, data: &Map<String, Value>) -> Self {
+        Self { shape: brief(&Shape::of(data)), html }
+    }
+
+    /// Another design for the same data. `data` may lack what an item only sometimes has, so the old keys count too.
+    pub fn redesigned(&self, html: String, data: &Map<String, Value>) -> Self {
+        let old = Shape::parse(&self.shape).unwrap_or_default().used_in(&html);
+        Self { shape: brief(&old.and(Shape::of(data))), html }
+    }
+
+    fn read(file: String) -> Self {
+        match file.strip_prefix(HEAD.0).and_then(|rest| rest.split_once(HEAD.1)) {
+            Some((shape, html)) => Self { shape: shape.to_owned(), html: html.to_owned() },
+            None => Self { shape: String::new(), html: file },
+        }
+    }
+}
+
+/// One replacement in a template's text.
+#[derive(Debug, Deserialize)]
+pub struct Edit {
+    old: String,
+    new: String,
+}
+
+/// All of them, or what is wrong with one.
+pub fn edited(html: &str, edits: &[Edit]) -> Result<String, String> {
+    edits.iter().try_fold(html.to_owned(), |html, Edit { old, new }| match html.matches(old.as_str()).count() {
+        1 => Ok(html.replacen(old.as_str(), new, 1)),
+        0 => Err(format!("Nothing saved: the template has no {old:?}")),
+        times => {
+            Err(format!("Nothing saved: the template has {old:?} {times} times, so send more of the text around it"))
+        }
+    })
+}
+
+/// Short enough for the tool's description.
+fn brief(shape: &Shape) -> String {
     const LONGEST: usize = 300;
-    let mut text = String::new();
-    write_map(&mut text, data);
+    let mut text = shape.to_string();
     if text.len() > LONGEST {
         let end = (0..=LONGEST).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);
         text.truncate(end);
         text.push('…');
     }
-    // It goes in a Jinja comment.
-    text.replace('#', "")
-}
-
-fn write_map(text: &mut String, map: &Map<String, Value>) {
-    text.push('{');
-    for (index, (key, value)) in map.iter().enumerate() {
-        if index > 0 {
-            text.push(',');
-        }
-        text.push_str(key);
-        match value {
-            Value::Object(inner) => {
-                text.push(':');
-                write_map(text, inner);
-            }
-            Value::Array(items) => {
-                text.push_str(":[");
-                if let Some(Value::Object(inner)) = items.first() {
-                    write_map(text, inner);
-                }
-                text.push(']');
-            }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-        }
-    }
-    text.push('}');
+    text
 }
 
 /// Fills a template in. The error says where in it something is wrong.
@@ -86,6 +104,14 @@ pub fn render(source: &str, data: &Map<String, Value>) -> Result<String, minijin
     jinja.set_auto_escape_callback(|_| AutoEscape::Html);
     jinja.set_undefined_behavior(UndefinedBehavior::Chainable);
     jinja.render_str(source, data)
+}
+
+fn read(file: &Path) -> io::Result<Option<Template>> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(Some(Template::read(text))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 pub struct Store {
@@ -97,7 +123,7 @@ impl Store {
         Self { dir }
     }
 
-    pub fn dir(&self) -> &std::path::Path {
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
 
@@ -105,22 +131,36 @@ impl Store {
         self.dir.join(format!("{name}.html"))
     }
 
-    /// The template's Jinja, if there is one of that name.
-    pub fn load(&self, name: &Name) -> io::Result<Option<String>> {
-        match fs::read_to_string(self.file(name)) {
-            Ok(source) => Ok(Some(source)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                Ok(BUILT_IN.iter().find(|(known, ..)| *known == name.0).map(|(.., source)| (*source).to_owned()))
-            }
-            Err(err) => Err(err),
-        }
+    fn previous_file(&self, name: &Name) -> PathBuf {
+        self.dir.join(format!(".{name}.previous"))
     }
 
-    pub fn save(&self, name: &Name, source: &str, shape: &str) -> io::Result<()> {
+    pub fn load(&self, name: &Name) -> io::Result<Option<Template>> {
+        let built_in = || BUILT_IN.iter().find(|(known, ..)| *known == name.0);
+        Ok(read(&self.file(name))?.or_else(|| {
+            built_in().map(|(_, shape, html)| Template { shape: (*shape).to_owned(), html: (*html).to_owned() })
+        }))
+    }
+
+    /// What the last `save` replaced.
+    pub fn previous(&self, name: &Name) -> io::Result<Option<Template>> {
+        read(&self.previous_file(name))
+    }
+
+    /// Keeps the one it replaces, so saving `previous` undoes this.
+    pub fn save(&self, name: &Name, template: &Template) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        if let Some(old) = self.load(name)?.filter(|old| old.html != template.html) {
+            self.write(name, &self.previous_file(name), &old)?;
+        }
+        self.write(name, &self.file(name), template)
+    }
+
+    /// Never leaves half a file.
+    fn write(&self, name: &Name, file: &Path, Template { shape, html }: &Template) -> io::Result<()> {
         let next = self.dir.join(format!(".{name}.{}", std::process::id()));
-        fs::write(&next, format!("{}{shape}{}{source}", HEAD.0, HEAD.1))?;
-        fs::rename(next, self.file(name))
+        fs::write(&next, format!("{}{shape}{}{html}", HEAD.0, HEAD.1))?;
+        fs::rename(next, file)
     }
 
     /// Every template with the data it takes, for the model: `issues{issues:[…]}`.
@@ -132,10 +172,8 @@ impl Store {
             let Some(name) = path.file_stem().and_then(|name| Name::try_from(name.to_str()?.to_owned()).ok()) else {
                 continue;
             };
-            let Ok(source) = fs::read_to_string(&path) else { continue };
-            let shape =
-                source.strip_prefix(HEAD.0).and_then(|rest| rest.split_once(HEAD.1)).map_or("", |(shape, _)| shape);
-            all.insert(name.0, shape.to_owned());
+            let Ok(Some(template)) = read(&path) else { continue };
+            all.insert(name.0, template.shape);
         }
         all.into_iter().map(|(name, shape)| name + &shape).collect::<Vec<_>>().join("; ")
     }
@@ -143,7 +181,8 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILT_IN, Name, Store, render, shape};
+    use super::{BUILT_IN, Edit, Name, Store, Template, edited, render};
+    use crate::shape::Shape;
     use serde_json::{Map, Value, json};
 
     fn map(value: Value) -> Map<String, Value> {
@@ -151,10 +190,24 @@ mod tests {
     }
 
     #[test]
-    fn shapes() {
-        let data = map(json!({"title": "x", "people": [{"name": "a", "tags": ["b"]}], "at": {"x": 1}, "none": []}));
-        assert_eq!(shape(&data), "{title,people:[{name,tags:[]}],at:{x},none:[]}");
-        assert!(shape(&map(json!({"é".repeat(400): 1}))).chars().count() <= 151);
+    fn long_shapes_are_cut() {
+        assert!(Template::new(String::new(), &map(json!({"é".repeat(400): 1}))).shape.chars().count() <= 151);
+    }
+
+    #[test]
+    fn built_in_shapes_can_be_read() {
+        for (name, shape, _) in BUILT_IN {
+            assert_eq!(Shape::parse(shape).map(|shape| shape.to_string()).as_deref(), Some(shape), "{name}");
+        }
+    }
+
+    #[test]
+    fn edits_need_one_place() {
+        let edit = |old: &str, new: &str| Edit { old: old.to_owned(), new: new.to_owned() };
+        assert_eq!(edited("<b>a</b>", &[edit("<b>", "<i>"), edit("</b>", "</i>")]).as_deref(), Ok("<i>a</i>"));
+        for old in ["x", "b", ""] {
+            assert!(edited("<b>a</b>", &[edit(old, "y")]).is_err(), "{old}");
+        }
     }
 
     #[test]
@@ -184,12 +237,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oc-html-test-{}", std::process::id()));
         let store = Store::new(dir.join("templates"));
         let name = Name::try_from("trip".to_owned())?;
-        assert!(store.load(&name)?.is_none());
-        store.save(&name, "<b>{{ to }}</b>", "{to}")?;
-        let saved = store.load(&name)?.unwrap_or_default();
-        assert_eq!(render(&saved, &map(json!({"to": "Goa"})))?.trim(), "<b>Goa</b>");
+        assert!(store.load(&name)?.is_none() && store.previous(&name)?.is_none());
+        let first = Template::new("<b>{{ to }}</b>".to_owned(), &map(json!({"to": "Goa"})));
+        store.save(&name, &first)?;
+        assert_eq!(store.load(&name)?.as_ref(), Some(&first));
         assert!(store.brief().ends_with("; trip{to}"), "{}", store.brief());
-        assert!(store.load(&Name::try_from("issues".to_owned())?)?.is_some());
+        assert!(store.previous(&name)?.is_none());
+
+        let second = first.redesigned("<i>{{ to }}{{ by }}</i>".to_owned(), &map(json!({"by": "train"})));
+        store.save(&name, &second)?;
+        assert!(store.brief().ends_with("; trip{to,by}"), "{}", store.brief());
+        assert_eq!(store.previous(&name)?.as_ref(), Some(&first));
+        store.save(&name, &first)?;
+        assert_eq!((store.load(&name)?, store.previous(&name)?), (Some(first), Some(second)));
+
+        // One that comes with the server is still there after a change
+        let issues = Name::try_from("issues".to_owned())?;
+        let built_in = store.load(&issues)?.ok_or("no issues")?;
+        store.save(&issues, &built_in.redesigned("{{ issues }}".to_owned(), &Map::new()))?;
+        assert_eq!(store.previous(&issues)?, Some(built_in));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

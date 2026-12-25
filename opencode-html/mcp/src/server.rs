@@ -1,10 +1,10 @@
-//! Answers `OpenCode`: which tool there is, what it draws, and the frame it is drawn in.
+//! Answers `OpenCode`: which tools there are, what they draw, and the frame it is drawn in.
 
-use crate::protocol::{Asked, Call, Code, Draw, Follow, Out, Request, Show, read};
-use crate::templates::{self, Store};
+use crate::protocol::{Asked, Call, Change, Code, Draw, Follow, Out, Request, Show, Update, Which, read};
+use crate::templates::{self, Name, Store, Template};
 use crate::theme::Theme;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -118,7 +118,15 @@ impl<W: io::Write> Server<W> {
                 return Ok(());
             }
             Ok(Request::CallTool(Call::Theme(_))) => theme_result(&self.theme),
-            Ok(Request::CallTool(Call::Show(show))) => self.show(show),
+            Ok(Request::CallTool(Call::Show(Show { draw, height }))) => drawn(self.draw(draw), height),
+            Ok(Request::CallTool(Call::Update(update))) => {
+                let height = update.height;
+                drawn(self.update(update), height)
+            }
+            Ok(Request::CallTool(Call::Template(Which { template }))) => match self.load(&template) {
+                Ok(Template { html, .. }) => json!({"content": [{"type": "text", "text": html}]}),
+                Err(problem) => failed(&problem),
+            },
             Ok(Request::Initialize(client)) => json!({
                 "protocolVersion": client.protocol_version,
                 "capabilities": {"tools": {"listChanged": true}, "resources": {}},
@@ -141,7 +149,7 @@ impl<W: io::Write> Server<W> {
         let description = format!(
             "Draws your HTML/CSS/JS in the chat. Use only when no `ui` widget can show it, or a template below is for it.\n\
             Things that come up again (issue, PR, person, booking…) use a template, so they always look the same: if one below is for it, \
-            send template+data, no html. Else send a new template name, html and data once: that saves it. Make it take a list, for one or many. One-off: html only.\n\
+            send template+data, no html. Else send a new template name, html and data once: that saves it. Make it take a list, for one or many. One-off: html only. To change a saved one, use `update`.\n\
             Templates (Jinja, values are escaped; in <script> use {{{{x|tojson}}}}): {}\n\
             Colors: only these CSS variables, so theme switches work: {}. Also --border-strong, --accent-bg, --success-bg, --warning-bg, --danger-bg, --info-bg; charts --c1..--c6; --font, --mono.\n\
             Already styled, don't restyle: headings, p, a, table, button(.primary), inputs, pre; classes card row grid stack badge muted right success warning danger info. \
@@ -159,10 +167,39 @@ impl<W: io::Write> Server<W> {
                     "data": {"type": "object", "additionalProperties": true},
                     "html": {"type": "string"},
                     "height": {"type": "integer", "description": "px, only for canvas or 100% layouts; max 640"},
-                    "replace": {"type": "boolean", "description": "Change a saved template; only if the user asks"},
                 }},
                 "annotations": {"title": "HTML", "readOnlyHint": true},
                 "_meta": {"ui": {"resourceUri": VIEW, "visibility": ["model"]}},
+            },
+            {
+                "name": "update",
+                "description": "Changes a saved template, for every later use, and draws it. For when the user doesn't like how it looks or wants something else in it; \
+                    never on your own. Read it with `template` first. Then send data and one of: edits for small changes, html for a new design, undo to get the version before the last change back. \
+                    Same rules as `show`.",
+                "inputSchema": {"type": "object", "properties": {
+                    "template": {"type": "string"},
+                    "data": {"type": "object", "additionalProperties": true, "description": "What it showed, to draw it again"},
+                    "edits": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "old": {"type": "string", "description": "Exact text, in the template once"},
+                            "new": {"type": "string"},
+                        },
+                        "required": ["old", "new"],
+                    }},
+                    "html": {"type": "string"},
+                    "undo": {"type": "boolean"},
+                    "height": {"type": "integer"},
+                }, "required": ["template", "data"]},
+                "annotations": {"title": "HTML template", "readOnlyHint": false, "destructiveHint": false},
+                "_meta": {"ui": {"resourceUri": VIEW, "visibility": ["model"]}},
+            },
+            {
+                "name": "template",
+                "description": "A saved template's source, to change it with `update`. Not needed to show it.",
+                "inputSchema": {"type": "object", "properties": {"template": {"type": "string"}}, "required": ["template"]},
+                "annotations": {"title": "HTML template source", "readOnlyHint": true},
+                "_meta": {"ui": {"visibility": ["model"]}},
             },
             {
                 "name": "theme",
@@ -173,40 +210,50 @@ impl<W: io::Write> Server<W> {
         ]})
     }
 
-    /// The model hears only what it needs; the HTML goes to the frame.
-    fn show(&mut self, Show { draw, height }: Show) -> Value {
-        match self.draw(draw) {
-            Ok((html, note)) => {
-                json!({"content": [{"type": "text", "text": note}], "_meta": {"html": html, "height": height}})
-            }
-            Err(problem) => json!({"isError": true, "content": [{"type": "text", "text": problem}]}),
-        }
+    fn load(&self, name: &Name) -> Result<Template, String> {
+        self.find(name)?.ok_or_else(|| format!("No template {name}. There are: {}", self.store.brief()))
     }
 
-    fn draw(&mut self, draw: Draw) -> Result<(String, &'static str), String> {
-        let render = |source: &str, data: &_| templates::render(source, data).map_err(|err| format!("{err:#}"));
-        let load =
-            |store: &Store, name: &_| store.load(name).map_err(|err| format!("Can't read template {name}: {err}"));
+    fn find(&self, name: &Name) -> Result<Option<Template>, String> {
+        self.store.load(name).map_err(|err| format!("Can't read template {name}: {err}"))
+    }
+
+    /// Only one that works is kept.
+    fn save(&self, name: &Name, template: &Template, data: &Map<String, Value>) -> Drawn {
+        let filled = render(&template.html, data)?;
+        self.store.save(name, template).map_err(|err| format!("Can't save template {name}: {err}"))?;
+        Ok((filled, "Shown and saved"))
+    }
+
+    fn draw(&self, draw: Draw) -> Drawn {
         match draw {
             Draw::Once { html } => Ok((html, "Shown")),
             Draw::Filled { html, data } => Ok((render(&html, &data)?, "Shown")),
-            Draw::Saved { template, data } => {
-                let source = load(&self.store, &template)?
-                    .ok_or_else(|| format!("No template {template}. Send its html too, to save it."))?;
-                Ok((render(&source, &data)?, "Shown"))
-            }
-            Draw::Save { template, html, data, replace } => {
-                if !replace && load(&self.store, &template)?.is_some() {
-                    return Err(format!("Template {template} exists. Send template and data without html."));
-                }
-                // Only one that works is kept.
-                let filled = render(&html, &data)?;
-                self.store
-                    .save(&template, &html, &templates::shape(&data))
-                    .map_err(|err| format!("Can't save template {template}: {err}"))?;
-                Ok((filled, "Shown and saved"))
-            }
+            Draw::Saved { template, data } => match self.find(&template)? {
+                Some(Template { html, .. }) => Ok((render(&html, &data)?, "Shown")),
+                None => Err(format!("No template {template}. Send its html too, to save it.")),
+            },
+            Draw::Save { template, html, data } => match self.find(&template)? {
+                Some(_) => Err(format!(
+                    "Template {template} exists. Send template and data without html, or change it with `update` if the user wants that."
+                )),
+                None => self.save(&template, &Template::new(html, &data), &data),
+            },
         }
+    }
+
+    fn update(&self, Update { template: name, change, data, .. }: Update) -> Drawn {
+        let old = self.load(&name)?;
+        let new = match change {
+            Change::Edits(edits) => old.redesigned(templates::edited(&old.html, &edits)?, &data),
+            Change::Whole(html) => old.redesigned(html, &data),
+            Change::Undo => self
+                .store
+                .previous(&name)
+                .map_err(|err| format!("Can't read the last version of {name}: {err}"))?
+                .ok_or_else(|| format!("Template {name} has no earlier version"))?,
+        };
+        self.save(&name, &new, &data)
     }
 
     fn view(&self) -> Value {
@@ -228,4 +275,25 @@ impl<W: io::Write> Server<W> {
 
 fn theme_result(theme: &Theme) -> Value {
     json!({"content": [], "structuredContent": {"rev": theme.rev, "css": theme.css}})
+}
+
+/// The HTML, and what the model hears of it; or what is wrong.
+type Drawn = Result<(String, &'static str), String>;
+
+/// The model hears only what it needs; the HTML goes to the frame.
+fn drawn(drawn: Drawn, height: Option<u32>) -> Value {
+    match drawn {
+        Ok((html, note)) => {
+            json!({"content": [{"type": "text", "text": note}], "_meta": {"html": html, "height": height}})
+        }
+        Err(problem) => failed(&problem),
+    }
+}
+
+fn failed(problem: &str) -> Value {
+    json!({"isError": true, "content": [{"type": "text", "text": problem}]})
+}
+
+fn render(html: &str, data: &Map<String, Value>) -> Result<String, String> {
+    templates::render(html, data).map_err(|err| format!("{err:#}"))
 }
