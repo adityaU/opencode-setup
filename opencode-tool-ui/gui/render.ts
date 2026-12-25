@@ -109,6 +109,8 @@ const PANE_BAR_STYLE: UiBoxProps = Object.freeze({
   gap: 8,
   align: "center",
 })
+// Rows are named by their text: a `label` of their own would hide it from screen readers and from the
+// cursor of `opencode-keys`.
 const CARD_ROW_STYLE: UiBoxProps = Object.freeze({
   w: "full",
   minH: 34,
@@ -138,14 +140,16 @@ const UNIFIED_CARD_FRAME: UiFrameProps = Object.freeze({
   border: "border-weak",
   borderWidth: 1,
 })
-const VERB_TEXT: UiTextProps = Object.freeze({ size: 12.5, weight: "medium", color: "text-weak", noWrap: true })
-const TITLE_TEXT: UiTextProps = Object.freeze({ size: 12.5, weight: "medium", color: "text-base", truncate: true, shrink: true })
+/** Selectable, or the app doesn't tell `opencode-keys` where the words are. A click still goes to the row. */
+const HEADER_TEXT: UiTextProps = Object.freeze({ selectable: true, cursor: "pointer" })
+const VERB_TEXT: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 12.5, weight: "medium", color: "text-weak", noWrap: true })
+const TITLE_TEXT: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 12.5, weight: "medium", color: "text-base", truncate: true, shrink: true })
 /** On a phone a group's title may take a second line. */
-const GROUP_TITLE_NARROW: UiTextProps = Object.freeze({ size: 13, weight: "medium", color: "text-base", wrap: true, maxLines: 2, shrink: true })
-const COUNT_MONO: UiTextProps = Object.freeze({ size: 11.5, mono: true, weight: "medium", tabular: true, noWrap: true })
-const DETAIL_MONO: UiTextProps = Object.freeze({ size: 11.5, mono: true, color: "text-weaker", truncate: true, shrink: true })
-const CUE_MONO: UiTextProps = Object.freeze({ size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
-const DUR_MONO: UiTextProps = Object.freeze({ size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
+const GROUP_TITLE_NARROW: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 13, weight: "medium", color: "text-base", wrap: true, maxLines: 2, shrink: true })
+const COUNT_MONO: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 11.5, mono: true, weight: "medium", tabular: true, noWrap: true })
+const DETAIL_MONO: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 11.5, mono: true, color: "text-weaker", truncate: true, shrink: true })
+const CUE_MONO: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
+const DUR_MONO: UiTextProps = Object.freeze({ ...HEADER_TEXT, size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
 const PANE_PATH_TEXT: UiTextProps = Object.freeze({ size: 11.5, mono: true, color: "text-weak", truncate: true, shrink: true })
 const PANE_META_TEXT: UiTextProps = Object.freeze({ size: 11, mono: true, color: "text-weaker", tabular: true, noWrap: true })
 const EMPTY_WRAP: UiBoxProps = Object.freeze({ w: "full", px: 14, py: 9 })
@@ -1497,10 +1501,10 @@ export function renderToolRow(
   const trailingKids: Child[] = [
     ui.spacer(),
     s.additions !== undefined && s.additions > 0
-      ? ui.text(`+${s.additions}`, { size: 11.5, mono: true, weight: "medium", color: "status-success", tabular: true, noWrap: true })
+      ? ui.text(`+${s.additions}`, COUNT_MONO, { color: "status-success" })
       : null,
     s.deletions !== undefined && s.deletions > 0
-      ? ui.text(`−${s.deletions}`, { size: 11.5, mono: true, weight: "medium", color: "status-danger", tabular: true, noWrap: true })
+      ? ui.text(`−${s.deletions}`, COUNT_MONO, { color: "status-danger" })
       : null,
     s.cue
       ? ui.text(
@@ -1514,6 +1518,8 @@ export function renderToolRow(
     s.duration ? ui.text(s.duration, DUR_MONO) : null,
     ui.icon(expanded ? "chevron-down" : "chevron-right", { size: 12, color: "icon-weaker" }),
   ]
+
+  const trailingText = Boolean(s.additions || s.deletions || s.cue || s.duration)
 
   const fileLine =
     s.category === "read"
@@ -1536,7 +1542,6 @@ export function renderToolRow(
             align: "center",
             cursor: "pointer",
             role: "button",
-            label: `${s.verb} ${s.title}`,
             onPress: onToggle,
           },
           [
@@ -1558,7 +1563,6 @@ export function renderToolRow(
             press: "surface-press",
             cursor: "pointer",
             role: "link",
-            label: `Open ${s.file} in side panel`,
             help: `Open ${s.file} in side panel`,
             onPress: host.view.Handler(() => host.openFile(s.file!, fileLine)),
           },
@@ -1576,7 +1580,7 @@ export function renderToolRow(
             align: "center",
             cursor: "pointer",
             role: "button",
-            label: `Toggle ${s.verb} ${s.title}`,
+            label: trailingText ? undefined : `Toggle ${s.verb} ${s.title}`,
             onPress: onToggle,
           },
           trailingKids,
@@ -1584,10 +1588,7 @@ export function renderToolRow(
       ])
     : ui.row(
         CARD_ROW_STYLE,
-        {
-          label: `${s.verb} ${s.title}`,
-          onPress: onToggle,
-        },
+        { onPress: onToggle },
         [
           isLive
             ? ui.loader({ size: 12 })
@@ -1697,13 +1698,12 @@ export function renderThoughtRow(
         hover: text.length > 0 ? "surface-hover" : undefined,
         cursor: text.length > 0 ? "pointer" : "default",
         role: text.length > 0 ? "button" : undefined,
-        label: isLive ? "Thinking" : "Thought",
         onPress: text.length > 0 ? host.view.Handler(() => host.toggleExpanded(stateKey, false)) : undefined,
       },
       [
         isLive ? ui.loader({ size: 12 }) : ui.icon("brain", { size: 14, color: "icon-weaker" }),
         ui.text(isLive ? "Thinking" : "Thought", VERB_TEXT),
-        preview ? ui.text(preview, { size: 12, color: "text-weaker", truncate: true, shrink: true }) : null,
+        preview ? ui.text(preview, { ...HEADER_TEXT, size: 12, color: "text-weaker", truncate: true, shrink: true }) : null,
         ui.spacer(),
         isLive ? ui.text("Streaming", CUE_MONO, { color: "accent", weight: "medium" }) : null,
         duration ? ui.text(duration, DUR_MONO) : null,
@@ -1788,7 +1788,6 @@ export function renderUnifiedCard(
       ui.row(
         CARD_ROW_STYLE,
         {
-          label: `${summary.title}, ${entry.members.length} steps`,
           onPress: host.view.Handler(() => host.toggleExpanded(gk, defaultGroupOpen)),
         },
         [
@@ -1800,7 +1799,7 @@ export function renderUnifiedCard(
           summary.additions > 0 ? ui.text(`+${summary.additions}`, COUNT_MONO, { color: "status-success" }) : null,
           summary.deletions > 0 ? ui.text(`−${summary.deletions}`, COUNT_MONO, { color: "status-danger" }) : null,
           summary.failed > 0
-            ? ui.text(`${summary.failed} failed`, { size: 11.5, weight: "medium", color: "status-danger", noWrap: true })
+            ? ui.text(`${summary.failed} failed`, { ...HEADER_TEXT, size: 11.5, weight: "medium", color: "status-danger", noWrap: true })
             : null,
           host.narrow ? null : ui.text(`${entry.members.length} steps`, CUE_MONO),
           ui.icon(isOpen ? "chevron-down" : "chevron-right", { size: 12, color: "icon-weaker" }),

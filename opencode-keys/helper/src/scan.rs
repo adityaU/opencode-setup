@@ -140,10 +140,20 @@ pub fn is_within(regions: &[Region], inner: Option<usize>, outer: usize) -> bool
     std::iter::successors(inner, |&at| regions.get(at)?.outer).any(|at| at == outer)
 }
 
+/// Where a text is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// By itself.
+    Free,
+    /// In something to click, such as a tool call's header.
+    InControl,
+}
+
 #[derive(Debug)]
 pub struct Text {
     pub element: AXUIElement,
     pub value: String,
+    pub form: Form,
     pub frame: Rect,
     /// The part of it in view.
     pub area: Option<Rect>,
@@ -252,6 +262,8 @@ struct Place {
     clip: Rect,
     region: Option<Rect>,
     within: Option<usize>,
+    /// Inside something to click.
+    pressed: bool,
     depth: usize,
 }
 
@@ -296,8 +308,9 @@ impl Walk {
                 {
                     let click = if node.role == Role::Field { Click::Focus(element) } else { Click::Press(element) };
                     self.click(Target { click, area, pane: place.pane, session });
+                } else if node.role == Role::Control && matches!(self.want, Want::Text | Want::AllText) {
+                    return self.control(element, node.frame, area, node.children, place);
                 }
-                // A button's label is not text to copy, and it holds nothing else to click.
                 if node.role == Role::Field || self.want != Want::Clickable {
                     return;
                 }
@@ -309,15 +322,8 @@ impl Walk {
                     && let Ok(Some(value)) = element.string_attribute("AXValue")
                     && !value.trim().is_empty()
                 {
-                    self.scan.texts.push(Text {
-                        element,
-                        value,
-                        frame: node.frame,
-                        area,
-                        region: place.region,
-                        within: place.within,
-                        pane: place.pane,
-                    });
+                    let form = if place.pressed { Form::InControl } else { Form::Free };
+                    self.text(element, value, form, node.frame, area, place);
                 }
                 return;
             }
@@ -334,6 +340,40 @@ impl Walk {
             for child in node.children {
                 self.visit(child, inside);
             }
+        }
+    }
+
+    fn text(&mut self, element: AXUIElement, value: String, form: Form, frame: Rect, area: Option<Rect>, place: Place) {
+        let Place { region, within, pane, .. } = place;
+        self.scan.texts.push(Text { element, value, form, frame, area, region, within, pane });
+    }
+
+    /// The texts in something to click. The app may tell only its name, which is worth reading when it is a
+    /// whole row of a page, such as a tool call's header, and not a button beside other things.
+    fn control(
+        &mut self,
+        element: AXUIElement,
+        frame: Rect,
+        area: Option<Rect>,
+        children: Vec<AXUIElement>,
+        place: Place,
+    ) {
+        const ROW: f64 = 0.5;
+        let known = self.scan.texts.len();
+        if place.depth < MAX_DEPTH {
+            for child in children {
+                self.visit(child, Place { pressed: true, depth: place.depth + 1, ..place });
+            }
+        }
+        if self.scan.texts.len() == known
+            && place.within.is_some()
+            && !place.clip.is_empty()
+            && frame.w >= place.clip.w * ROW
+            && frame.h >= MIN_SIDE
+            && let Ok(Some(name)) = element.string_attribute("AXTitle")
+            && !name.trim().is_empty()
+        {
+            self.text(element, name, Form::InControl, frame, area, place);
         }
     }
 
@@ -364,7 +404,7 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
             continue;
         };
         let mut walk = Walk { want, scan: Scan { window: node.frame, ..Scan::default() } };
-        let place = Place { pane: Pane::Main, clip: node.frame, region: None, within: None, depth: 0 };
+        let place = Place { pane: Pane::Main, clip: node.frame, region: None, within: None, pressed: false, depth: 0 };
         // The window's own children are the page and its traffic lights; only the page has more inside.
         for child in node.children {
             if matches!(Node::read(&child), Some(child) if child.role == Role::Other && !child.children.is_empty()) {

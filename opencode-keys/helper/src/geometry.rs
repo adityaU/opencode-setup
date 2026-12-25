@@ -41,6 +41,18 @@ impl Rect {
         (!shared.is_empty()).then_some(shared)
     }
 
+    /// Whether both are on one line, one after the other.
+    pub fn is_beside(self, other: Self) -> bool {
+        let level = (self.center().1 - other.center().1).abs() < self.h.min(other.h) / 2.0;
+        level && (self.right() <= other.x + 1.0 || other.right() <= self.x + 1.0)
+    }
+
+    /// The smallest one around both.
+    pub fn union(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self { x, y, w: self.right().max(other.right()) - x, h: self.bottom().max(other.bottom()) - y }
+    }
+
     /// Whether both cover nearly the same place, as a button and the group wrapping it do.
     pub fn is_near(self, other: Self) -> bool {
         const SLACK: f64 = 3.0;

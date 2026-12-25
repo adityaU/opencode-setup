@@ -2,7 +2,7 @@
 
 use crate::geometry::Rect;
 use crate::protocol::{Area, Event};
-use crate::scan::{self, Pane, Region, Scan, Text, Want, is_within};
+use crate::scan::{self, Form, Pane, Region, Scan, Text, Want, is_within};
 use crate::text::{Block, Motion, Ruler, Selection};
 use crate::wheel::{Way, Wheel};
 use axuielement::{AXRange, AXUIElement, AXValue};
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 /// Far enough for any conversation's start or end.
 const EDGE: f64 = 2_000_000.0;
+/// One key press where there is no text to move to.
+const STEP: f64 = 80.0;
 /// Texts read longer ago than this may have changed since, as an answer grows.
 const FRESH: Duration = Duration::from_millis(1500);
 const FRESH_NEAR_END: Duration = Duration::from_millis(250);
@@ -42,6 +44,8 @@ struct Piece {
     text: AXUIElement,
     /// The box it scrolls in by itself, such as a tool's output, by its place in `Drawn::regions`.
     boxed: Option<usize>,
+    /// For a text the app measures only as a whole: its length.
+    whole: Option<usize>,
 }
 
 /// Measures texts by asking the app.
@@ -53,6 +57,10 @@ struct Drawn {
 impl Drawn {
     fn ask(&self, block: usize, name: &str, parameter: &AXValue) -> Option<AXValue> {
         self.pieces.get(block)?.text.parameterized_attribute(name, parameter).ok()?
+    }
+
+    fn whole(&self, block: usize) -> Option<usize> {
+        self.pieces.get(block)?.whole
     }
 
     fn frame(&self, block: usize) -> Option<Rect> {
@@ -78,11 +86,17 @@ impl Drawn {
 
 impl Ruler for Drawn {
     fn line_of(&self, block: usize, unit: usize) -> Option<usize> {
+        if self.whole(block).is_some() {
+            return Some(0);
+        }
         let unit = AXValue::from_i64(i64::try_from(unit).ok()?);
         usize::try_from(self.ask(block, "AXLineForIndex", &unit)?.as_i64()?).ok()
     }
 
     fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>> {
+        if let Some(units) = self.whole(block) {
+            return Some(if line == 0 { 0..units } else { 0..0 });
+        }
         let line = AXValue::from_i64(i64::try_from(line).ok()?);
         let range = self.ask(block, "AXRangeForLine", &line)?.as_range()?;
         let start = usize::try_from(range.location).ok()?;
@@ -90,6 +104,9 @@ impl Ruler for Drawn {
     }
 
     fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect> {
+        if self.whole(block).is_some() {
+            return self.frame(block).filter(|area| area.h > 0.0);
+        }
         let range = AXRange {
             location: isize::try_from(units.start).ok()?,
             length: isize::try_from(units.end.saturating_sub(units.start)).ok()?,
@@ -175,7 +192,8 @@ impl Reading {
         };
         let column = || panes.iter().find(|column| column.pane == pane).map(|column| column.area);
         let clip = region.or_else(column).unwrap_or(window);
-        let around = region.and_then(|area| regions.iter().position(|region| region.pane == pane && region.area == area));
+        let around =
+            region.and_then(|area| regions.iter().position(|region| region.pane == pane && region.area == area));
         let texts: Vec<Text> = texts
             .into_iter()
             .filter(|text| text.pane == pane && around.is_none_or(|around| is_within(&regions, text.within, around)))
@@ -197,8 +215,12 @@ impl Reading {
         let mut pieces = Vec::with_capacity(texts.len());
         for text in texts {
             // Never empty: blank texts are not collected, so positions stay right.
-            blocks.push(Block::new(text.value)?);
-            pieces.push(Piece { text: text.element, boxed: text.within.filter(|&at| Some(at) != around) });
+            // Buttons and texts that can't be selected with the mouse don't tell where their characters are.
+            let measured = text.element.parameterized_attribute("AXLineForIndex", &AXValue::from_i64(0));
+            let whole = (!matches!(measured, Ok(Some(_)))).then(|| text.value.encode_utf16().count());
+            let in_row = text.form == Form::InControl;
+            blocks.push(if whole.is_some() { Block::whole(text.value, in_row) } else { Block::new(text.value, in_row)? });
+            pieces.push(Piece { text: text.element, boxed: text.within.filter(|&at| Some(at) != around), whole });
         }
         let drawn = Drawn { pieces, regions: regions.into_iter().map(|region| region.element).collect() };
         let selection = match &kept {
@@ -283,8 +305,8 @@ impl Reading {
             "}" => Motion::BlockNext,
             "g" if leader => Motion::First,
             "G" => Motion::Last,
-            "d" => return self.go(wheel, |on| on.jump(half)),
-            "u" => return self.go(wheel, |on| on.jump(-half)),
+            "d" => return self.go(wheel, half, |on| on.jump(half)),
+            "u" => return self.go(wheel, -half, |on| on.jump(-half)),
             "g" => {
                 self.leader = true;
                 return Outcome::Stay;
@@ -303,7 +325,7 @@ impl Reading {
             }
             "o" if self.selecting() => {
                 self.selection.swap_ends();
-                return self.go(wheel, |_| {});
+                return self.go(wheel, 0.0, |_| {});
             }
             "Escape" => {
                 self.stop_selecting();
@@ -315,17 +337,19 @@ impl Reading {
                 return Outcome::Copy(text);
             }
             "y" => {
-                return self
-                    .selection
-                    .block(&self.drawn)
-                    .map_or(Outcome::Stay, |(text, _)| Outcome::Copy(text.to_owned()));
+                return self.selection.block(&self.drawn).map_or(Outcome::Stay, |(text, _)| Outcome::Copy(text));
             }
             _ => return Outcome::Stay,
         };
         if matches!(motion, Motion::First | Motion::Last) {
             self.trip = Some(Trip { to: motion, tries: 6 });
         }
-        self.go(wheel, |on| on.selection.apply(motion, &on.drawn))
+        let onward = match motion {
+            Motion::Down | Motion::BlockNext => STEP,
+            Motion::Up | Motion::BlockBack => -STEP,
+            _ => 0.0,
+        };
+        self.go(wheel, onward, |on| on.selection.apply(motion, &on.drawn))
     }
 
     fn stop_selecting(&mut self) {
@@ -339,8 +363,9 @@ impl Reading {
         }
     }
 
-    /// Moves the cursor and scrolls so that it stays in the middle, where there is room.
-    fn go(&mut self, wheel: Option<&Wheel>, step: impl FnOnce(&mut Self)) -> Outcome {
+    /// Moves the cursor and scrolls so that it stays in the middle, where there is room. Where there is no
+    /// text to move to, the page scrolls `onward` by itself: past a picture, or to where more of it loads.
+    fn go(&mut self, wheel: Option<&Wheel>, onward: f64, step: impl FnOnce(&mut Self)) -> Outcome {
         const MARGIN: f64 = 40.0;
         let before = self.selection.caret(&self.drawn);
         step(self);
@@ -350,6 +375,10 @@ impl Reading {
         let (Some(wheel), Some(before), Some(now)) = (wheel, before, self.selection.caret(&self.drawn)) else {
             return Outcome::Stay;
         };
+        if now == before && onward != 0.0 {
+            wheel.turn(self.clip, self.drawn.boxes(), Way::Left(onward));
+            return Outcome::Stay;
+        }
         // A box in the page first shows the line itself; the page scrolls once the box is out of the way.
         if self.trip.is_none()
             && let Some(within) = self.drawn.boxed(self.selection.at())
@@ -401,7 +430,7 @@ impl Reading {
         trip.tries = trip.tries.saturating_sub(1);
         let last = trip.tries == 0;
         let before = self.selection.caret(&self.drawn);
-        self.go(wheel, |on| on.selection.apply(to, &on.drawn));
+        self.go(wheel, 0.0, |on| on.selection.apply(to, &on.drawn));
         // Nothing further that way: this is the end.
         if last || self.selection.caret(&self.drawn) == before {
             self.trip = None;

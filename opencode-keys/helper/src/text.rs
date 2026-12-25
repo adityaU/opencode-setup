@@ -34,10 +34,12 @@ pub struct Block {
     text: String,
     cells: Vec<Cell>,
     units: usize,
+    /// Part of a clickable row, such as a tool call's header, which is copied as one.
+    in_row: bool,
 }
 
 impl Block {
-    pub fn new(text: String) -> Option<Self> {
+    pub fn new(text: String, in_row: bool) -> Option<Self> {
         let mut unit = 0;
         let cells: Vec<Cell> = text
             .grapheme_indices(true)
@@ -52,7 +54,13 @@ impl Block {
                 cell
             })
             .collect();
-        (!cells.is_empty()).then_some(Self { text, cells, units: unit })
+        (!cells.is_empty()).then_some(Self { text, cells, units: unit, in_row })
+    }
+
+    /// One that the cursor takes in a single step, as nobody knows where its characters are.
+    pub fn whole(text: String, in_row: bool) -> Self {
+        let units = text.encode_utf16().count();
+        Self { text, cells: vec![Cell { byte: 0, unit: 0, kind: Kind::Word }], units, in_row }
     }
 
     fn last(&self) -> usize {
@@ -158,10 +166,25 @@ impl Selection {
         self.head.block < NEAR || self.head.block + NEAR >= self.blocks.len()
     }
 
-    /// The block under the cursor: its text and where it is drawn.
-    pub fn block(&self, ruler: &impl Ruler) -> Option<(&str, Rect)> {
-        let block = self.blocks.get(self.head.block)?;
-        Some((&block.text, ruler.bounds(self.head.block, 0..block.units)?))
+    /// The block under the cursor, or the whole row it is part of: its text and where it is drawn.
+    pub fn block(&self, ruler: &impl Ruler) -> Option<(String, Rect)> {
+        let at = self.head.block;
+        let block = self.blocks.get(at)?;
+        let area = ruler.bounds(at, 0..block.units)?;
+        if !block.in_row {
+            return Some((block.text.clone(), area));
+        }
+        let row = self.row(self.head, ruler).map_or(at..=at, |(from, to)| from.block..=to.block);
+        let (mut text, mut around) = (String::new(), area);
+        for index in row {
+            let Some(part) = self.blocks.get(index).filter(|part| part.in_row) else { continue };
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&part.text);
+            around = ruler.bounds(index, 0..part.units).map_or(around, |area| around.union(area));
+        }
+        Some((text, around))
     }
 
     /// Puts the cursor at the start of the drawn line nearest to a height.
@@ -190,7 +213,9 @@ impl Selection {
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(index, block)| Some((index, block, ruler.shown(index, ruler.bounds(index, 0..block.units)?)?)))
+            .filter_map(|(index, block)| {
+                Some((index, block, ruler.shown(index, ruler.bounds(index, 0..block.units)?)?))
+            })
             .filter(|(.., area)| !area.is_empty())
             .min_by(|(.., a), (.., b)| away(*a).total_cmp(&away(*b)).then(beside(*a).total_cmp(&beside(*b))))?;
         // Lines scrolled out of the block's box are drawn over what is around it.
@@ -253,13 +278,14 @@ impl Selection {
                 }
                 Some(self.run(at, Self::before))
             }
-            Motion::LineStart => Some(Pos { cell: self.line(head, ruler)?.start, ..head }),
+            Motion::LineStart => Some(self.row(head, ruler)?.0),
             Motion::LineEnd => {
-                let block = self.blocks.get(head.block)?;
-                let line = self.line(head, ruler)?;
+                let last = self.row(head, ruler)?.1;
+                let block = self.blocks.get(last.block)?;
+                let line = self.line(last, ruler)?;
                 // The line break itself isn't a place to stop at.
                 let end = line.clone().rev().find(|&cell| block.cells.get(cell).is_some_and(|c| c.kind != Kind::Space));
-                Some(Pos { cell: end.unwrap_or(line.start), ..head })
+                Some(Pos { cell: end.unwrap_or(line.start), ..last })
             }
             Motion::BlockBack => {
                 let block = if head.cell > 0 { head.block } else { head.block.checked_sub(1)? };
@@ -330,13 +356,76 @@ impl Selection {
         let near = if down { Some(line + 1) } else { line.checked_sub(1) };
         let (block, cells) = match near.and_then(|line| self.line_cells(head.block, line, ruler)) {
             Some(cells) => (head.block, cells),
-            None if down => (head.block + 1, self.line(Pos { block: head.block + 1, cell: 0 }, ruler)?),
-            None => {
-                let above = head.block.checked_sub(1)?;
-                (above, self.line(Pos { block: above, cell: self.blocks.get(above)?.last() }, ruler)?)
-            }
+            None => self.beyond(down, ruler)?,
         };
         self.column(block, cells, ruler)
+    }
+
+    /// The nearest line below or above the cursor's in another block. Of the texts on that line it is the one at
+    /// the column the cursor keeps to; those on the cursor's own line are passed.
+    fn beyond(&self, down: bool, ruler: &impl Ruler) -> Option<(usize, Range<usize>)> {
+        let here = self.area(self.head.block, self.line(self.head, ruler)?, ruler);
+        let goal = self.goal.unwrap_or_default();
+        let away = |area: Rect| (area.x - goal).max(goal - area.right()).max(0.0);
+        let mut best: Option<(usize, Range<usize>, Rect)> = None;
+        let mut index = self.head.block;
+        loop {
+            index = if down {
+                index + 1
+            } else if let Some(above) = index.checked_sub(1) {
+                above
+            } else {
+                break;
+            };
+            if index >= self.blocks.len() {
+                break;
+            }
+            // A text that is gone from the page is passed too.
+            let Some((cells, area)) = self.edge(index, down, ruler) else { continue };
+            match &best {
+                None if here.is_some_and(|here| area.is_beside(here)) => {}
+                None => best = Some((index, cells, area)),
+                Some((.., first)) if !area.is_beside(*first) => break,
+                Some((.., known)) if away(area) < away(*known) => best = Some((index, cells, area)),
+                Some(_) => {}
+            }
+        }
+        best.map(|(index, cells, _)| (index, cells))
+    }
+
+    /// The first or last line of a block.
+    fn edge(&self, block: usize, first: bool, ruler: &impl Ruler) -> Option<(Range<usize>, Rect)> {
+        let cell = if first { 0 } else { self.blocks.get(block)?.last() };
+        let cells = self.line(Pos { block, cell }, ruler)?;
+        let area = self.area(block, cells.clone(), ruler)?;
+        Some((cells, area))
+    }
+
+    fn area(&self, block: usize, cells: Range<usize>, ruler: &impl Ruler) -> Option<Rect> {
+        let text = self.blocks.get(block)?;
+        ruler.bounds(block, text.unit(cells.start)..text.unit(cells.end))
+    }
+
+    /// The first and last character of the line `at` is on, with the texts beside it, as in a tool call's header.
+    fn row(&self, at: Pos, ruler: &impl Ruler) -> Option<(Pos, Pos)> {
+        let cells = self.line(at, ruler)?;
+        let mut from = Pos { cell: cells.start, ..at };
+        let mut to = Pos { cell: cells.end.saturating_sub(1), ..at };
+        let Some(area) = self.area(at.block, cells, ruler) else {
+            return Some((from, to));
+        };
+        let beside = |block: usize, first: bool| {
+            self.edge(block, first, ruler).filter(|(_, other)| other.is_beside(area)).map(|(cells, _)| cells)
+        };
+        while let Some(block) = from.block.checked_sub(1)
+            && let Some(cells) = beside(block, false)
+        {
+            from = Pos { block, cell: cells.start };
+        }
+        while let Some(cells) = beside(to.block + 1, true) {
+            to = Pos { block: to.block + 1, cell: cells.end.saturating_sub(1) };
+        }
+        Some((from, to))
     }
 
     /// The character of a line at the column the cursor keeps to.
@@ -357,8 +446,10 @@ impl Selection {
         let (mut from, mut to) = (self.anchor.min(self.head), self.anchor.max(self.head));
         to.cell += 1;
         if self.lines {
-            from.cell = self.line(from, ruler).map_or(from.cell, |line| line.start);
-            to.cell = self.line(Pos { cell: to.cell - 1, ..to }, ruler).map_or(to.cell, |line| line.end);
+            from = self.row(from, ruler).map_or(from, |(start, _)| start);
+            to = self
+                .row(Pos { cell: to.cell - 1, ..to }, ruler)
+                .map_or(to, |(_, end)| Pos { cell: end.cell + 1, ..end });
         }
         (from, to)
     }
@@ -375,10 +466,17 @@ impl Selection {
 
     pub fn text(&self, ruler: &impl Ruler) -> String {
         let mut out = String::new();
-        for (_, block, cells) in self.parts(ruler) {
+        let mut above: Option<Rect> = None;
+        for (index, block, cells) in self.parts(ruler) {
+            let first = self.edge(index, true, ruler).map(|(_, area)| area);
             if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
+                out.push(if above.zip(first).is_some_and(|(above, first)| above.is_beside(first)) {
+                    ' '
+                } else {
+                    '\n'
+                });
             }
+            above = self.edge(index, false, ruler).map(|(_, area)| area);
             out.push_str(block.text.get(block.byte(cells.start)..block.byte(cells.end)).unwrap_or_default());
         }
         out.truncate(out.trim_end_matches('\n').len());
@@ -412,7 +510,9 @@ impl Selection {
     pub fn caret(&self, ruler: &impl Ruler) -> Option<Rect> {
         let block = self.blocks.get(self.head.block)?;
         let units = block.unit(self.head.cell)..block.unit(self.head.cell + 1);
-        ruler.bounds(self.head.block, units).map(|area| Rect { w: area.w.max(2.0), ..area })
+        // On a text taken as a whole it stands at the start.
+        let widest = if block.cells.len() == 1 && block.units > 1 { 8.0 } else { f64::MAX };
+        ruler.bounds(self.head.block, units).map(|area| Rect { w: area.w.clamp(2.0, widest), ..area })
     }
 }
 
@@ -437,7 +537,7 @@ mod tests {
         }
 
         fn select(&self, start: usize) -> Selection {
-            let blocks = self.0.iter().filter_map(|text| Block::new((*text).to_owned())).collect();
+            let blocks = self.0.iter().filter_map(|text| Block::new((*text).to_owned(), false)).collect();
             Selection::new(blocks, start).expect_block()
         }
     }
@@ -587,7 +687,7 @@ mod tests {
             assert_eq!(selection.text(&page), expected, "at {y}");
         }
         assert_eq!(selection.ends(), [1, 1]);
-        assert_eq!(selection.block(&page).map(|(text, _)| text), Some("after"));
+        assert_eq!(selection.block(&page).map(|(text, _)| text).as_deref(), Some("after"));
     }
 
     #[test]
@@ -596,7 +696,7 @@ mod tests {
         let old = Page(vec!["one two", "after"]);
         let mut selection = old.select(0);
         selection.apply(Motion::WordEnd, &old);
-        let blocks = page.0.iter().filter_map(|text| Block::new((*text).to_owned())).collect();
+        let blocks = page.0.iter().filter_map(|text| Block::new((*text).to_owned(), false)).collect();
         let again = selection.moved(blocks, |block| Some(block + 1));
         assert_eq!(again.map(|selection| selection.text(&page)).as_deref(), Some("one"));
         assert!(selection.moved(Vec::new(), Some).is_none());
@@ -623,5 +723,95 @@ mod tests {
         assert_eq!(selection.text(&page), "bc");
         selection.restart();
         assert_eq!(selection.text(&page), "b");
+    }
+
+    /// Texts with a place each: a paragraph, a header of three texts, a header known by name, and one more row.
+    struct Rows(Page, Vec<Rect>);
+
+    impl Rows {
+        fn new() -> (Self, Selection) {
+            let at = |x: f64, y: f64, w: f64| Rect { x, y, w, h: 20.0 };
+            let texts = vec!["before", "Edited", "shape.rs", "+3", "Used html", "Read", "a.txt", "after"];
+            let places = vec![
+                at(0.0, 0.0, 60.0),
+                at(20.0, 40.0, 60.0),
+                at(100.0, 40.0, 80.0),
+                at(400.0, 42.0, 20.0),
+                at(0.0, 80.0, 500.0),
+                at(20.0, 120.0, 40.0),
+                at(100.0, 120.0, 50.0),
+                at(0.0, 160.0, 50.0),
+            ];
+            let blocks = texts.iter().enumerate().filter_map(|(index, text)| match index {
+                4 => Some(Block::whole((*text).to_owned(), true)),
+                _ => Block::new((*text).to_owned(), (1..7).contains(&index)),
+            });
+            let selection = Selection::new(blocks.collect(), 0).expect_block();
+            (Self(Page(texts), places), selection)
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    impl Ruler for Rows {
+        fn line_of(&self, block: usize, unit: usize) -> Option<usize> {
+            self.0.line_of(block, unit)
+        }
+
+        fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>> {
+            self.0.line_range(block, line)
+        }
+
+        fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect> {
+            let area = *self.1.get(block)?;
+            Some(if block == 4 {
+                area
+            } else {
+                Rect { x: area.x + units.start as f64 * 10.0, w: units.len() as f64 * 10.0, ..area }
+            })
+        }
+
+        fn shown(&self, _block: usize, area: Rect) -> Option<Rect> {
+            Some(area)
+        }
+    }
+
+    #[test]
+    fn headers_are_one_row() {
+        let (page, mut on) = Rows::new();
+        let mut seen = Vec::new();
+        for motion in [Motion::Down; 5] {
+            on.apply(motion, &page);
+            on.restart();
+            seen.push(on.block(&page).map(|(text, _)| text).unwrap_or_default());
+        }
+        assert_eq!(seen, ["Edited shape.rs +3", "Used html", "Read a.txt", "after", "after"]);
+        // Up again, at the column of the name
+        on.apply(Motion::Up, &page);
+        on.apply(Motion::LineEnd, &page);
+        assert_eq!(on.at(), 6);
+        on.apply(Motion::Up, &page);
+        assert_eq!(on.at(), 4);
+        on.apply(Motion::Up, &page);
+        assert_eq!(on.at(), 2);
+        on.apply(Motion::LineEnd, &page);
+        assert_eq!(on.at(), 3);
+        on.apply(Motion::LineStart, &page);
+        assert_eq!(on.at(), 1);
+    }
+
+    #[test]
+    fn headers_are_selected() {
+        let (page, mut on) = Rows::new();
+        on.apply(Motion::Down, &page);
+        on.apply(Motion::WordNext, &page);
+        on.restart();
+        on.apply(Motion::WordEnd, &page);
+        assert_eq!(on.text(&page), "shape");
+        on.toggle_lines();
+        assert_eq!(on.text(&page), "Edited shape.rs +3");
+        on.apply(Motion::Down, &page);
+        assert_eq!(on.text(&page), "Edited shape.rs +3\nUsed html");
+        assert_eq!(on.areas(ALL, &page).len(), 4);
+        assert_eq!(on.caret(&page).map(|area| area.w), Some(8.0));
     }
 }

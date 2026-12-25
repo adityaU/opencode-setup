@@ -54,7 +54,7 @@ export function renderTurnSummary(view: View, props: TurnSummaryProps): UiNode |
     ui.row(
       {
         w: "full", minH: narrow ? 44 : 36, px: 12, py: 6, gap: 8, align: "center", role: "button", cursor: "pointer",
-        hover: "surface-hover", press: "surface-press", label: `${title} in this turn`, onPress: view.Handler(props.onToggle),
+        hover: "surface-hover", press: "surface-press", onPress: view.Handler(props.onToggle),
       },
       [
         ui.icon("branch", { size: 14, color: "icon-base" }),
@@ -79,7 +79,7 @@ export function renderTurnSummary(view: View, props: TurnSummaryProps): UiNode |
         ui.row(
           {
             key: `file:${file.path}`, w: "full", minH: narrow ? 44 : 32, px: 12, py: 5, gap: 8, align: "center", role: "button",
-            cursor: "pointer", hover: "surface-hover", press: "surface-press", label: `Changes in ${base}`,
+            cursor: "pointer", hover: "surface-hover", press: "surface-press",
             onPress: view.Handler(() => props.onFile(file)),
           },
           [
@@ -102,7 +102,7 @@ export function renderTurnSummary(view: View, props: TurnSummaryProps): UiNode |
         ui.row(
           {
             key: `fail:${i}`, w: "full", minH: narrow ? 44 : 32, px: 12, py: 5, gap: 8, align: "center", role: "button",
-            cursor: "pointer", hover: "surface-hover", press: "surface-press", label: `Go to the failed step: ${failure.what}`,
+            cursor: "pointer", hover: "surface-hover", press: "surface-press",
             onPress: view.Handler(() => props.onFailure(failure.msg)),
           },
           [

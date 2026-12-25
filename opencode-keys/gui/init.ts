@@ -64,7 +64,7 @@ const HELP: [keys: string, what: string][] = [
   ["h j k l", "Move the cursor. Also w b e, 0 $, { }"],
   ["d  u", "Half a page down, up"],
   ["gg  G", "Top, bottom"],
-  ["y", "Copy the marked paragraph or code block"],
+  ["y", "Copy the marked paragraph, code block or tool header"],
   ["v  V", "Select text or whole lines, then y copies. o goes to the other end"],
   ["s", "Put the cursor anywhere by its letters"],
   ["f", "Click anything by its letters. In a web page this needs our browser extension"],
