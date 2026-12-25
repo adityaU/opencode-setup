@@ -37,8 +37,6 @@ const WHAT: Record<Pick, string> = {
 }
 
 const HELP: [keys: string, what: string][] = [
-  ["Esc", "Leave the message box. OpenCode also stops a running reply"],
-  ["Ctrl+[", "Leave it and let the reply run"],
   ["i", "Back to the message box"],
   ["f", "Click anything by its letters"],
   ["j  k", "Scroll down, up"],
@@ -56,6 +54,7 @@ const BAR = Object.freeze({ px: 12, py: 6, radius: 99, gap: 8, fill: "surface-in
 const CARD = Object.freeze({ pad: 16, radius: 12, gap: 8, fill: "bg-strong", border: "border-base" })
 
 export default plugin.defineWindow((ctx) => {
+  const Commands = ctx.GetService("Commands")
   const Composer = ctx.GetService("Composer")
   const Layout = ctx.GetService("Layout")
   const Process = ctx.GetService("Process")
@@ -232,11 +231,21 @@ export default plugin.defineWindow((ctx) => {
       ui.row(BAR, [ui.text(text, { size: 12, weight: "medium", color: "bg-base" })]),
     ])
 
+  // OpenCode's own stop shortcut is Escape until the user moves it in Settings > Shortcuts
+  const leaving = (): typeof HELP => {
+    const stop = Commands.Keybind("prompt.stop")
+    if (stop !== "⎋") return [["Esc", "Leave the message box"], ...(stop ? [[stop, "Stop the reply"] as [string, string]] : [])]
+    return [
+      ["Esc", "Leave the message box. OpenCode also stops a running reply"],
+      ["Ctrl+[", "Leave it and let the reply run"],
+    ]
+  }
+
   const help = () =>
     ui.row({ key: "help", pin: { left: 0, right: 0, top: 96 }, justify: "center" }, [
       ui.col(CARD, { w: 440, label: "Keyboard navigation" }, [
         ui.text("Keyboard navigation", { size: 14, weight: "semibold", color: "text-strong" }),
-        ...HELP.map(([keys, what]) =>
+        ...[...leaving(), ...HELP].map(([keys, what]) =>
           ui.row({ gap: 12, align: "start" }, [
             ui.text(keys, { size: 12, mono: true, w: 64, color: "text-strong" }),
             ui.text(what, { size: 12, color: "text-base", grow: 1, wrap: true }),
