@@ -5,5 +5,5 @@ version = "0.1.0"
 contract = "1.23"
 entry = "init.ts"
 os = ["macos"]
-capabilities = ["process"]
-description = "Vimium-style keys: f shows letters to click anything, j and k scroll, y and v copy text, Escape leaves the message box."
+capabilities = ["process", "terminal"]
+description = "Vimium-style keys: Escape leaves the message box, then a cursor moves with h j k l, y and v copy text, f clicks by letters, and Ctrl-h/l moves between columns."

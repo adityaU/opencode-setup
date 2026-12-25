@@ -1,6 +1,7 @@
 //! Reads what the app shows from its accessibility tree: things to click, texts and scrolling parts.
 
 use crate::geometry::Rect;
+use crate::protocol::Field;
 use axuielement::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue};
 use std::time::Duration;
 
@@ -8,6 +9,8 @@ use std::time::Duration;
 const MIN_SIDE: f64 = 4.0;
 /// Parts at least this high are worth scrolling; the message box isn't.
 const MIN_SCROLL: f64 = 120.0;
+/// A hidden sidebar leaves a strip at the window's edge.
+const MIN_PANE: f64 = 60.0;
 /// Rows of buttons and chips scroll too, but nesting this deep is a loop.
 const MAX_DEPTH: usize = 200;
 
@@ -36,12 +39,53 @@ enum Role {
 impl Role {
     fn parse(name: &str) -> Self {
         match name {
-            "AXButton" | "AXLink" | "AXRadioButton" | "AXCheckBox" | "AXPopUpButton" | "AXMenuButton"
-            | "AXMenuItem" | "AXDisclosureTriangle" | "AXSwitch" | "AXSlider" => Self::Control,
+            "AXButton"
+            | "AXLink"
+            | "AXRadioButton"
+            | "AXCheckBox"
+            | "AXPopUpButton"
+            | "AXMenuButton"
+            | "AXMenuItem"
+            | "AXDisclosureTriangle"
+            | "AXSwitch"
+            | "AXSlider" => Self::Control,
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => Self::Field,
             "AXStaticText" => Self::Text,
             "AXScrollArea" => Self::Scroll,
             _ => Self::Other,
+        }
+    }
+}
+
+/// The window's columns, left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Sidebar,
+    /// The conversation, and any page without columns.
+    Main,
+    Side,
+}
+
+/// What an element's identifier says about it.
+enum Mark {
+    Pane(Pane),
+    /// The panel showing a terminal, with the terminal's id.
+    Terminal(String),
+    /// A button for a session, or for one of its parts.
+    Session(String),
+    None,
+}
+
+impl Mark {
+    fn parse(id: &str) -> Self {
+        if let Some(panel) = id.strip_prefix("js:terminal:panel:") {
+            return panel.rsplit(':').next().map_or(Self::None, |id| Self::Terminal(id.to_owned()));
+        }
+        match id {
+            "sidebar" => Self::Pane(Pane::Sidebar),
+            "side-region" => Self::Pane(Pane::Side),
+            _ if id.contains("ses_") => Self::Session(id.to_owned()),
+            _ => Self::None,
         }
     }
 }
@@ -67,6 +111,15 @@ impl Click {
 pub struct Target {
     pub click: Click,
     pub area: Rect,
+    pub pane: Pane,
+    /// Names the session it is for, among other things.
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Region {
+    pub area: Rect,
+    pub pane: Pane,
 }
 
 #[derive(Debug)]
@@ -78,6 +131,7 @@ pub struct Text {
     pub area: Option<Rect>,
     /// The scrolling part it is in.
     pub region: Option<Rect>,
+    pub pane: Pane,
 }
 
 #[derive(Debug, Default)]
@@ -85,11 +139,15 @@ pub struct Scan {
     pub window: Rect,
     pub targets: Vec<Target>,
     pub texts: Vec<Text>,
-    pub regions: Vec<Rect>,
+    pub regions: Vec<Region>,
+    pub panes: Vec<Region>,
+    /// The terminal showing in the side panel.
+    pub terminal: Option<String>,
 }
 
 struct Node {
     role: Role,
+    mark: Mark,
     frame: Rect,
     children: Vec<AXUIElement>,
 }
@@ -97,11 +155,17 @@ struct Node {
 impl Node {
     fn read(element: &AXUIElement) -> Option<Self> {
         let values = element
-            .copy_multiple_attribute_values(&["AXRole", "AXFrame", "AXChildren"], AXCopyMultipleAttributeOptions::NONE)
+            .copy_multiple_attribute_values(
+                &["AXRole", "AXFrame", "AXChildren", "AXIdentifier"],
+                AXCopyMultipleAttributeOptions::NONE,
+            )
             .ok()?;
-        let [role, frame, children] = values.as_slice() else { return None };
+        let [role, frame, children, id] = values.as_slice() else {
+            return None;
+        };
         Some(Self {
             role: role.as_string().as_deref().map_or(Role::Other, Role::parse),
+            mark: id.as_string().as_deref().map_or(Mark::None, Mark::parse),
             frame: frame.as_rect().map(rect).unwrap_or_default(),
             children: children
                 .as_array()
@@ -113,6 +177,34 @@ impl Node {
 
 pub fn rect(from: axuielement::AXRect) -> Rect {
     Rect { x: from.origin.x, y: from.origin.y, w: from.size.width, h: from.size.height }
+}
+
+/// The text field the keyboard is in, if it is in one.
+pub fn focused_field(app: &AXUIElement) -> Option<Field> {
+    let focused = app.element_attribute("AXFocusedUIElement").ok()??;
+    let role = focused.string_attribute("AXRole").ok()??;
+    if Role::parse(&role) != Role::Field {
+        return None;
+    }
+    let id = focused.string_attribute("AXIdentifier").ok().flatten();
+    Some(if id.as_deref() == Some("terminal-rows") {
+        Field::Terminal { id: terminal_around(focused) }
+    } else {
+        Field::Text
+    })
+}
+
+fn terminal_around(mut element: AXUIElement) -> Option<String> {
+    const LEVELS: usize = 4;
+    for _ in 0..LEVELS {
+        element = element.element_attribute("AXParent").ok()??;
+        if let Some(id) = element.string_attribute("AXIdentifier").ok().flatten()
+            && let Mark::Terminal(id) = Mark::parse(&id)
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// The window the keyboard is in.
@@ -131,6 +223,7 @@ struct Walk {
 /// What is known on the way down.
 #[derive(Clone, Copy)]
 struct Place {
+    pane: Pane,
     clip: Rect,
     region: Option<Rect>,
     depth: usize,
@@ -138,20 +231,33 @@ struct Place {
 
 impl Walk {
     fn visit(&mut self, element: AXUIElement, place: Place) {
-        let Some(node) = Node::read(&element) else { return };
+        let Some(node) = Node::read(&element) else {
+            return;
+        };
         let area = node.frame.intersect(place.clip).filter(|area| area.w >= MIN_SIDE && area.h >= MIN_SIDE);
         // Rows scrolled away are skipped with all they hold. Groups may have no size of their own.
         if area.is_none() && !node.frame.is_empty() && self.want != Want::AllText {
             return;
         }
         let mut inside = Place { depth: place.depth + 1, ..place };
+        let mut session = None;
+        match node.mark {
+            Mark::Pane(pane) => {
+                inside.pane = pane;
+                let shown = area.filter(|area| area.w >= MIN_PANE);
+                self.scan.panes.extend(shown.map(|area| Region { area, pane }));
+            }
+            Mark::Terminal(id) if place.pane == Pane::Side && area.is_some() => self.scan.terminal = Some(id),
+            Mark::Session(id) => session = Some(id),
+            Mark::Terminal(_) | Mark::None => {}
+        }
         match node.role {
             Role::Scroll => {
                 let Some(area) = area else { return };
                 inside.clip = area;
                 if area.h >= MIN_SCROLL {
                     inside.region = Some(area);
-                    self.scan.regions.push(area);
+                    self.scan.regions.push(Region { area, pane: place.pane });
                 }
             }
             Role::Control | Role::Field => {
@@ -159,7 +265,7 @@ impl Walk {
                     && let Some(area) = area
                 {
                     let click = if node.role == Role::Field { Click::Focus(element) } else { Click::Press(element) };
-                    self.click(click, area);
+                    self.click(Target { click, area, pane: place.pane, session });
                 }
                 // A button's label is not text to copy, and it holds nothing else to click.
                 if node.role == Role::Field || self.want != Want::Clickable {
@@ -173,7 +279,14 @@ impl Walk {
                     && let Ok(Some(value)) = element.string_attribute("AXValue")
                     && !value.trim().is_empty()
                 {
-                    self.scan.texts.push(Text { element, value, frame: node.frame, area, region: place.region });
+                    self.scan.texts.push(Text {
+                        element,
+                        value,
+                        frame: node.frame,
+                        area,
+                        region: place.region,
+                        pane: place.pane,
+                    });
                 }
                 return;
             }
@@ -182,7 +295,7 @@ impl Walk {
                     && let Some(area) = area
                     && element.action_names().is_ok_and(|names| names.iter().any(|name| name == "AXPress"))
                 {
-                    self.click(Click::Press(element), area);
+                    self.click(Target { click: Click::Press(element), area, pane: place.pane, session });
                 }
             }
         }
@@ -193,9 +306,9 @@ impl Walk {
         }
     }
 
-    fn click(&mut self, click: Click, area: Rect) {
-        if !self.scan.targets.iter().rev().take(8).any(|known| known.area.is_near(area)) {
-            self.scan.targets.push(Target { click, area });
+    fn click(&mut self, target: Target) {
+        if !self.scan.targets.iter().rev().take(8).any(|known| known.area.is_near(target.area)) {
+            self.scan.targets.push(target);
         }
     }
 }
@@ -216,9 +329,11 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
             std::thread::sleep(Duration::from_millis(40));
         }
         let Some(window) = window(app) else { continue };
-        let Some(node) = Node::read(&window) else { continue };
+        let Some(node) = Node::read(&window) else {
+            continue;
+        };
         let mut walk = Walk { want, scan: Scan { window: node.frame, ..Scan::default() } };
-        let place = Place { clip: node.frame, region: None, depth: 0 };
+        let place = Place { pane: Pane::Main, clip: node.frame, region: None, depth: 0 };
         // The window's own children are the page and its traffic lights; only the page has more inside.
         for child in node.children {
             if matches!(Node::read(&child), Some(child) if child.role == Role::Other && !child.children.is_empty()) {

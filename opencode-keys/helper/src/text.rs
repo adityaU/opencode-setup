@@ -105,7 +105,7 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// `None` when there is no such block.
+    /// At the start of a block. `None` when there is no such block.
     pub fn new(blocks: Vec<Block>, start: usize) -> Option<Self> {
         let at = Pos { block: start, cell: 0 };
         (start < blocks.len()).then_some(Self { blocks, anchor: at, head: at, lines: false, goal: None })
@@ -128,6 +128,74 @@ impl Selection {
     pub fn restart(&mut self) {
         self.anchor = self.head;
         self.lines = false;
+    }
+
+    /// The same places in blocks read again. `moved` tells where an old block is now.
+    pub fn moved(&self, blocks: Vec<Block>, moved: impl Fn(usize) -> Option<usize>) -> Option<Self> {
+        let place = |at: Pos| {
+            let block = moved(at.block)?;
+            Some(Pos { block, cell: at.cell.min(blocks.get(block)?.last()) })
+        };
+        let (anchor, head) = (place(self.anchor)?, place(self.head)?);
+        Some(Self { blocks, anchor, head, lines: self.lines, goal: self.goal })
+    }
+
+    /// The blocks the selection starts and ends in.
+    pub fn ends(&self) -> [usize; 2] {
+        [self.anchor.block, self.head.block]
+    }
+
+    /// Whether the cursor is so close to an end that there may be more text beyond it.
+    pub fn near_end(&self) -> bool {
+        const NEAR: usize = 2;
+        self.head.block < NEAR || self.head.block + NEAR >= self.blocks.len()
+    }
+
+    /// The block under the cursor: its text and where it is drawn.
+    pub fn block(&self, ruler: &impl Ruler) -> Option<(&str, Rect)> {
+        let block = self.blocks.get(self.head.block)?;
+        Some((&block.text, ruler.bounds(self.head.block, 0..block.units)?))
+    }
+
+    /// Puts the cursor at the start of the drawn line nearest to a height.
+    pub fn begin(&mut self, y: f64, ruler: &impl Ruler) {
+        self.goal = Some(0.0);
+        self.reach(y, ruler);
+        self.goal = None;
+        self.restart();
+    }
+
+    /// Puts the cursor on the drawn line nearest to a height, at the column it keeps to.
+    pub fn reach(&mut self, y: f64, ruler: &impl Ruler) {
+        if self.goal.is_none() {
+            self.goal = self.caret(ruler).map(|area| area.x);
+        }
+        if let Some(to) = self.nearest(y, ruler) {
+            self.head = to;
+        }
+    }
+
+    fn nearest(&self, y: f64, ruler: &impl Ruler) -> Option<Pos> {
+        let away = |area: Rect| (area.y - y).max(y - area.bottom()).max(0.0);
+        let goal = self.goal.unwrap_or_default();
+        let beside = |area: Rect| (area.x - goal).max(goal - area.right()).max(0.0);
+        let (index, block, _) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| Some((index, block, ruler.bounds(index, 0..block.units)?)))
+            .filter(|(.., area)| !area.is_empty())
+            .min_by(|(.., a), (.., b)| away(*a).total_cmp(&away(*b)).then(beside(*a).total_cmp(&beside(*b))))?;
+        let (mut low, mut high) = (0, ruler.line_of(index, block.unit(block.last()))?);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if ruler.bounds(index, ruler.line_range(index, middle)?)?.bottom() <= y {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.column(index, self.line_cells(index, low, ruler)?, ruler)
     }
 
     pub fn apply(&mut self, motion: Motion, ruler: &impl Ruler) {
@@ -259,6 +327,11 @@ impl Selection {
                 (above, self.line(Pos { block: above, cell: self.blocks.get(above)?.last() }, ruler)?)
             }
         };
+        self.column(block, cells, ruler)
+    }
+
+    /// The character of a line at the column the cursor keeps to.
+    fn column(&self, block: usize, cells: Range<usize>, ruler: &impl Ruler) -> Option<Pos> {
         let text = self.blocks.get(block)?;
         let goal = self.goal.unwrap_or_default();
         let (mut low, mut high) = (cells.start, cells.end.saturating_sub(1));
@@ -309,9 +382,13 @@ impl Selection {
         for (index, block, cells) in self.parts(ruler) {
             let units = block.unit(cells.start)..block.unit(cells.end);
             let seen = ruler.bounds(index, units.clone()).and_then(|area| area.intersect(clip));
-            let (Some(_), Some(first)) = (seen, ruler.line_of(index, units.start)) else { continue };
+            let (Some(_), Some(first)) = (seen, ruler.line_of(index, units.start)) else {
+                continue;
+            };
             for line in first.. {
-                let Some(range) = ruler.line_range(index, line) else { break };
+                let Some(range) = ruler.line_range(index, line) else {
+                    break;
+                };
                 if range.is_empty() || range.start >= units.end {
                     break;
                 }
@@ -411,7 +488,10 @@ mod tests {
         assert_eq!(after(&page, 0, &[Motion::WordEnd]), "let");
         assert_eq!(after(&page, 0, &[Motion::WordNext]), "let t");
         assert_eq!(after(&page, 0, &[Motion::WordEnd, Motion::WordEnd]), "let timer");
-        assert_eq!(after(&page, 0, &[Motion::WordNext, Motion::WordNext, Motion::WordNext, Motion::WordNext]), "let timer = go(");
+        assert_eq!(
+            after(&page, 0, &[Motion::WordNext, Motion::WordNext, Motion::WordNext, Motion::WordNext]),
+            "let timer = go("
+        );
         assert_eq!(after(&page, 1, &[Motion::WordBack]), ");\nn");
         assert_eq!(after(&page, 1, &[Motion::WordNext, Motion::WordNext]), "next o");
     }
@@ -443,6 +523,31 @@ mod tests {
         selection.apply(Motion::BlockNext, &page);
         assert_eq!(selection.text(&page), "one\nlonger line\nab\nafter");
         assert_eq!(selection.areas(ALL, &page).len(), 4);
+    }
+
+    #[test]
+    fn reaches_heights() {
+        let page = Page(vec!["one\nlonger line\nab", "after"]);
+        let mut selection = page.select(0);
+        for (y, expected) in [(25.0, "l"), (-50.0, "o"), (50.0, "a"), (150.0, "a"), (900.0, "a")] {
+            selection.reach(y, &page);
+            selection.restart();
+            assert_eq!(selection.text(&page), expected, "at {y}");
+        }
+        assert_eq!(selection.ends(), [1, 1]);
+        assert_eq!(selection.block(&page).map(|(text, _)| text), Some("after"));
+    }
+
+    #[test]
+    fn stays_put_when_read_again() {
+        let page = Page(vec!["new", "one two", "after"]);
+        let old = Page(vec!["one two", "after"]);
+        let mut selection = old.select(0);
+        selection.apply(Motion::WordEnd, &old);
+        let blocks = page.0.iter().filter_map(|text| Block::new((*text).to_owned())).collect();
+        let again = selection.moved(blocks, |block| Some(block + 1));
+        assert_eq!(again.map(|selection| selection.text(&page)).as_deref(), Some("one"));
+        assert!(selection.moved(Vec::new(), Some).is_none());
     }
 
     #[test]

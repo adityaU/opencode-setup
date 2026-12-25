@@ -394,6 +394,8 @@ export default plugin.defineWindow((ctx) => {
     openTab: (sessionID: string) => openNeovimTab(sessionID),
     /** Moves the keyboard to the session's Neovim; false when none is known. */
     focus: (sessionID: string) => enterNvim(sessionID, "l"),
+    /** The terminal the session's Neovim runs in. */
+    terminal: (sessionID: string) => attached.get(sessionID)?.terminal ?? paneIds.Get()[sessionID],
   })
 
   ctx.AddSlot({

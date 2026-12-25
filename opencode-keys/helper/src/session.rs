@@ -1,48 +1,28 @@
-//! What is on screen now and what each key does with it.
+//! Which mode the keys are in, and what each does.
 
+use crate::escape::Watch;
 use crate::geometry::Rect;
 use crate::labels::labels;
-use crate::protocol::{Area, Distance, Event, Hint, Pick, Request, Toward};
-use crate::scan::{self, Click, Scan, Text, Want};
-use crate::text::{Block, Motion, Ruler, Selection};
+use crate::list::{List, Place};
+use crate::protocol::{Event, Field, Hint, Pick, Request, Toward};
+use crate::reading::{Frame, Look, Outcome, Reading, Start};
+use crate::scan::{self, Click, Pane, Region, Scan, Text, Want};
 use crate::wheel::Wheel;
-use axuielement::{AXRange, AXUIElement, AXValue};
-use std::ops::Range;
+use axuielement::AXUIElement;
 use std::time::{Duration, Instant};
 
-/// How far j and k go.
-const LINE: f64 = 60.0;
-/// Far enough for any conversation's start or end.
-const EDGE: f64 = 2_000_000.0;
-
-/// From screen points to the overlay's.
-#[derive(Debug, Clone, Copy)]
-struct Frame {
-    window: Rect,
-    scale: f64,
-}
-
-impl Frame {
-    fn new(window: Rect, width: f64) -> Self {
-        let scale = if width > 0.0 && window.w > 0.0 { width / window.w } else { 1.0 };
-        Self { window, scale }
-    }
-
-    fn area(self, from: Rect) -> Area {
-        [
-            (from.x - self.window.x) * self.scale,
-            (from.y - self.window.y) * self.scale,
-            from.w * self.scale,
-            from.h * self.scale,
-        ]
-    }
-}
+/// While the page moves the cursor is redrawn each frame; at rest a glance now and then is enough.
+const MOVING: Duration = Duration::from_millis(16);
+const RESTING: Duration = Duration::from_millis(120);
+const ELSEWHERE: Duration = Duration::from_millis(300);
+/// Another app is in front, but the window may still show beside it.
+const BEHIND: Duration = Duration::from_millis(700);
 
 enum Goal {
     Click(Click),
     Copy(String),
-    Select(Text),
-    Region(Rect),
+    Cursor(Text),
+    Region(Region),
 }
 
 struct Choice {
@@ -51,112 +31,172 @@ struct Choice {
     goal: Goal,
 }
 
-/// Measures the texts being selected by asking the app.
-struct Drawn(Vec<AXUIElement>);
-
-impl Drawn {
-    fn ask(&self, block: usize, name: &str, parameter: &AXValue) -> Option<AXValue> {
-        self.0.get(block)?.parameterized_attribute(name, parameter).ok()?
-    }
-}
-
-impl Ruler for Drawn {
-    fn line_of(&self, block: usize, unit: usize) -> Option<usize> {
-        let unit = AXValue::from_i64(i64::try_from(unit).ok()?);
-        usize::try_from(self.ask(block, "AXLineForIndex", &unit)?.as_i64()?).ok()
-    }
-
-    fn line_range(&self, block: usize, line: usize) -> Option<Range<usize>> {
-        let line = AXValue::from_i64(i64::try_from(line).ok()?);
-        let range = self.ask(block, "AXRangeForLine", &line)?.as_range()?;
-        let start = usize::try_from(range.location).ok()?;
-        Some(start..start + usize::try_from(range.length).ok()?)
-    }
-
-    fn bounds(&self, block: usize, units: Range<usize>) -> Option<Rect> {
-        let range = AXRange {
-            location: isize::try_from(units.start).ok()?,
-            length: isize::try_from(units.end.saturating_sub(units.start)).ok()?,
-        };
-        self.ask(block, "AXBoundsForRange", &AXValue::from_range(range)?)?.as_rect().map(scan::rect)
-    }
-}
-
-struct Selecting {
-    frame: Frame,
-    clip: Rect,
-    drawn: Drawn,
-    selection: Selection,
-    /// `g` was pressed; another goes to the start.
-    leader: bool,
-}
-
+/// `None` where there is nothing to put a cursor on, or not yet.
 enum Mode {
-    Idle,
-    Hints { frame: Frame, typed: String, choices: Vec<Choice> },
-    Select(Box<Selecting>),
+    /// The message box has the keyboard.
+    Off,
+    Read(Option<Box<Reading>>),
+    List(Option<List>),
+    Hints {
+        frame: Frame,
+        typed: String,
+        choices: Vec<Choice>,
+        /// What the letters cover.
+        back: Box<Mode>,
+    },
 }
 
-pub struct Session {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keyboard {
+    /// With the plugin, or on a button.
+    Here,
+    /// In a text field, which keeps its keys.
+    Text,
+    Terminal,
+}
+
+pub struct Session<E: FnMut(&Event)> {
     app: AXUIElement,
+    escape: Watch,
     wheel: Wheel,
+    emit: E,
+    /// What the plugin shows now.
+    shown: Option<Event>,
+    width: f64,
     mode: Mode,
     /// A point in the part picked for scrolling.
-    region: Option<(f64, f64)>,
-    /// The part last scrolled, so a held key needn't look for it each time.
-    recent: Option<(Instant, Rect)>,
+    picked: Option<(f64, f64)>,
+    /// The session that is open, where the cursor starts in the sidebar.
+    open: Option<String>,
+    /// Where the keyboard is, and when that was last asked.
+    keyboard: Keyboard,
+    asked: Option<Instant>,
+    /// When to look again for something to put the cursor on.
+    retry: Instant,
 }
 
-impl Session {
-    pub fn new(app: AXUIElement) -> Self {
+impl<E: FnMut(&Event)> Session<E> {
+    pub fn new(app: AXUIElement, escape: Watch, emit: E) -> Self {
         // The app starts building its tree on the first look, so the first real one is quick.
         let _ = scan::scan(&app, Want::Regions);
-        Self { app, wheel: Wheel::start(), mode: Mode::Idle, region: None, recent: None }
-    }
-
-    pub fn handle(&mut self, request: Request, emit: &mut impl FnMut(Event)) {
-        match request {
-            Request::Hints { pick, width } => self.hints(pick, width, emit),
-            Request::Key { key } => self.key(&key, emit),
-            Request::Scroll { by, toward } => self.scroll(by, toward, emit),
-            Request::Watch { .. } => {}
-            Request::Stop => {
-                self.mode = Mode::Idle;
-                emit(Event::Idle);
-            }
+        Self {
+            app,
+            escape,
+            wheel: Wheel::start(),
+            emit,
+            shown: None,
+            width: 0.0,
+            mode: Mode::Off,
+            picked: None,
+            open: None,
+            keyboard: Keyboard::Here,
+            asked: None,
+            retry: Instant::now(),
         }
     }
 
-    fn hints(&mut self, pick: Pick, width: f64, emit: &mut impl FnMut(Event)) {
-        let want = match pick {
-            Pick::Press => Want::Clickable,
-            Pick::Copy | Pick::Select => Want::Text,
-            Pick::Region => Want::Regions,
-        };
-        self.mode = Mode::Idle;
-        scan::wake(&self.app);
-        let Some(found) = scan::scan(&self.app, want) else {
-            emit(Event::Idle);
-            emit(Event::Note { message: "Nothing to pick here".to_owned() });
-            return;
-        };
-        let frame = Frame::new(found.window, width);
-        let mut goals = goals(found, pick);
-        // Reading order, so the shortest labels go to what is near the top left.
-        goals.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-        let choices = labels(goals.len())
-            .into_iter()
-            .zip(goals)
-            .map(|(label, (at, goal))| Choice { label, at, goal })
-            .collect();
-        self.mode = Mode::Hints { frame, typed: String::new(), choices };
-        self.show(emit);
+    /// How long until the next `tick`, or `None` when there is nothing to keep an eye on.
+    pub fn wait(&self) -> Option<Duration> {
+        match &self.mode {
+            Mode::Off | Mode::Hints { .. } => None,
+            _ if !self.in_front() => Some(BEHIND),
+            _ if self.keyboard != Keyboard::Here => Some(ELSEWHERE),
+            Mode::Read(Some(on)) if on.travelling() || on.rested() < Duration::from_millis(250) => Some(MOVING),
+            Mode::Read(_) | Mode::List(_) => Some(RESTING),
+        }
     }
 
-    fn show(&self, emit: &mut impl FnMut(Event)) {
-        match &self.mode {
-            Mode::Idle => emit(Event::Idle),
-            Mode::Hints { frame, typed, choices } => {
+    pub fn handle(&mut self, request: Request) {
+        match request {
+            Request::Insert => {
+                self.escape.set(true);
+                self.mode = Mode::Off;
+                self.shown = None;
+            }
+            Request::Normal { width } => {
+                self.escape.set(false);
+                self.width = width;
+                if matches!(self.mode, Mode::Off) {
+                    self.enter(Pane::Main);
+                } else {
+                    // Something of the plugin's own covered the cursor.
+                    self.shown = None;
+                    self.refresh();
+                }
+            }
+            Request::Hints { pick, width } => {
+                self.width = width;
+                self.hints(pick);
+            }
+            Request::Pane { toward, width, session } => {
+                self.width = width;
+                self.open = session;
+                self.cross(toward);
+            }
+            Request::Key { key } => self.key(&key),
+        }
+    }
+
+    fn in_front(&self) -> bool {
+        in_front(&self.app)
+    }
+
+    /// Only once per change, so a resting cursor sends nothing.
+    fn show(&mut self, event: Event) {
+        if self.shown.as_ref() != Some(&event) {
+            (self.emit)(&event);
+            self.shown = Some(event);
+        }
+    }
+
+    fn note(&mut self, message: &str) {
+        (self.emit)(&Event::Note { message: message.to_owned() });
+    }
+
+    /// Puts the cursor in a column.
+    fn enter(&mut self, pane: Pane) {
+        scan::wake(&self.app);
+        self.asked = None;
+        self.mode = if pane == Pane::Sidebar { Mode::List(None) } else { Mode::Read(None) };
+        if self.elsewhere() {
+            return;
+        }
+        self.seek(pane);
+        self.refresh();
+    }
+
+    fn seek(&mut self, pane: Pane) {
+        self.retry = Instant::now() + Duration::from_secs(1);
+        self.mode = if pane == Pane::Sidebar {
+            Mode::List(List::read(&self.app, self.width, &Place::Session(self.open.as_deref())))
+        } else {
+            Mode::Read(Reading::read(&self.app, self.width, pane, self.picked, &Start::Middle).map(Box::new))
+        };
+    }
+
+    /// Whether another text field has the keyboard, telling the plugin when it does.
+    fn elsewhere(&mut self) -> bool {
+        if self.asked.is_none_or(|asked| asked.elapsed() >= ELSEWHERE) {
+            self.asked = Some(Instant::now());
+            let field = scan::focused_field(&self.app);
+            self.keyboard = match field {
+                None => Keyboard::Here,
+                Some(Field::Text) => Keyboard::Text,
+                Some(Field::Terminal { .. }) => Keyboard::Terminal,
+            };
+            if let Some(field) = field {
+                self.show(Event::Away { field });
+            }
+        }
+        self.keyboard != Keyboard::Here
+    }
+
+    fn refresh(&mut self) {
+        let event = match &self.mode {
+            Mode::Off => return,
+            Mode::Read(on) => on.as_ref().map_or(Event::Read { caret: None, block: None }, |on| on.event()),
+            Mode::List(on) => on.as_ref().and_then(List::event).unwrap_or(Event::Read { caret: None, block: None }),
+            Mode::Hints { frame, typed, choices, .. } => {
                 let hints = choices
                     .iter()
                     .filter(|choice| choice.label.starts_with(typed.as_str()))
@@ -165,139 +205,251 @@ impl Session {
                         Hint { label: choice.label.clone(), x, y }
                     })
                     .collect();
-                emit(Event::Hints { typed: typed.clone(), hints });
+                Event::Hints { typed: typed.clone(), hints }
             }
-            Mode::Select(on) => {
-                let areas = on.selection.areas(on.clip, &on.drawn);
-                let caret = on.selection.caret(&on.drawn).and_then(|area| area.intersect(on.clip));
-                emit(Event::Select {
-                    lines: on.selection.lines(),
-                    areas: areas.into_iter().map(|area| on.frame.area(area)).collect(),
-                    caret: caret.map(|area| on.frame.area(area)),
-                });
-            }
-        }
+        };
+        self.show(event);
     }
 
-    fn key(&mut self, key: &str, emit: &mut impl FnMut(Event)) {
-        if key == "Escape" {
-            self.mode = Mode::Idle;
+    /// Keeps the cursor on its text.
+    pub fn tick(&mut self) {
+        let front = self.in_front();
+        if self.elsewhere() {
+            return;
         }
+        let wheel = front.then_some(&self.wheel);
         match &mut self.mode {
-            Mode::Idle => {}
-            Mode::Hints { frame, typed, choices } => {
-                let frame = *frame;
-                if key == "Backspace" {
-                    typed.pop();
-                } else {
-                    let mut chars = key.chars();
-                    let (Some(letter), None) = (chars.next(), chars.next()) else { return };
-                    typed.extend(letter.to_lowercase());
+            Mode::Off | Mode::Hints { .. } => return,
+            Mode::Read(Some(on)) => match on.look() {
+                Look::Lost => {
+                    let pane = on.pane;
+                    self.seek(pane);
                 }
-                if let Some(index) = choices.iter().position(|choice| choice.label == *typed) {
-                    let goal = choices.swap_remove(index).goal;
-                    self.mode = Mode::Idle;
-                    self.reach(goal, frame, emit);
-                } else if !choices.iter().any(|choice| choice.label.starts_with(typed.as_str())) {
-                    // A slip of the finger: take back the letter instead of closing.
-                    typed.pop();
+                Look::Still if on.travelling() && on.rested() > Duration::from_millis(90) => {
+                    if reread(&self.app, self.width, on) {
+                        on.arrive(wheel);
+                    }
+                }
+                Look::Still if on.rested() > Duration::from_millis(150) => {
+                    on.stay_in_view();
+                }
+                Look::Moved | Look::Still => {}
+            },
+            Mode::List(Some(on)) => {
+                if on.is_stale() {
+                    let y = on.y();
+                    match List::read(&self.app, self.width, &Place::Height(y)) {
+                        Some(again) => *on = again,
+                        None => self.mode = Mode::List(None),
+                    }
                 }
             }
-            Mode::Select(on) => match on.press(key) {
-                Outcome::Stay if in_front(&self.app) => on.follow(&self.wheel),
-                Outcome::Stay => {}
-                Outcome::Copy => {
-                    let text = on.selection.text(&on.drawn);
-                    self.mode = Mode::Idle;
-                    emit(Event::Copy { text });
-                }
-            },
+            Mode::Read(None) if self.retry <= Instant::now() => self.seek(Pane::Main),
+            // The sidebar is gone
+            Mode::List(None) => self.seek(Pane::Main),
+            Mode::Read(None) => {}
         }
-        self.show(emit);
+        self.refresh();
     }
 
-    fn reach(&mut self, goal: Goal, frame: Frame, emit: &mut impl FnMut(Event)) {
+    fn key(&mut self, key: &str) {
+        let front = self.in_front();
+        // The wheel turns whatever window is under the pointer, so it must be this app's.
+        let wheel = front.then_some(&self.wheel);
+        match &mut self.mode {
+            Mode::Off | Mode::List(None) => return,
+            Mode::Read(None) => self.seek(Pane::Main),
+            Mode::Read(Some(on)) => {
+                if on.look() == Look::Lost {
+                    let pane = on.pane;
+                    self.seek(pane);
+                } else {
+                    if on.is_stale() {
+                        reread(&self.app, self.width, on);
+                    }
+                    if let Outcome::Copy(text) = on.press(key, wheel) {
+                        (self.emit)(&Event::Copy { text });
+                    }
+                    on.look();
+                }
+            }
+            Mode::List(Some(_)) if key == "Escape" => return self.enter(Pane::Main),
+            Mode::List(Some(on)) => {
+                let y = on.y();
+                if on.is_stale()
+                    && let Some(again) = List::read(&self.app, self.width, &Place::Height(y))
+                {
+                    *on = again;
+                }
+                let clicked = on.press(key, wheel).map(Click::run);
+                if let Some(done) = clicked {
+                    self.mode = Mode::Read(None);
+                    self.settle();
+                    if done.is_err() {
+                        self.note("Couldn't open that");
+                    }
+                }
+            }
+            Mode::Hints { .. } => return self.letter(key),
+        }
+        self.refresh();
+    }
+
+    /// Gives a click time to change the page before the cursor looks for its place.
+    fn settle(&mut self) {
+        self.asked = None;
+        self.keyboard = Keyboard::Here;
+        self.retry = Instant::now() + Duration::from_millis(250);
+    }
+
+    fn cross(&mut self, toward: Toward) {
+        let here = match &self.mode {
+            _ if self.keyboard == Keyboard::Terminal => Pane::Side,
+            Mode::Read(Some(on)) => on.pane,
+            Mode::List(_) => Pane::Sidebar,
+            Mode::Off | Mode::Read(None) | Mode::Hints { .. } => Pane::Main,
+        };
+        self.escape.set(false);
+        scan::wake(&self.app);
+        let found = scan::scan(&self.app, Want::Regions);
+        let has = |pane| found.as_ref().is_some_and(|found| found.panes.iter().any(|column| column.pane == pane));
+        let next = match (here, toward) {
+            (Pane::Side, Toward::Left) | (Pane::Sidebar, Toward::Right) => Some(Pane::Main),
+            (Pane::Main, Toward::Left) => has(Pane::Sidebar).then_some(Pane::Sidebar),
+            (Pane::Main, Toward::Right) => has(Pane::Side).then_some(Pane::Side),
+            (Pane::Side, Toward::Right) | (Pane::Sidebar, Toward::Left) => None,
+        };
+        match next {
+            Some(Pane::Side) if let Some(id) = found.and_then(|found| found.terminal) => {
+                (self.emit)(&Event::Terminal { id });
+                self.mode = Mode::Read(None);
+                self.settle();
+            }
+            Some(pane) => {
+                // The plugin has just taken the keyboard, which a slow answer may not show yet.
+                self.keyboard = Keyboard::Here;
+                self.asked = Some(Instant::now());
+                self.seek(pane);
+                self.refresh();
+            }
+            None => {
+                (self.emit)(&Event::Edge { toward });
+                // The plugin cleared what it showed.
+                self.shown = None;
+                self.refresh();
+            }
+        }
+    }
+
+    fn hints(&mut self, pick: Pick) {
+        let want = match pick {
+            Pick::Press => Want::Clickable,
+            Pick::Copy | Pick::Cursor => Want::Text,
+            Pick::Region => Want::Regions,
+        };
+        scan::wake(&self.app);
+        let Some(found) = scan::scan(&self.app, want) else {
+            self.note("Nothing to pick here");
+            self.shown = None;
+            return self.refresh();
+        };
+        let frame = Frame::new(found.window, self.width);
+        let mut goals = goals(found, pick);
+        // Reading order, so the shortest labels go to what is near the top left.
+        goals.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let choices =
+            labels(goals.len()).into_iter().zip(goals).map(|(label, (at, goal))| Choice { label, at, goal }).collect();
+        let back = match std::mem::replace(&mut self.mode, Mode::Off) {
+            Mode::Hints { back, .. } => back,
+            mode => Box::new(mode),
+        };
+        self.mode = Mode::Hints { frame, typed: String::new(), choices, back };
+        self.refresh();
+    }
+
+    fn letter(&mut self, key: &str) {
+        let Mode::Hints { typed, choices, .. } = &mut self.mode else {
+            return;
+        };
+        match key {
+            "Escape" => return self.uncover(),
+            "Backspace" => {
+                typed.pop();
+            }
+            _ => {
+                let mut chars = key.chars();
+                let (Some(letter), None) = (chars.next(), chars.next()) else {
+                    return;
+                };
+                typed.extend(letter.to_lowercase());
+            }
+        }
+        if let Some(index) = choices.iter().position(|choice| choice.label == *typed) {
+            let goal = choices.swap_remove(index).goal;
+            self.reach(goal);
+        } else if !choices.iter().any(|choice| choice.label.starts_with(typed.as_str())) {
+            // A slip of the finger: take back the letter instead of closing.
+            typed.pop();
+        }
+        self.refresh();
+    }
+
+    /// Takes the letters away; the cursor is where it was.
+    fn uncover(&mut self) {
+        if let Mode::Hints { back, .. } = std::mem::replace(&mut self.mode, Mode::Off) {
+            self.mode = *back;
+        }
+        match self.mode {
+            Mode::Off | Mode::Read(None) | Mode::List(None) => self.enter(Pane::Main),
+            Mode::Read(Some(_)) | Mode::List(Some(_)) | Mode::Hints { .. } => self.refresh(),
+        }
+    }
+
+    fn reach(&mut self, goal: Goal) {
         match goal {
             Goal::Click(click) => {
-                // It may open or close a panel
-                self.recent = None;
                 // The plugin takes the keyboard back first, so a clicked field keeps it.
-                emit(Event::Idle);
+                self.show(Event::Idle);
                 std::thread::sleep(Duration::from_millis(30));
-                if let Err(err) = click.run() {
-                    emit(Event::Note { message: format!("Couldn't click that: {err}") });
+                self.mode = Mode::Read(None);
+                self.settle();
+                if click.run().is_err() {
+                    self.note("Couldn't click that");
                 }
             }
-            Goal::Copy(text) => emit(Event::Copy { text }),
-            Goal::Region(area) => {
-                self.region = Some(area.center());
-                self.recent = None;
+            Goal::Copy(text) => {
+                (self.emit)(&Event::Copy { text });
+                self.uncover();
             }
-            Goal::Select(text) => match self.select(&text, frame) {
-                Some(on) => self.mode = Mode::Select(Box::new(on)),
-                None => emit(Event::Note { message: "That text just changed. Try again.".to_owned() }),
-            },
+            Goal::Region(region) => {
+                self.picked = Some(region.area.center());
+                self.enter(region.pane);
+            }
+            Goal::Cursor(text) => {
+                let reading = Reading::read(&self.app, self.width, text.pane, None, &Start::Text(&text));
+                if reading.is_some() {
+                    self.picked = text.region.map(Rect::center);
+                    self.mode = Mode::Read(reading.map(Box::new));
+                } else {
+                    self.note("That text just changed. Try again.");
+                    self.uncover();
+                }
+            }
         }
-    }
-
-    /// Starts at the picked text, with every other text of its scrolling part around it.
-    fn select(&self, picked: &Text, frame: Frame) -> Option<Selecting> {
-        let found = scan::scan(&self.app, Want::AllText)?;
-        let mut texts: Vec<Text> = found.texts.into_iter().filter(|text| text.region == picked.region).collect();
-        let start = texts.iter().position(|text| text.frame == picked.frame && text.value == picked.value)?;
-        let mut blocks = Vec::with_capacity(texts.len());
-        let mut elements = Vec::with_capacity(texts.len());
-        for text in texts.drain(..) {
-            // Never empty: blank texts are not collected, so `start` stays right.
-            blocks.push(Block::new(text.value)?);
-            elements.push(text.element);
-        }
-        Some(Selecting {
-            frame,
-            clip: picked.region.unwrap_or(found.window),
-            drawn: Drawn(elements),
-            selection: Selection::new(blocks, start)?,
-            leader: false,
-        })
-    }
-
-    fn scroll(&mut self, by: Distance, toward: Toward, emit: &mut impl FnMut(Event)) {
-        if !in_front(&self.app) {
-            return;
-        }
-        let Some(area) = self.scrolled() else {
-            emit(Event::Note { message: "Nothing to scroll here".to_owned() });
-            return;
-        };
-        let distance = match by {
-            Distance::Line => LINE,
-            Distance::Half => area.h / 2.0,
-            Distance::Edge => EDGE,
-        };
-        self.wheel.turn(area, if toward == Toward::Down { distance } else { -distance });
-    }
-
-    fn scrolled(&mut self) -> Option<Rect> {
-        const KEEP: Duration = Duration::from_secs(1);
-        let now = Instant::now();
-        let known = self.recent.filter(|(at, _)| now.duration_since(*at) < KEEP).map(|(_, area)| area);
-        let area = known.or_else(|| self.find_scrolled())?;
-        self.recent = Some((now, area));
-        Some(area)
-    }
-
-    /// The part picked with `s` while it is there, or else the largest.
-    fn find_scrolled(&self) -> Option<Rect> {
-        let regions = scan::scan(&self.app, Want::Regions)?.regions;
-        let smallest = |a: &&Rect, b: &&Rect| a.area().total_cmp(&b.area());
-        self.region
-            .and_then(|point| regions.iter().filter(|area| area.contains(point)).min_by(smallest))
-            .or_else(|| regions.iter().max_by(smallest))
-            .copied()
     }
 }
 
-/// The wheel turns whatever window is under the pointer, so it must be this app's.
+/// Reads the texts again with the cursor where it is; `false` when its text is gone.
+fn reread(app: &AXUIElement, width: f64, on: &mut Box<Reading>) -> bool {
+    let Some(mut again) = Reading::read(app, width, on.pane, None, &Start::Again(on)) else {
+        return false;
+    };
+    std::mem::swap(&mut **on, &mut again);
+    on.resume(again);
+    true
+}
+
+/// Whether the keyboard is with this app.
 pub fn in_front(app: &AXUIElement) -> bool {
     matches!(app.bool_attribute("AXFrontmost"), Ok(Some(true)))
 }
@@ -307,77 +459,7 @@ fn goals(found: Scan, pick: Pick) -> Vec<(Rect, Goal)> {
     match pick {
         Pick::Press => found.targets.into_iter().map(|target| (target.area, Goal::Click(target.click))).collect(),
         Pick::Copy => texts.map(|(at, text)| (at, Goal::Copy(text.value))).collect(),
-        Pick::Select => texts.map(|(at, text)| (at, Goal::Select(text))).collect(),
-        Pick::Region => found.regions.into_iter().map(|area| (area, Goal::Region(area))).collect(),
-    }
-}
-
-enum Outcome {
-    Stay,
-    Copy,
-}
-
-impl Selecting {
-    fn press(&mut self, key: &str) -> Outcome {
-        let leader = std::mem::take(&mut self.leader);
-        let motion = match key {
-            "h" | "ArrowLeft" => Motion::Left,
-            "l" | "ArrowRight" => Motion::Right,
-            "j" | "ArrowDown" => Motion::Down,
-            "k" | "ArrowUp" => Motion::Up,
-            "w" => Motion::WordNext,
-            "b" => Motion::WordBack,
-            "e" => Motion::WordEnd,
-            "0" | "^" | "Home" => Motion::LineStart,
-            "$" | "End" => Motion::LineEnd,
-            "{" => Motion::BlockBack,
-            "}" => Motion::BlockNext,
-            "g" if leader => Motion::First,
-            "G" => Motion::Last,
-            "g" => {
-                self.leader = true;
-                return Outcome::Stay;
-            }
-            "V" => {
-                self.selection.toggle_lines();
-                return Outcome::Stay;
-            }
-            "v" => {
-                self.selection.restart();
-                return Outcome::Stay;
-            }
-            "o" => {
-                self.selection.swap_ends();
-                return Outcome::Stay;
-            }
-            "y" | "Enter" => return Outcome::Copy,
-            _ => return Outcome::Stay,
-        };
-        self.selection.apply(motion, &self.drawn);
-        Outcome::Stay
-    }
-
-    /// Scrolls until the cursor is in view.
-    fn follow(&self, wheel: &Wheel) {
-        const MARGIN: f64 = 40.0;
-        const SETTLE: Duration = Duration::from_millis(30);
-        let Some(caret) = self.selection.caret(&self.drawn) else { return };
-        let above = self.clip.y + MARGIN - caret.y;
-        let below = caret.bottom() - (self.clip.bottom() - MARGIN);
-        let by = if above > 0.0 { -above } else { below.max(0.0) };
-        if by == 0.0 {
-            return;
-        }
-        wheel.turn(self.clip, by);
-        // Drawn again once the text rests, so the highlight lands on it.
-        let mut last = caret.y;
-        for _ in 0..20 {
-            std::thread::sleep(SETTLE);
-            let Some(now) = self.selection.caret(&self.drawn) else { return };
-            if (now.y - last).abs() < 0.5 && (now.y - caret.y).abs() > 0.5 {
-                return;
-            }
-            last = now.y;
-        }
+        Pick::Cursor => texts.map(|(at, text)| (at, Goal::Cursor(text))).collect(),
+        Pick::Region => found.regions.into_iter().map(|region| (region.area, Goal::Region(region))).collect(),
     }
 }

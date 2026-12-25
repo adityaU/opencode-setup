@@ -1,7 +1,7 @@
 {
   "name": "opencode-keys",
   "version": "0.1.0",
-  "description": "Vimium-style keys for OpenCode Desktop: letters to click anything, j/k scrolling, and selecting and copying text without the mouse.",
+  "description": "Vim-style keys for OpenCode Desktop: a cursor on the conversation, copying and clicking without the mouse, and moving between columns.",
   "license": "MIT",
   "type": "module",
   "exports": {

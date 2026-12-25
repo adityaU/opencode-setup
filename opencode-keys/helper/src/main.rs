@@ -9,10 +9,14 @@
 mod labels;
 mod text;
 
-mod geometry;
-mod protocol;
 #[cfg(target_os = "macos")]
 mod escape;
+mod geometry;
+#[cfg(target_os = "macos")]
+mod list;
+mod protocol;
+#[cfg(target_os = "macos")]
+mod reading;
 #[cfg(target_os = "macos")]
 mod scan;
 #[cfg(target_os = "macos")]
@@ -32,9 +36,30 @@ fn emit(event: &Event) {
     }
 }
 
+/// Requests as they arrive, until the plugin closes the pipe.
+#[cfg(target_os = "macos")]
+fn requests() -> std::sync::mpsc::Receiver<protocol::Request> {
+    use std::io::BufRead;
+
+    let (send, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            match serde_json::from_str(&line) {
+                Ok(request) => {
+                    if send.send(request).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => eprintln!("oc-keys: {err}"),
+            }
+        }
+    });
+    requests
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
-    use std::io::BufRead;
+    use std::sync::mpsc::RecvTimeoutError;
 
     let mut args = std::env::args().skip_while(|arg| arg != "--pid").skip(1);
     let given = args.next().and_then(|pid| pid.parse().ok());
@@ -51,16 +76,20 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let escape = escape::Watch::start(app.clone(), || emit(&Event::Escape));
-    let mut session = session::Session::new(app);
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        match serde_json::from_str(&line) {
-            Ok(protocol::Request::Watch { on }) => escape.set(on),
-            Ok(request) => session.handle(request, &mut |event| emit(&event)),
-            Err(err) => eprintln!("oc-keys: {err}"),
+    let requests = requests();
+    let mut session = session::Session::new(app, escape, emit);
+    loop {
+        // While the cursor shows, it is kept on its text as the page moves; otherwise nothing runs.
+        let request = match session.wait() {
+            Some(wait) => requests.recv_timeout(wait),
+            None => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match request {
+            Ok(request) => session.handle(request),
+            Err(RecvTimeoutError::Timeout) => session.tick(),
+            Err(RecvTimeoutError::Disconnected) => return ExitCode::SUCCESS,
         }
     }
-    ExitCode::SUCCESS
 }
 
 #[cfg(not(target_os = "macos"))]
