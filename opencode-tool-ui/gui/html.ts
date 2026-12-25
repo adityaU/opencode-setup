@@ -46,6 +46,9 @@ const MAX_HEIGHTS = 200
 const ACCESS_AGE_S = 12 * 3600
 const MARK = { left: 0, top: 0 }
 
+/** The `html` server's tool. */
+export const HTML_TOOL = "html_show"
+
 /** Whether this call's result is HTML for the chat; the proxy says so in the card's data. */
 export function isHtml(rec: ToolRecord): boolean {
   return rec.metadata.html === true && rec.status === "completed"

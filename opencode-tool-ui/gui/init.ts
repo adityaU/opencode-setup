@@ -11,7 +11,7 @@ import { createSheetDrag, renderSheet } from "./sheet"
 import { installFeatures } from "./features"
 import { installSettings } from "./settings"
 import { createFilePreviews, webProxy } from "./previews"
-import { installHtmlViews, isHtml } from "./html"
+import { HTML_TOOL, installHtmlViews, isHtml } from "./html"
 import type { ToolRecord } from "./classify"
 import { eventData, groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
 
@@ -908,7 +908,9 @@ export default plugin.defineWindow((ctx) => {
 
         const showThoughts = Boolean(showThoughtsPref.Get())
         const groupMode = normalizeGroupMode(groupModePref.Get())
-        const footerRefs = inlineMode === "auto" ? refs.filter((ref) => !ref.embedded) : refs
+        // OpenCode draws the model's HTML in the chat itself where the call reaches it as it is
+        const native = refs.filter((ref) => ref.embedded || ref.kind !== "tool" || store.tools.get(ref.id)?.name !== HTML_TOOL)
+        const footerRefs = inlineMode === "auto" ? native.filter((ref) => !ref.embedded) : native
         const grouped = store.groupParts(footerRefs, showThoughts, groupMode)
         if (grouped.length === 0) return null
 

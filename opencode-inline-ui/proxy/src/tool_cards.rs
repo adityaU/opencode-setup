@@ -243,6 +243,16 @@ fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
     }
 }
 
+/// The `html` server's tool. Desktop draws the model's HTML right in the chat when it gets the call
+/// itself; Web can't, so there Tool UI marks the place for `web/html-frames.js`.
+const HTML_TOOL: &str = "html_show";
+
+/// Whether the client draws this call itself, so it stays out of the cards.
+fn stays_native(part: &Map<String, Value>, client: Client) -> bool {
+    is_interactive_live_question(part)
+        || (client == Client::Desktop && part.get("name").or_else(|| part.get("tool")).and_then(Value::as_str) == Some(HTML_TOOL))
+}
+
 fn is_interactive_live_question(part: &Map<String, Value>) -> bool {
     let name = part
         .get("name")
@@ -329,8 +339,8 @@ fn append_reasoning_ndjson(
     buf.push_str(&encode_card_line(&Value::Object(ev)));
 }
 
-fn append_tool_ndjson(part: &Map<String, Value>, msg_id: &str, buf: &mut String) -> bool {
-    if is_interactive_live_question(part) {
+fn append_tool_ndjson(part: &Map<String, Value>, msg_id: &str, client: Client, buf: &mut String) -> bool {
+    if stays_native(part, client) {
         return false;
     }
     let id = part
@@ -416,6 +426,7 @@ fn append_tool_ndjson(part: &Map<String, Value>, msg_id: &str, buf: &mut String)
 fn append_part_ndjson(
     part: &Map<String, Value>,
     msg_id: &str,
+    client: Client,
     reasoning_idx: &mut usize,
     buf: &mut String,
 ) -> bool {
@@ -424,7 +435,7 @@ fn append_part_ndjson(
             append_reasoning_ndjson(part, msg_id, reasoning_idx, buf);
             true
         }
-        Some("tool") => append_tool_ndjson(part, msg_id, buf),
+        Some("tool") => append_tool_ndjson(part, msg_id, client, buf),
         _ => false,
     }
 }
@@ -497,7 +508,7 @@ fn rewrite_message(msg: &mut Map<String, Value>, client: Client) -> bool {
         .iter()
         .filter_map(Value::as_object)
         .any(|part| match part.get("type").and_then(Value::as_str) {
-            Some("tool") => !is_interactive_live_question(part),
+            Some("tool") => !stays_native(part, client),
             Some("reasoning") => true,
             _ => false,
         });
@@ -540,7 +551,7 @@ fn rewrite_message(msg: &mut Map<String, Value>, client: Client) -> bool {
                     .and_then(Value::as_str)
                     .is_some_and(|id| embedded_ids.contains(id));
             if already_embedded
-                || append_part_ndjson(obj, &msg_id, &mut reasoning_idx, &mut card_buf)
+                || append_part_ndjson(obj, &msg_id, client, &mut reasoning_idx, &mut card_buf)
             {
                 continue;
             }
@@ -1477,10 +1488,9 @@ impl SseCardRewriter {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_owned();
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "question" | "ask_question" | "askuserquestion"
-            ) {
+            if (self.client == Client::Desktop && name == HTML_TOOL)
+                || matches!(name.to_ascii_lowercase().as_str(), "question" | "ask_question" | "askuserquestion")
+            {
                 self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
                 self.state_for(ctx.session_id, ctx.msg_id)
                     .passthrough_tools
@@ -1794,6 +1804,38 @@ mod tests {
         let text = last.pointer("/data/text").and_then(Value::as_str).ok_or("no text")?;
         assert!(text.contains(r#""k":"tc""#) && text.contains("m1:t:c1") && text.contains(r#""k":"tr""#), "{text}");
         assert!(text.contains("m2:t:c2") && text.ends_with(FENCE_CLOSE), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_draws_html_calls_itself() -> Result<(), String> {
+        let call = json!({ "type": "tool", "id": "c2", "name": "html_show", "state": { "status": "completed",
+            "input": { "html": "<b>hi</b>" }, "metadata": { "mcpApp": { "meta": { "html": "<b>hi</b>" } } } } });
+        let page = |client| {
+            let mut page = json!({ "data": [{ "id": "msg_a", "type": "assistant", "time": { "created": 1 }, "content": [
+                { "type": "tool", "id": "c1", "name": "read", "state": { "status": "completed", "input": {} } }, &call,
+                { "type": "tool", "id": "c3", "name": "read", "state": { "status": "completed", "input": {} } }
+            ] }] });
+            rewrite_messages(&mut page, client);
+            page
+        };
+        let desktop = page(Client::Desktop);
+        assert_eq!(desktop.pointer("/data/0/content/1"), Some(&call));
+        assert_eq!(desktop.pointer("/data/0/content").and_then(Value::as_array).map(Vec::len), Some(3));
+        let web = page(Client::Browser);
+        assert_eq!(web.pointer("/data/0/content").and_then(Value::as_array).map(Vec::len), Some(1));
+        let text = web.pointer("/data/0/content/0/text").and_then(Value::as_str).ok_or("no card")?;
+        assert!(text.contains(r#""meta":{"html":true}"#), "{text}");
+
+        let events = [
+            json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m","id":"c2","name":"html_show"}}),
+            json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m","id":"c2","input":{"html":"x"}}}),
+            json!({"type":"session.tool.success","data":{"sessionID":"s","assistantMessageID":"m","id":"c2","content":[]}}),
+        ];
+        let stream = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+        let live = |client| sse_events(&feed(&mut SseCardRewriter::new(client), stream.as_bytes()));
+        assert_eq!(live(Client::Desktop), events);
+        assert!(live(Client::Browser).iter().all(|event| event.pointer("/type") != Some(&json!("session.tool.called"))));
         Ok(())
     }
 
