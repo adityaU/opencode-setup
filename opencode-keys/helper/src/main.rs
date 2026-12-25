@@ -6,12 +6,15 @@
 //! ```
 //! Requests and events are JSON lines, see `protocol.rs`.
 
+mod chord;
 mod labels;
 mod text;
 
 #[cfg(target_os = "macos")]
 mod escape;
 mod geometry;
+#[cfg(target_os = "macos")]
+mod held;
 #[cfg(target_os = "macos")]
 mod list;
 mod protocol;
@@ -21,6 +24,8 @@ mod reading;
 mod scan;
 #[cfg(target_os = "macos")]
 mod session;
+#[cfg(target_os = "macos")]
+mod shortcuts;
 #[cfg(target_os = "macos")]
 mod wheel;
 
@@ -76,6 +81,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let escape = escape::Watch::start(app.clone(), || emit(&Event::Escape));
+    held::watch(app.clone(), |held| emit(&Event::Held { keys: held.iter().collect() }));
     let requests = requests();
     let mut session = session::Session::new(app, escape, emit);
     loop {

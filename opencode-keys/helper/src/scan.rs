@@ -23,6 +23,8 @@ pub enum Want {
     /// Every text, also those scrolled out of view.
     AllText,
     Regions,
+    /// Things to click that have a shortcut, without the conversation.
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,12 @@ enum Mark {
     Terminal(String),
     /// A web page in the app's browser.
     Page,
+    /// The Neovim pane at the window's edge.
+    Neovim,
+    /// An open tab, at the top or in the sidebar, or the row around it.
+    Tab,
+    /// The conversation.
+    Timeline,
     /// A button for a session, or for one of its parts.
     Session(String),
     None,
@@ -79,6 +87,10 @@ impl Mark {
             "sidebar" => Self::Pane(Pane::Sidebar),
             "side-region" => Self::Pane(Pane::Side),
             "browser-surface" => Self::Page,
+            "pill" => Self::Tab,
+            _ if id.contains("ocnvim-pane") => Self::Neovim,
+            _ if id.starts_with("scroll-ses_") => Self::Timeline,
+            _ if id.starts_with("sec-slot-") => Self::Tab,
             _ if id.contains("ses_") => Self::Session(id.to_owned()),
             _ => Self::None,
         }
@@ -175,6 +187,18 @@ pub struct Scan {
     pub terminal: Option<String>,
     /// Whether a web page shows there.
     pub page: bool,
+    pub neovim: Option<Rect>,
+    /// The open tabs in their order; empty for one scrolled out of view.
+    pub tabs: Vec<Option<Rect>>,
+    /// Buttons with their identifier and tooltip, only for `Want::Shortcuts`.
+    pub buttons: Vec<Button>,
+}
+
+#[derive(Debug)]
+pub struct Button {
+    pub area: Rect,
+    pub id: Option<String>,
+    pub help: Option<String>,
 }
 
 struct Node {
@@ -273,6 +297,9 @@ impl Walk {
             return;
         };
         let area = node.frame.intersect(place.clip).filter(|area| area.w >= MIN_SIDE && area.h >= MIN_SIDE);
+        if matches!(node.mark, Mark::Tab) {
+            self.scan.tabs.push(area);
+        }
         // Rows scrolled away are skipped with all they hold. Groups may have no size of their own.
         if area.is_none() && !node.frame.is_empty() && self.want != Want::AllText {
             return;
@@ -288,7 +315,9 @@ impl Walk {
             Mark::Terminal(id) if place.pane == Pane::Side && area.is_some() => self.scan.terminal = Some(id),
             Mark::Session(id) => session = Some(id),
             Mark::Page if place.pane == Pane::Side && area.is_some() => self.scan.page = true,
-            Mark::Terminal(_) | Mark::Page | Mark::None => {}
+            Mark::Neovim => self.scan.neovim = self.scan.neovim.or(area),
+            Mark::Timeline if self.want == Want::Shortcuts => return,
+            Mark::Terminal(_) | Mark::Page | Mark::Tab | Mark::Timeline | Mark::None => {}
         }
         match node.role {
             Role::Scroll => {
@@ -308,6 +337,11 @@ impl Walk {
                 {
                     let click = if node.role == Role::Field { Click::Focus(element) } else { Click::Press(element) };
                     self.click(Target { click, area, pane: place.pane, session });
+                } else if self.want == Want::Shortcuts
+                    && let Some(area) = area
+                {
+                    let word = |name| element.string_attribute(name).ok().flatten().filter(|word| !word.is_empty());
+                    self.scan.buttons.push(Button { area, id: word("AXIdentifier"), help: word("AXHelp") });
                 } else if node.role == Role::Control && matches!(self.want, Want::Text | Want::AllText) {
                     return self.control(element, node.frame, area, node.children, place);
                 }
@@ -414,6 +448,7 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
         let found = match want {
             Want::Clickable => walk.scan.targets.len(),
             Want::Text | Want::AllText => walk.scan.texts.len(),
+            Want::Shortcuts => walk.scan.buttons.len(),
             Want::Regions => walk.scan.regions.iter().filter(|region| region.is_tall()).count(),
         };
         if found > 0 {

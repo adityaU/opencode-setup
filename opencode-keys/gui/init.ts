@@ -4,8 +4,11 @@
 
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
+import { COMMANDS, type Named } from "./commands"
 
 type Area = [x: number, y: number, w: number, h: number]
+type Modifier = "ctrl" | "alt" | "shift" | "cmd"
+type Row = { keys: string; title: string }
 type Pick = "press" | "copy" | "cursor" | "region"
 
 type HelperEvent =
@@ -21,6 +24,8 @@ type HelperEvent =
   | { ev: "resize"; pane: "sidebar" | "main" | "side"; wider: boolean }
   | { ev: "copy"; text: string }
   | { ev: "escape" }
+  | { ev: "held"; keys: Modifier[] }
+  | { ev: "shortcuts"; chips: { at: Area; keys: string }[]; rows: Row[]; neovim: Row[]; pane: Area | null }
   | { ev: "note"; message: string }
 
 type Toward = "left" | "right"
@@ -72,7 +77,14 @@ const HELP: [keys: string, what: string][] = [
   ["S", "Choose which scrolling part to move in"],
   ["<  >", "Make this pane narrower, wider. Also after Ctrl+W"],
   ["Enter  o", "In the sidebar: open the marked row"],
+  ["Hold ⌘ ⌃", "Show the shortcuts on what they do"],
 ]
+
+/** What Ctrl+[ and Ctrl+W do differs by mode, so only one of them is listed. */
+const LEAVE: Named = { id: "opencode-keys.leave", title: "Leave the message box" }
+const PANES: Named = { id: "opencode-keys.windows", title: "Move or resize panes" }
+
+const GLYPHS: Record<Modifier, string> = { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘" }
 
 /** Every plain key, also as a command: a click can leave the keyboard where the sink doesn't get it. */
 const KEYS: [key: string, id: string, title: string, bind?: string][] = [
@@ -114,6 +126,7 @@ const CHIP_TEXT = Object.freeze({ size: 11, weight: "semibold" as const, mono: t
 const BAR = Object.freeze({ px: 12, py: 6, radius: 99, gap: 8, fill: "surface-inverse", align: "center" as const })
 const MODE = Object.freeze({ px: 6, h: 20, radius: 4, align: "center" as const, shrink: false })
 const MODE_TEXT = Object.freeze({ size: 10, weight: "semibold" as const, mono: true, color: "bg-base" as const })
+const KEYCAP = Object.freeze({ px: 5, py: 1, radius: 5, fill: "surface-inverse", border: "border-strong" })
 const CARD = Object.freeze({ pad: 16, radius: 12, gap: 8, fill: "bg-strong", border: "border-base" })
 
 /** What the Neovim plugin offers others. */
@@ -124,6 +137,8 @@ interface Neovim {
   terminal?(sessionID: string): string | null | undefined
   /** Makes its own pane at the window's edge wider or narrower; false when it isn't open. */
   resize?(sessionID: string, by: number): boolean
+  /** The keys with a modifier that work in it, as last told; `refresh` also asks it again. */
+  keys?(sessionID: string, refresh: boolean): Row[]
 }
 
 export default plugin.defineWindow((ctx) => {
@@ -148,6 +163,11 @@ export default plugin.defineWindow((ctx) => {
   let helper: ProcessHandle | undefined
   /** It stopped by itself; only a key starts it again, so its note isn't shown over and over. */
   let broken = false
+  /** What is held by itself, and what goes on with it. */
+  let held: Modifier[] = []
+  let shortcuts: Extract<HelperEvent, { ev: "shortcuts" }> | undefined
+  /** Neovim's keys as last told. */
+  let neovim: Row[] = []
   /** The last move between columns began in the message box. */
   let typed = false
 
@@ -210,6 +230,12 @@ export default plugin.defineWindow((ctx) => {
       else if (System.Now() - escaped > ESCAPE_MS) cancel()
       return
     }
+    if (event.ev === "held") return hold(event.keys)
+    if (event.ev === "shortcuts") {
+      // It may answer after the keys are up again
+      if (held.length) shortcuts = event
+      return changed.Fire()
+    }
     if (event.ev === "terminal") return enterTerminal(event.id)
     if (event.ev === "page") {
       show({ ev: "away", field: { kind: "page" } })
@@ -226,6 +252,52 @@ export default plugin.defineWindow((ctx) => {
     // It answered before it heard that the message box has the keyboard again
     if (Composer.Focused()) return
     show(event)
+  }
+
+  /** ⌘ or ⌃ went down by itself, others joined it, or all are up. */
+  const hold = (keys: Modifier[]) => {
+    held = keys
+    shortcuts = undefined
+    changed.Fire()
+    if (!keys.length) return
+    const session = Sessions.Routed()?.id
+    const terminal = screen.ev === "away" && screen.field.kind === "terminal" ? screen.field : undefined
+    // Without ⌘ a terminal gets the keys itself
+    const own = terminal !== undefined && !keys.includes("cmd")
+    const other = Neovim.Get()
+    // The pane at the window's edge has no id, and which terminal Neovim runs in may not be known yet
+    const at = session === undefined ? undefined : other?.terminal?.(session)
+    const inNeovim = own && session !== undefined && (terminal.id === null || at === null || at === terminal.id)
+    neovim = (inNeovim && other?.keys?.(session, true)) || []
+    const ask = () => {
+      const key = (id: string) => Commands.Keybind(id) ?? undefined
+      send({
+        op: "shortcuts",
+        held: keys,
+        width,
+        tabs: own ? [] : Array.from({ length: 9 }, (_, i) => key(`tab.${i + 1}`) ?? ""),
+        commands: [...COMMANDS, screen.ev === "insert" ? LEAVE : PANES].flatMap(({ id, title, button }) => {
+          const bound = !own || id === "terminal.toggle" ? key(id) : undefined
+          return bound ? [{ keys: bound, title, button }] : []
+        }),
+        neovim,
+        left: !own && crossing("left") ? key(`${ctx.id}.pane-left`) : undefined,
+        right: !own && crossing("right") ? key(`${ctx.id}.pane-right`) : undefined,
+      })
+    }
+    ask()
+    if (!inNeovim) return
+    // Its answer comes a moment later
+    task.spawn(async () => {
+      for (const seconds of [0.06, 0.12, 0.25, 0.5]) {
+        await task.wait(seconds)
+        if (held !== keys) return
+        const list = Neovim.Get()?.keys?.(session, false) ?? []
+        if (JSON.stringify(list) === JSON.stringify(neovim)) continue
+        neovim = list
+        ask()
+      }
+    })
   }
 
   const enterNeovim = () => {
@@ -325,6 +397,7 @@ export default plugin.defineWindow((ctx) => {
     if (windows) {
       // Vim's window keys
       windows = false
+      changed.Fire()
       if (key === "h" || key === "l") return cross(key === "h" ? "left" : "right")
       if (key !== "<" && key !== ">") return
     }
@@ -404,6 +477,7 @@ export default plugin.defineWindow((ctx) => {
     run: () => {
       Layout.Focus(SINK)
       windows = true
+      changed.Fire()
     },
   })
 
@@ -470,6 +544,61 @@ export default plugin.defineWindow((ctx) => {
       ui.row(BAR, [ui.text(text, { size: 12, weight: "medium", color: "bg-base" })]),
     ])
 
+  /** Where a button's key goes, so that its icon and text stay in view: at the end of a whole row, such as a tab,
+   *  on the lower edge of what is near the window's top, and on the upper edge of the rest. */
+  const beside = ([x, y, w, h]: Area, height: number) =>
+    w > h * 6
+      ? { pin: { left: x, top: y }, w: w - 6, h, justify: "end" as const, align: "center" as const }
+      : { pin: { left: x + w / 2 - 50, top: Math.max(0, y < height / 2 ? y + h - 9 : y - 9) }, w: 100, justify: "center" as const }
+
+  const keycaps = (height: number) =>
+    (shortcuts?.chips ?? []).map(({ at, keys }) =>
+      ui.row({ key: `k-${keys}`, ...beside(at, height) }, [ui.row(KEYCAP, [ui.text(keys, CHIP_TEXT, { color: "bg-base" })])]),
+    )
+
+  /** Shortcuts that have no place on screen, in as many columns as fit. */
+  const listing = (title: string, rows: Row[], room: number) => {
+    const columns = Math.max(1, Math.min(4, Math.floor(room / 220), Math.ceil(rows.length / 4)))
+    const length = Math.ceil(rows.length / columns)
+    return ui.col(CARD, { w: Math.min(room, columns * 230), label: title }, [
+      ui.text(title, { size: 12, weight: "semibold", color: "text-strong" }),
+      ui.row({ gap: 16, align: "start", w: "full" }, [
+        ...Array.from({ length: columns }, (_, column) =>
+          ui.col({ key: `c-${column}`, gap: 5, grow: 1, w: 0 }, [
+            ...rows.slice(column * length, (column + 1) * length).map(({ keys, title }) =>
+              ui.row({ key: keys, gap: 8, align: "center", w: "full" }, [
+                ui.row({ w: 44, shrink: false, justify: "end" }, [ui.row(KEYCAP, [ui.text(keys, CHIP_TEXT, { color: "bg-base" })])]),
+                ui.text(title, { size: 12, color: "text-base", truncate: true, grow: 1 }),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    ])
+  }
+
+  const overlay = (height: number) => {
+    if (!shortcuts) return []
+    const { neovim, pane } = shortcuts
+    // Beside Neovim's own the app has one or two, so they share its list
+    const rows = neovim.length ? [] : shortcuts.rows
+    const with_ = held.map((key) => GLYPHS[key]).join(" ")
+    const [left, top, w, h] = pane ?? [0, 0, width, height]
+    return [
+      ...keycaps(height),
+      ...(rows.length
+        ? [ui.row({ key: "rows", pin: { left: 0, right: 0, bottom: 170 }, justify: "center" }, [listing(`More with ${with_}`, rows, width - 48)])]
+        : []),
+      ...(neovim.length
+        ? [
+            ui.row({ key: "neovim", pin: { left, bottom: Math.max(0, height - top - h) + 12 }, w, justify: "center" }, [
+              listing(`Neovim with ${with_}`, [...neovim, ...shortcuts.rows], w - 24),
+            ]),
+          ]
+        : []),
+    ]
+  }
+
   // OpenCode's own stop shortcut is Escape until the user moves it in Settings > Shortcuts
   const leaving = (): typeof HELP => {
     const stop = Commands.Keybind("prompt.stop")
@@ -514,7 +643,7 @@ export default plugin.defineWindow((ctx) => {
             const { key, shift, ctrl, meta, alt } = event as unknown as SurfaceKeyEvent
             if (ctrl && key === "[") return void cancel()
             if (ctrl && (key === "h" || key === "l")) return void cross(key === "h" ? "left" : "right")
-            if (ctrl && key === "w") return void (windows = true)
+            if (ctrl && key === "w") return void ((windows = true), changed.Fire())
             if (ctrl && (key === "d" || key === "u")) return press(key)
             if (!ctrl && !meta && !alt) press(shift && key.length === 1 ? (SHIFTED[key] ?? key.toUpperCase()) : key)
           }),
@@ -524,6 +653,8 @@ export default plugin.defineWindow((ctx) => {
         ...(now.ev === "hints" ? [...chips(now), bar(WHAT[pick])] : []),
         ...(now.ev === "select" ? marks(now) : []),
         ...(now.ev === "help" ? [help()] : []),
+        ...(windows ? [bar("h l to move, < > to resize")] : []),
+        ...overlay(props.height ?? 0),
       ])
     },
   })

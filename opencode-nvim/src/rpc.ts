@@ -32,6 +32,8 @@ export const OcNvim = Rpc.define({
     log: { input: obj({ message: str }, ["message"]), output: empty },
     /** Opens a file in the session's Neovim (for other plugins' file links). */
     open: { input: obj({ sessionID: str, path: str, line: int }, ["sessionID", "path"]), output: empty },
+    /** The shortcuts with a modifier that Neovim has in its current mode and buffer. */
+    keys: { input: obj({ sessionID: str }, ["sessionID"]), output: empty },
     /** Repaints the Neovim running in `terminal` (a view attached after it drew). */
     redraw: { input: obj({ sessionID: str, terminal: optStr }, ["sessionID"]), output: empty },
   },

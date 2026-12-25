@@ -1,5 +1,6 @@
 //! JSON lines between the plugin (stdin) and this helper (stdout).
 
+use crate::chord::Modifier;
 use serde::{Deserialize, Serialize};
 
 /// What picking a letter does.
@@ -47,6 +48,42 @@ pub enum Request {
         width: f64,
         session: Option<String>,
     },
+    /// Finds what the shortcuts that start with `held` do. `width` as above.
+    Shortcuts {
+        held: Vec<Modifier>,
+        width: f64,
+        /// The shortcuts of the open tabs, in their order.
+        tabs: Vec<String>,
+        /// The app's commands.
+        commands: Vec<Command>,
+        /// Neovim's keys, while the session has one.
+        neovim: Vec<Command>,
+        /// Going one column left and right.
+        left: Option<String>,
+        right: Option<String>,
+    },
+}
+
+/// Something with a shortcut.
+#[derive(Debug, Deserialize)]
+pub struct Command {
+    pub keys: String,
+    pub title: String,
+    /// Its button, by identifier, where the button doesn't tell its shortcut.
+    pub button: Option<String>,
+}
+
+/// The keys left to press for what is at `at`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Chip {
+    pub at: Area,
+    pub keys: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Row {
+    pub keys: String,
+    pub title: String,
 }
 
 /// What has the keyboard and keeps its keys, other than the message box.
@@ -126,6 +163,18 @@ pub enum Event {
     },
     Copy {
         text: String,
+    },
+    /// ⌘ or ⌃ is held by itself, or no longer when empty.
+    Held {
+        keys: Vec<Modifier>,
+    },
+    /// The keys left to press: on what they do, and as a list for what has no place on screen.
+    Shortcuts {
+        chips: Vec<Chip>,
+        rows: Vec<Row>,
+        neovim: Vec<Row>,
+        /// Where Neovim shows.
+        pane: Option<Area>,
     },
     /// Escape went down in the message box, or while there was a selection or letters.
     Escape,

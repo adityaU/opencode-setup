@@ -384,10 +384,10 @@ function M.setup(opts)
       end)
     end, { desc = "OpenCode actions" })
     local function nav_keys()
-      for _, dir in ipairs({ "h", "j", "k", "l" }) do
+      for dir, where in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
         map({ "n", "x" }, "<C-" .. dir .. ">", function()
           M.navigate(dir)
-        end, { desc = "Move to split or OpenCode pane " .. dir })
+        end, { desc = "Go " .. where .. ", to a split or OpenCode" })
       end
     end
     for _, key in ipairs({ "<", ">" }) do

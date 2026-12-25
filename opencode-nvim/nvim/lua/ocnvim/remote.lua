@@ -138,10 +138,41 @@ function M.buffer(args)
   }
 end
 
+-- Neovim's own, where nothing else is mapped to them.
+local BUILTIN = {
+  ["<C-D>"] = "Half a page down",
+  ["<C-U>"] = "Half a page up",
+  ["<C-O>"] = "Back to the last place",
+  ["<C-I>"] = "Forward again",
+  ["<C-R>"] = "Redo",
+  ["<C-V>"] = "Select a block",
+  ["<C-W>"] = "Windows",
+}
+
+---The keys with a modifier that work in this mode and buffer, for the overlay OpenCode shows while Ctrl is held.
+function M.keys()
+  local mode = vim.api.nvim_get_mode().mode:sub(1, 1):lower()
+  mode = (mode == "v" or mode == "\22") and "x" or mode
+  local titles = mode == "n" and vim.deepcopy(BUILTIN) or {}
+  -- A buffer's own come last, as they win
+  for _, maps in ipairs({ vim.api.nvim_get_keymap(mode), vim.api.nvim_buf_get_keymap(0, mode) }) do
+    for _, map in ipairs(maps) do
+      if map.desc and not map.desc:match("^:help") and map.lhs:match("^<%a%-.*>$") then
+        titles[map.lhs] = map.desc
+      end
+    end
+  end
+  local keys = {}
+  for lhs, title in pairs(titles) do
+    keys[#keys + 1] = { keys = lhs, title = title }
+  end
+  return { keys = keys }
+end
+
 ---@param method string
 ---@param args table
 function M.handle(method, args)
-  local handler = ({ context = M.context, open = M.open, buffer = M.buffer, redraw = M.redraw })[method]
+  local handler = ({ context = M.context, open = M.open, buffer = M.buffer, redraw = M.redraw, keys = M.keys })[method]
   if not handler then
     return { error = "unknown method " .. tostring(method) }
   end

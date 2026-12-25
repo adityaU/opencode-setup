@@ -7,6 +7,7 @@ use crate::list::{List, Place};
 use crate::protocol::{Event, Field, Hint, Pick, Request, Toward};
 use crate::reading::{Frame, Look, Outcome, Reading, Start};
 use crate::scan::{self, Click, Pane, Region, Scan, Text, Want};
+use crate::shortcuts::Wanted;
 use crate::wheel::Wheel;
 use axuielement::AXUIElement;
 use std::time::{Duration, Instant};
@@ -138,6 +139,10 @@ impl<E: FnMut(&Event)> Session<E> {
                 self.cross(toward);
             }
             Request::Key { key } => self.key(&key),
+            Request::Shortcuts { held, width, tabs, commands, neovim, left, right } => {
+                let wanted = Wanted { held: held.into_iter().collect(), tabs, commands, neovim, left, right };
+                self.shortcuts(wanted, width);
+            }
         }
     }
 
@@ -340,13 +345,7 @@ impl<E: FnMut(&Event)> Session<E> {
     }
 
     fn cross(&mut self, toward: Toward) {
-        let here = match &self.mode {
-            _ if self.keyboard == Keyboard::Side => Pane::Side,
-            Mode::Read(Some(on)) => on.pane,
-            Mode::List(_) => Pane::Sidebar,
-            Mode::Read(None) => self.pane,
-            Mode::Off | Mode::Hints { .. } => Pane::Main,
-        };
+        let here = self.here();
         self.escape.set(false);
         scan::wake(&self.app);
         let found = scan::scan(&self.app, Want::Regions);
@@ -380,6 +379,26 @@ impl<E: FnMut(&Event)> Session<E> {
                 self.refresh();
             }
         }
+    }
+
+    /// The column the keyboard is in, as far as it is known.
+    fn here(&self) -> Pane {
+        match &self.mode {
+            _ if self.keyboard == Keyboard::Side => Pane::Side,
+            Mode::Read(Some(on)) => on.pane,
+            Mode::List(_) => Pane::Sidebar,
+            Mode::Read(None) => self.pane,
+            Mode::Off | Mode::Hints { .. } => Pane::Main,
+        }
+    }
+
+    /// Changes nothing about the mode: the keyboard stays where it is.
+    fn shortcuts(&mut self, wanted: Wanted, width: f64) {
+        scan::wake(&self.app);
+        let found = scan::scan(&self.app, Want::Shortcuts).unwrap_or_default();
+        let frame = Frame::new(found.window, width);
+        let event = wanted.find(&found, self.here(), |area| frame.area(area));
+        (self.emit)(&event);
     }
 
     fn hints(&mut self, pick: Pick) {

@@ -413,6 +413,20 @@ export default plugin.defineWindow((ctx) => {
     },
   })
 
+  const shortcuts = new Map<string, { keys: string; title: string }[]>()
+  const loadKeys = async (sessionID: string) => {
+    const res = await rpc<{ output?: Record<string, unknown> } & Record<string, unknown>>("keys", { sessionID })
+    const list = (res.json?.output ?? res.json)?.keys
+    if (!res.ok || !Array.isArray(list)) return
+    shortcuts.set(
+      sessionID,
+      list.flatMap((item) => {
+        const { keys, title } = asRecord(item)
+        return typeof keys === "string" && typeof title === "string" ? [{ keys, title }] : []
+      }),
+    )
+  }
+
   // What other plugins may call (Commands.Run can't run another plugin's commands).
   // Tool UI uses it for file links: `Contracts.Use("opencode-nvim").Get()?.openTab(id)`.
   ctx.GetService("Contracts").Provide("opencode-nvim", {
@@ -420,6 +434,12 @@ export default plugin.defineWindow((ctx) => {
     openTab: (sessionID: string) => openNeovimTab(sessionID),
     /** Moves the keyboard to the session's Neovim; false when none is known. */
     focus: (sessionID: string) => enterNvim(sessionID, "l"),
+    /** The keys with a modifier that work in Neovim, in its own notation, as last told. `refresh` also asks it
+     *  again. Neither promises nor callbacks pass between plugins, so look again a moment later. */
+    keys: (sessionID: string, refresh: boolean) => {
+      if (refresh) void loadKeys(sessionID)
+      return shortcuts.get(sessionID) ?? []
+    },
     /** Makes Neovim's own pane wider or narrower; false when it isn't open. */
     resize: resizePane,
     /** The terminal the session's Neovim runs in; null when it isn't known which. */

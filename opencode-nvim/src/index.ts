@@ -184,6 +184,10 @@ export default Plugin.define({
         if (!sessionID) return {}
         return asRecord(await ask(sessionID, "redraw", {}, asString(input.terminal)))
       },
+      keys: async (raw) => {
+        const sessionID = asString(asRecord(raw).sessionID)
+        return sessionID ? asRecord(await ask(sessionID, "keys", {})) : {}
+      },
       open: async (raw) => {
         const input = asRecord(raw)
         const sessionID = asString(input.sessionID)
