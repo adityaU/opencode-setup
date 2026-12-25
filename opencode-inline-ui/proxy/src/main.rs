@@ -4,6 +4,7 @@ mod assistant_widgets;
 mod audio;
 mod config;
 mod history;
+mod html_view;
 mod mesh;
 mod outline;
 mod preview;

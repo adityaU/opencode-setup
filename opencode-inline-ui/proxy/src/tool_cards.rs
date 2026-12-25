@@ -229,6 +229,10 @@ fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
             "files" | "toolCalls" => {
                 out.insert(k.clone(), compact_value(v, 0));
             }
+            // HTML for the chat, drawn over it by `web/html-frames.js`; it is fetched apart
+            "mcpApp" if v.pointer("/meta/html").is_some_and(Value::is_string) => {
+                out.insert("html".to_owned(), Value::Bool(true));
+            }
             _ => {}
         }
     }

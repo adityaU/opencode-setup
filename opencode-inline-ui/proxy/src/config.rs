@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::html_view::Heights;
 use crate::outline::Outlines;
 use crate::preview_token::PreviewTokens;
 use crate::push::Push;
@@ -64,6 +65,8 @@ pub struct ProxyConfig {
     pub preview_tokens: PreviewTokens,
     /// Session messages read for their outlines.
     pub outlines: Outlines,
+    /// How tall the HTML in the chat came out.
+    pub html_heights: Heights,
     /// Phone notifications.
     pub push: Push,
 }
@@ -101,6 +104,7 @@ impl ProxyConfig {
             assets,
             preview_tokens: PreviewTokens::default(),
             outlines: Outlines::default(),
+            html_heights: Heights::default(),
             push: Push::default(),
         })
     }

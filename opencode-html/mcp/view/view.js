@@ -46,6 +46,8 @@
       event.preventDefault()
       ask("ui/open-link", { url: link.href }).catch(() => {})
     })
+    // Web's frame has some of its own (`opencode-inline-ui/proxy/web/html-touch.js`)
+    globalThis.ocListen?.()
   }
 
   const show = ({ html, height }) => {

@@ -11,6 +11,7 @@ import { createSheetDrag, renderSheet } from "./sheet"
 import { installFeatures } from "./features"
 import { installSettings } from "./settings"
 import { createFilePreviews, webProxy } from "./previews"
+import { installHtmlViews, isHtml } from "./html"
 import type { ToolRecord } from "./classify"
 import { eventData, groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
 
@@ -585,6 +586,9 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  const proxyAccess = webProxy(ctx)
+  const html = proxyAccess ? installHtmlViews(ctx, proxyAccess, bumpScope) : null
+
   // ── Whole turns, settings and commands ───────────────────────────
 
   const features = installFeatures(ctx, {
@@ -776,17 +780,26 @@ export default plugin.defineWindow((ctx) => {
       return view.Memo(scope, memoKey, () => {
         const showThoughts = Boolean(showThoughtsPref.Get())
         const groupMode = normalizeGroupMode(groupModePref.Get())
-        const grouped = groupToolAndReasoningParts(
-          parsed.refs,
-          parsed.tools,
-          parsed.reasonings,
-          showThoughts,
-          groupMode,
-        )
         const host = makeHost(view, scope, sessionId, sessionDirectory(sessionId))
-        const card = renderUnifiedCard(host, grouped, scope)
+        const kids: (UiNode | null)[] = []
+        const card = (from: number, to: number) => {
+          const refs = parsed.refs.slice(from, to)
+          const grouped = groupToolAndReasoningParts(refs, parsed.tools, parsed.reasonings, showThoughts, groupMode)
+          kids.push(renderUnifiedCard(host, grouped, from === 0 ? scope : `${scope}:${from}`))
+        }
+        // The model's own HTML stands in the chat by itself, between the cards before and after it
+        let from = 0
+        if (html && sessionId) parsed.refs.forEach((ref, at) => {
+          const rec = ref.kind === "tool" ? parsed.tools.get(ref.id) : undefined
+          if (!rec || !isHtml(rec)) return
+          card(from, at)
+          kids.push(html.render(view, rec, sessionId, scope))
+          from = at + 1
+        })
+        card(from, parsed.refs.length)
+        const drawn = kids.filter(Boolean)
         // A null result asks the host to draw the source, including hidden thoughts.
-        return card ? ui.box({ w: "full", py: 2 }, [card]) : ui.box({})
+        return drawn.length > 0 ? ui.col({ w: "full", py: 2, gap: 8 }, drawn) : ui.box({})
       })
     },
   })

@@ -21,6 +21,7 @@ use tokio::net::TcpStream;
 use crate::audio;
 use crate::config::ProxyConfig;
 use crate::history::{HistoryReader, OlderPages};
+use crate::html_view::{self, Height, HtmlCall, HtmlError};
 use crate::outline::{OutlineError, SessionId};
 use crate::preview::{self, PreviewError, PreviewKind};
 use crate::preview_token;
@@ -42,6 +43,10 @@ const NATIVE_LOADING_CSS: &[u8] = include_bytes!("../web/native-loading.css");
 const NATIVE_SCRIPT_PATH: &str = "/_inline-ui/native-web.js";
 const NATIVE_SCRIPT_TAG: &str = "<script src=\"/_inline-ui/native-web.js\"></script>";
 const NATIVE_SCRIPT_JS: &[u8] = include_bytes!("../web/native-web.js");
+/// Lays the model's own HTML over the chat, on every window size.
+const HTML_SCRIPT_PATH: &str = "/_inline-ui/html-frames.js";
+const HTML_SCRIPT_TAG: &str = "<script defer src=\"/_inline-ui/html-frames.js\"></script>";
+const HTML_SCRIPT_JS: &[u8] = include_bytes!("../web/html-frames.js");
 /// Shows the phone notifications. Its scope is its own folder, so it never handles the app's requests.
 const PUSH_WORKER_PATH: &str = "/_inline-ui/push/sw.js";
 const PUSH_WORKER_JS: &[u8] = include_bytes!("../web/push-sw.js");
@@ -482,6 +487,44 @@ async fn handle_outline_request(req: &Request<Incoming>, config: &ProxyConfig, i
     }
 }
 
+/// `/_inline-ui/html/frame`: the empty page the model's HTML is shown in.
+fn html_frame_page() -> Response<ProxyBody> {
+    let mut res = Response::new(full_body(Bytes::from_static(html_view::FRAME_PAGE.as_bytes())));
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(html_view::FRAME_POLICY));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+    res
+}
+
+/// `/_inline-ui/html`: a call's HTML. `/_inline-ui/html/height`: how tall it came out, kept with `h=`.
+async fn handle_html_request(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = cors_origin(req, config);
+    let fail = |status, message: String| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    let query = req.uri().query().unwrap_or("");
+    let Some(call) = HtmlCall::from_query(query) else {
+        return fail(StatusCode::BAD_REQUEST, "Which call?".to_owned());
+    };
+    if req.uri().path().ends_with("/height") {
+        let height = Height::from_query(query);
+        let known = height.or_else(|| config.html_heights.get(&call));
+        if let Some(height) = height {
+            config.html_heights.set(call, height);
+        }
+        return json_response(StatusCode::OK, serde_json::json!({ "height": known }).to_string(), origin);
+    }
+    match html_view::read(config, &call).await {
+        Ok(body) => json_response(StatusCode::OK, body, origin),
+        Err(err @ (HtmlError::Missing | HtmlError::Upstream(UpstreamError::Refused(StatusCode::NOT_FOUND)))) => {
+            fail(StatusCode::NOT_FOUND, err.to_string())
+        }
+        Err(err) => fail(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
 /// `/_inline-ui/push/key`, `subscribe` and `unsubscribe`: a phone turning notifications on or off.
 /// Its page may be another server's, so these answer across origins like the preview routes.
 async fn handle_push_request(req: Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
@@ -693,7 +736,8 @@ fn with_native_web_head(text: &str) -> Bytes {
     let add_base = !lower.contains("<base");
     let add_loading_style = !text.contains(NATIVE_LOADING_PATH);
     let add_script = !text.contains(NATIVE_SCRIPT_PATH);
-    if !add_base && !add_loading_style && !add_script {
+    let add_html = !text.contains(HTML_SCRIPT_PATH);
+    if !add_base && !add_loading_style && !add_script && !add_html {
         return Bytes::copy_from_slice(text.as_bytes());
     }
     let at = lower
@@ -703,8 +747,8 @@ fn with_native_web_head(text: &str) -> Bytes {
     let (Some(before), Some(after)) = (text.get(..at), text.get(at..)) else {
         return Bytes::copy_from_slice(text.as_bytes());
     };
-    let mut out =
-        String::with_capacity(text.len() + ROOT_BASE.len() + NATIVE_LOADING_STYLE.len() + NATIVE_SCRIPT_TAG.len());
+    let added = ROOT_BASE.len() + NATIVE_LOADING_STYLE.len() + NATIVE_SCRIPT_TAG.len() + HTML_SCRIPT_TAG.len();
+    let mut out = String::with_capacity(text.len() + added);
     out.push_str(before);
     if add_base {
         out.push_str(ROOT_BASE);
@@ -714,6 +758,9 @@ fn with_native_web_head(text: &str) -> Bytes {
     }
     if add_script {
         out.push_str(NATIVE_SCRIPT_TAG);
+    }
+    if add_html {
+        out.push_str(HTML_SCRIPT_TAG);
     }
     out.push_str(after);
     Bytes::from(out.into_bytes())
@@ -897,6 +944,12 @@ fn serve_static_asset(
         ),
         NATIVE_SCRIPT_PATH => (
             Bytes::from_static(NATIVE_SCRIPT_JS),
+            "application/javascript; charset=utf-8",
+            "no-cache",
+            false,
+        ),
+        HTML_SCRIPT_PATH => (
+            Bytes::from_static(HTML_SCRIPT_JS),
             "application/javascript; charset=utf-8",
             "no-cache",
             false,
@@ -1187,6 +1240,12 @@ async fn handle_own_route(
     if req.uri().path() == "/_inline-ui/outline" {
         return ControlFlow::Break(handle_outline_request(&req, config, is_loopback).await);
     }
+    if matches!(req.uri().path(), "/_inline-ui/html" | "/_inline-ui/html/height") {
+        return ControlFlow::Break(handle_html_request(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/html/frame" {
+        return ControlFlow::Break(html_frame_page());
+    }
     if matches!(req.uri().path(), "/_inline-ui/push/key" | "/_inline-ui/push/subscribe" | "/_inline-ui/push/unsubscribe") {
         return ControlFlow::Break(handle_push_request(req, config, is_loopback).await);
     }
@@ -1439,7 +1498,7 @@ mod tests {
         let page = br#"<!doctype html><html lang="en"><meta charset="utf-8"><link rel="preload" href="app_bg.wasm?v=1"><script type="module" src="boot.js"></script>"#;
         let out = inject_into_html(page);
         let text = std::str::from_utf8(&out).unwrap_or_default();
-        assert!(text.starts_with(r#"<!doctype html><html lang="en"><base href="/"><link rel="stylesheet" href="/_inline-ui/native-loading.css"><script src="/_inline-ui/native-web.js"></script><meta charset="utf-8">"#), "{text}");
+        assert!(text.starts_with(r#"<!doctype html><html lang="en"><base href="/"><link rel="stylesheet" href="/_inline-ui/native-loading.css"><script src="/_inline-ui/native-web.js"></script><script defer src="/_inline-ui/html-frames.js"></script><meta charset="utf-8">"#), "{text}");
         assert!(!text.contains("/_inline-ui/widget.js"), "{text}");
         let again = inject_into_html(&out);
         assert_eq!(again, out);
