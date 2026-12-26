@@ -61,6 +61,7 @@ sed -e "s#__OPENCODE_SETUP_DIR__#$REPO#g" -e "s#__OPENCODE_CONFIG_DIR__#$CONFIG_
   "$REPO/config/opencode.json" | install_stdin "$CONFIG_DIR/opencode.json"
 install_stdin "$CONFIG_DIR/inline-ui-policy.md" <"$REPO/opencode-inline-ui/policy.md"
 install_stdin "$CONFIG_DIR/cli.json" <"$REPO/config/cli.json"
+install_stdin "$CONFIG_DIR/commands/image.md" <"$REPO/config/commands/image.md"
 # Antigravity drops OpenCode's instructions, so its tool-use rules go where agy reads global rules.
 install_stdin "$HOME/.gemini/GEMINI.md" <"$REPO/config/antigravity-GEMINI.md"
 if [[ ! -f "$CONFIG_DIR/web-proxy.env" ]]; then
