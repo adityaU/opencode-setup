@@ -149,3 +149,64 @@ export function nextStep(now: Situation): Step {
   if (lap.at === lap.origin) return { kind: "leave" }
   return { kind: "switch", to: lap.origin, delay: CLOSING_WAIT_MS, lap: { ...lap, at: lap.origin, failures: 0, closing: true } }
 }
+
+/**
+ * Providers that end a failed turn as an ordinary reply, by the finish code that marks one. The
+ * `retry` hook never sees these.
+ */
+const HALTS: Readonly<Record<string, readonly string[]>> = {
+  "antigravity-acp": ["quota_cooldown", "circuit_open", "api_error_halted", "agy_unavailable"],
+}
+
+/** What a session's transcript says about the turn that just ended, if a failure hides in it. */
+export interface Halt {
+  readonly model: ModelRef
+  /** The models that halted since the user last wrote, before this one. */
+  readonly earlier: readonly ModelRef[]
+  readonly reason: string
+}
+
+/** `messages` are oldest first. */
+export function readHalt(messages: readonly unknown[]): Halt | null {
+  const halted: ModelRef[] = []
+  let last: Record<string, unknown> | undefined
+  let lastHalted = false
+  for (const message of messages) {
+    if (!isRecord(message)) continue
+    if (message.type === "user") {
+      halted.length = 0
+      last = undefined
+      lastHalted = false
+    } else if (message.type === "assistant") {
+      const model = readRef(message.model)
+      last = message
+      lastHalted = model !== null && (HALTS[model.providerID]?.includes(text(message.rawFinish) ?? "") ?? false)
+      if (model && lastHalted) halted.push(model)
+    }
+  }
+  const model = halted.pop()
+  if (!last || !lastHalted || !model) return null
+  const content: readonly unknown[] = Array.isArray(last.content) ? last.content : []
+  // The notice is the reply's last text; what came before it is the model's own work
+  const notice = content.flatMap((part) => (isRecord(part) && part.type === "text" ? text(part.text) ?? [] : [])).at(-1)
+  return { model, earlier: halted, reason: notice ?? "The provider stopped the turn." }
+}
+
+/**
+ * The model that takes over from one that halted, or null to leave the turn ended. Each model may
+ * halt once per message from the user, so models that are all out can't hand the turn round forever.
+ */
+export function afterHalt(now: {
+  readonly settings: Settings
+  readonly halt: Halt
+  readonly available: (model: ModelRef) => boolean
+}): ModelRef | null {
+  const { settings, halt } = now
+  const slot = slotOf(settings.slots, halt.model)
+  if (!settings.enabled || slot < 0 || halt.earlier.some((model) => sameModel(model, halt.model))) return null
+  for (const step of [1, 2]) {
+    const to = settings.slots[(slot + step) % 3]
+    if (to && ![halt.model, ...halt.earlier].some((model) => sameModel(model, to)) && now.available(to)) return to
+  }
+  return null
+}
