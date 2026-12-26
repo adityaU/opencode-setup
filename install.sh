@@ -45,6 +45,8 @@ if [[ "$BUILD" == 1 ]]; then
   echo "== Building plugins"
   (cd "$REPO/opencode-inline-ui" && npm ci --no-audit --no-fund && npm run build:web)
   (cd "$REPO/opencode-inline-ui/proxy" && cargo build --release)
+  # The block that shows files and pages beside OpenCode's terminal app (oc-view).
+  (cd "$REPO/opencode-inline-ui/viewer" && cargo build --release)
   # The Desktop GUI parts (gui/plugin.toml folders) load as source; only the server and Web parts need packages.
   (cd "$REPO/opencode-quota-bar" && npm ci --no-audit --no-fund)
   (cd "$REPO/opencode-pty-v2" && npm ci --no-audit --no-fund)

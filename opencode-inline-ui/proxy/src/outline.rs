@@ -23,7 +23,7 @@ const MAX_FAILURES: usize = 20;
 const MAX_CHANGE_MESSAGES: usize = 24;
 
 /// A session id as it may go into an upstream path.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(Box<str>);
 
 impl SessionId {

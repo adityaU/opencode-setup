@@ -1,0 +1,41 @@
+[package]
+name = "oc-view"
+version = "0.1.0"
+edition = "2024"
+description = "Shows a page or file preview in a terminal block: headless Chrome drawn with the Kitty graphics protocol"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+clone_on_ref_ptr = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+wildcard_enum_match_arm = "warn"
+
+[dependencies]
+base64 = "0.22"
+command-fds = { version = "0.3", features = ["tokio"] }
+rustix = { version = "1", features = ["stdio", "termios"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "time", "fs"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

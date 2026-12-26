@@ -3,8 +3,10 @@
 mod assistant_widgets;
 mod audio;
 mod config;
+mod file_view;
 mod history;
 mod html_view;
+mod mcp_app;
 mod mesh;
 mod outline;
 mod pdf_view;

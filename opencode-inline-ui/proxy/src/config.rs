@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::html_view::Heights;
+use crate::mcp_app::SnapshotCache;
 use crate::outline::Outlines;
 use crate::preview_token::PreviewTokens;
 use crate::push::Push;
@@ -63,12 +64,15 @@ pub struct ProxyConfig {
     pub assets: Arc<StaticAssets>,
     /// The PDF page's files, read as they are asked for.
     pub pdf_assets: PathBuf,
+    pub file_assets: PathBuf,
     /// Tokens that open the preview routes to the Web app.
     pub preview_tokens: PreviewTokens,
     /// Session messages read for their outlines.
     pub outlines: Outlines,
     /// How tall the HTML in the chat came out.
     pub html_heights: Heights,
+    /// Cached headless PNG snapshots of MCP App views for TUI Kitty previews.
+    pub mcp_app_snapshots: SnapshotCache,
     /// Phone notifications.
     pub push: Push,
 }
@@ -105,9 +109,11 @@ impl ProxyConfig {
             upstream_origin,
             assets,
             pdf_assets: assets_dir.join("pdf"),
+            file_assets: assets_dir.join("file"),
             preview_tokens: PreviewTokens::default(),
             outlines: Outlines::default(),
             html_heights: Heights::default(),
+            mcp_app_snapshots: SnapshotCache::default(),
             push: Push::default(),
         })
     }

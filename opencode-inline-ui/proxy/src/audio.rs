@@ -110,6 +110,32 @@ impl AudioTarget {
     }
 }
 
+/// What the player can take: any container it knows, or only WAV (`format=wav`), as for a browser
+/// that can't play the original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamFormat {
+    Native,
+    Wav,
+}
+
+#[derive(Debug)]
+pub struct StreamRequest {
+    pub target: AudioTarget,
+    pub format: StreamFormat,
+}
+
+impl StreamRequest {
+    /// # Errors
+    /// `path` is missing.
+    pub fn parse(query: &str) -> Result<Self, AudioQueryError> {
+        let format = match query_value(query, &["format"]) {
+            Some("wav") => StreamFormat::Wav,
+            Some(_) | None => StreamFormat::Native,
+        };
+        Ok(Self { target: AudioTarget::parse(query)?, format })
+    }
+}
+
 impl InfoRequest {
     /// # Errors
     /// `path` is missing, or `bins` isn't an integer in `32..=4096`.
@@ -1012,9 +1038,11 @@ async fn transcode_blocking(path: Arc<Path>, ext: Arc<str>) -> Result<Vec<u8>, D
 ///
 /// # Errors
 /// Path validation failures, oversize files or overlong transcodes, or undecodable audio.
-pub async fn audio_stream(target: &AudioTarget) -> Result<AudioStream, PreviewError> {
-    let file = resolve_file(target).await?;
-    if let Some(content_type) = native_content_type(&file.ext) {
+pub async fn audio_stream(request: &StreamRequest) -> Result<AudioStream, PreviewError> {
+    let file = resolve_file(&request.target).await?;
+    if request.format == StreamFormat::Native
+        && let Some(content_type) = native_content_type(&file.ext)
+    {
         return Ok(AudioStream {
             content_type,
             len: file.key.size,
@@ -1128,6 +1156,8 @@ mod tests {
             );
         }
         assert!(AudioTarget::parse("path=a.ogg&bins=1").is_ok());
+        assert!(StreamRequest::parse("path=a.aiff&format=wav").is_ok_and(|r| r.format == StreamFormat::Wav));
+        assert!(StreamRequest::parse("path=a.aiff").is_ok_and(|r| r.format == StreamFormat::Native));
     }
 
     #[test]

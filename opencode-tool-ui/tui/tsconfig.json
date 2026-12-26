@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "isolatedModules": true,
+    "typeRoots": ["../../opencode-inline-ui/node_modules/@types"],
+    "types": ["node"],
+    "baseUrl": "..",
+    "paths": {
+      "@opencode/plugin/tui": ["../opencode-inline-ui/node_modules/@opencode/plugin/dist/tui/index.d.ts"],
+      "@opencode/theme/tui": ["../opencode-inline-ui/node_modules/@opencode/theme/dist/tui/index.d.ts"],
+      "solid-js": ["../opencode-inline-ui/node_modules/solid-js/types/index.d.ts"],
+      "solid-js/store": ["../opencode-inline-ui/node_modules/solid-js/store/types/index.d.ts"],
+      "@opentui/core": ["../opencode-inline-ui/node_modules/@opentui/core/index.d.ts"]
+    }
+  },
+  "include": [
+    "./**/*.ts",
+    "./types.d.ts",
+    "../gui/classify.ts",
+    "../gui/limits.ts",
+    "../gui/ndjson.ts",
+    "../gui/store.ts"
+  ]
+}

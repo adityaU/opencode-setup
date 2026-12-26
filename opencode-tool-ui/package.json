@@ -6,13 +6,17 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./tui": "./tui/index.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
-    "gui"
+    "gui",
+    "tui"
   ],
   "scripts": {
-    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit"
+    "test": "node --test test/*.test.ts",
+    "test:tui": "BUN_BE_BUN=1 opencode test --preload ./test/solid.bun.ts ./test/native.bun.ts",
+    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p tui --noEmit"
   }
 }

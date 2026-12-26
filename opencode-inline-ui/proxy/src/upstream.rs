@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
-use hyper::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, HOST, HeaderValue};
+use hyper::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -81,4 +81,29 @@ pub async fn open(config: &ProxyConfig, path: &str, accept: &'static str) -> Res
 pub async fn get_json(config: &ProxyConfig, path: &str) -> Result<Bytes, UpstreamError> {
     let res = open(config, path, "application/json").await?;
     Ok(res.into_body().collect().await.map_err(|_| UpstreamError::Unreachable)?.to_bytes())
+}
+
+pub async fn post_json(config: &ProxyConfig, path: &str, body: Vec<u8>) -> Result<Bytes, UpstreamError> {
+    let stream = TcpStream::connect(config.upstream_addr).await.map_err(|_| UpstreamError::Unreachable)?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| UpstreamError::Unreachable)?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut req = Request::post(path)
+        .header(HOST, &config.upstream_authority)
+        .header(ACCEPT, "application/json")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(auth) = authorization().await {
+        req = req.header(AUTHORIZATION, auth);
+    }
+    let req = req.body(Full::new(Bytes::from(body))).map_err(|_| UpstreamError::BadRequest)?;
+    let res = sender.send_request(req).await.map_err(|_| UpstreamError::Unreachable)?;
+    if res.status().is_success() {
+        Ok(res.into_body().collect().await.map_err(|_| UpstreamError::Unreachable)?.to_bytes())
+    } else {
+        Err(UpstreamError::Refused(res.status()))
+    }
 }

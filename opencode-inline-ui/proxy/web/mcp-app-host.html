@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenCode MCP App</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #111318;
+  --surface: #181b22;
+  --raised: #222631;
+  --border: #2c3140;
+  --text: #e6eaf2;
+  --muted: #9aa3b2;
+  --accent: #6ea8fe;
+  --danger: #f87171;
+  --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --raised: #eef0f4;
+    --border: #d8dce4;
+    --text: #141821;
+    --muted: #5a6475;
+    --accent: #2563eb;
+    --danger: #dc2626;
+  }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--font);
+}
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+body.embed header,
+body.bare header {
+  display: none;
+}
+body.embed main,
+body.bare main {
+  padding: 0;
+}
+body.embed iframe {
+  border: 0;
+  border-radius: 0;
+  min-height: 200px;
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111318;
+  --surface: #181b22;
+  --raised: #222631;
+  --border: #2c3140;
+  --text: #e6eaf2;
+  --muted: #9aa3b2;
+  --accent: #6ea8fe;
+  --danger: #f87171;
+}
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --raised: #eef0f4;
+  --border: #d8dce4;
+  --text: #141821;
+  --muted: #5a6475;
+  --accent: #2563eb;
+  --danger: #dc2626;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.title {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.spacer { flex: 1; }
+button {
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px;
+}
+#status {
+  margin: auto;
+  padding: 18px 22px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  max-width: 540px;
+  text-align: center;
+}
+#status.error { color: var(--danger); border-color: var(--danger); }
+iframe {
+  width: 100%;
+  flex: 1;
+  min-height: 360px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: transparent;
+  display: none;
+}
+</style>
+</head>
+<body>
+<header>
+  <span class="title" id="app-title">MCP App</span>
+  <span class="meta" id="app-server">loading…</span>
+  <span class="meta" id="app-uri" style="display:none"></span>
+  <span class="spacer"></span>
+  <button id="btn-reload" type="button">Reload</button>
+</header>
+<main>
+  <div id="status">Loading MCP App view…</div>
+  <iframe id="app-frame" sandbox="allow-scripts allow-forms allow-popups" title="OpenCode MCP App"></iframe>
+</main>
+<script>
+"use strict";
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const session = qs.get("session") || "";
+  const message = qs.get("message") || "";
+  const call = qs.get("call") || "";
+  const token = qs.get("t") || "";
+  const embed = qs.get("embed") === "1";
+  const forcedTheme = qs.get("theme") === "dark" ? "dark" : qs.get("theme") === "light" ? "light" : "";
+  if (embed) document.body.classList.add("embed");
+  // The terminal's preview block has a bar of its own
+  if (qs.get("bare") === "1") document.body.classList.add("bare");
+  if (forcedTheme) document.documentElement.dataset.theme = forcedTheme;
+
+  const titleEl = document.getElementById("app-title");
+  const serverEl = document.getElementById("app-server");
+  const uriEl = document.getElementById("app-uri");
+  const statusEl = document.getElementById("status");
+  const frameEl = document.getElementById("app-frame");
+  const reloadBtn = document.getElementById("btn-reload");
+
+  const darkMq = window.matchMedia("(prefers-color-scheme: dark)");
+  let payload = null;
+  let initialized = false;
+  let themeSentRev = "";
+
+  function scheme() {
+    return forcedTheme || (darkMq.matches ? "dark" : "light");
+  }
+
+  function defaultThemeCss() {
+    const dark = scheme() === "dark";
+    if (dark) {
+      return `:root{color-scheme:dark;--bg:#111318;--surface:#181b22;--raised:#222631;--hover:#2a2f3d;--strong:#f4f6fb;--text:#e6eaf2;--muted:#9aa3b2;--faint:#6f7889;--border:#2c3140;--border-strong:#3f475b;--accent:#6ea8fe;--accent-bg:rgba(110,168,254,.16);--on-accent:#0b1020;--link:#7cb4ff;--success:#34d399;--warning:#fbbf24;--danger:#f87171;--info:#60a5fa;--success-bg:rgba(52,211,153,.14);--warning-bg:rgba(251,191,36,.14);--danger-bg:rgba(248,113,113,.14);--info-bg:rgba(96,165,250,.14);--c1:#60a5fa;--c2:#fb923c;--c3:#34d399;--c4:#c084fc;--c5:#22d3ee;--c6:#f472b6;--font:system-ui,-apple-system,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}`;
+    }
+    return `:root{color-scheme:light;--bg:#ffffff;--surface:#f6f7f9;--raised:#eef0f4;--hover:#e5e8ef;--strong:#111827;--text:#1f2937;--muted:#6b7280;--faint:#9ca3af;--border:#e5e7eb;--border-strong:#cbd5e1;--accent:#2563eb;--accent-bg:rgba(37,99,235,.1);--on-accent:#ffffff;--link:#2563eb;--success:#059669;--warning:#d97706;--danger:#dc2626;--info:#2563eb;--success-bg:rgba(5,150,105,.12);--warning-bg:rgba(217,119,6,.12);--danger-bg:rgba(220,38,38,.12);--info-bg:rgba(37,99,235,.12);--c1:#2563eb;--c2:#ea580c;--c3:#059669;--c4:#9333ea;--c5:#0891b2;--c6:#db2777;--font:system-ui,-apple-system,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}`;
+  }
+
+  function themeCss() {
+    return (payload && payload.themeCss) ? payload.themeCss : defaultThemeCss();
+  }
+
+  function authQuery(extra) {
+    const p = new URLSearchParams(extra);
+    if (token) p.set("t", token);
+    return p.toString();
+  }
+
+  function showError(msg) {
+    statusEl.textContent = msg;
+    statusEl.className = "error";
+    statusEl.style.display = "block";
+    frameEl.style.display = "none";
+  }
+
+  function postToFrame(messageObj) {
+    if (!frameEl.contentWindow) return;
+    frameEl.contentWindow.postMessage({ jsonrpc: "2.0", ...messageObj }, "*");
+  }
+
+  function sendToolData() {
+    if (!payload) return;
+    postToFrame({
+      method: "ui/notifications/tool-input",
+      params: { arguments: payload.input || {} },
+    });
+    postToFrame({
+      method: "ui/notifications/tool-result",
+      params: {
+        content: Array.isArray(payload.content) ? payload.content : [],
+        ...(payload.structuredContent !== undefined ? { structuredContent: payload.structuredContent } : {}),
+        ...(payload.meta !== undefined ? { _meta: payload.meta } : {}),
+        ...(payload.isError ? { isError: true } : {}),
+      },
+    });
+  }
+
+  async function proxyToolCall(params) {
+    const name = params && typeof params.name === "string" ? params.name : "";
+    const args = params && typeof params.arguments === "object" && params.arguments !== null ? params.arguments : {};
+    if (payload && payload.server === "html" && name === "theme") {
+      const css = themeCss();
+      const rev = `${scheme()}:${css.length}`;
+      if (args.seen === rev) {
+        await new Promise((r) => setTimeout(r, 15000));
+      }
+      themeSentRev = rev;
+      return { structuredContent: { rev, css } };
+    }
+    const q = authQuery({ session, server: payload.server });
+    const res = await fetch(`/_inline-ui/mcp-app/call?${q}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (!res.ok) throw new Error((json && json.error) || text || `HTTP ${res.status}`);
+    return json && json.data !== undefined ? json.data : json;
+  }
+
+  async function proxyReadResource(params) {
+    const uri = params && typeof params.uri === "string" ? params.uri : "";
+    const q = authQuery({ session, server: payload.server });
+    const res = await fetch(`/_inline-ui/mcp-app/resource?${q}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uri }),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (!res.ok) throw new Error((json && json.error) || text || `HTTP ${res.status}`);
+    return json && json.data !== undefined ? json.data : json;
+  }
+
+  window.addEventListener("message", async (ev) => {
+    if (!frameEl.contentWindow || ev.source !== frameEl.contentWindow) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    const { id, method, params } = msg;
+    if (!method) return;
+
+    if (method === "ui/initialize") {
+      postToFrame({
+        id,
+        result: {
+          protocolVersion: "2026-01-26",
+          hostInfo: { name: "opencode-tui-popout", version: "1.0.0" },
+          hostCapabilities: { openLinks: {}, serverTools: {}, serverResources: {} },
+          hostContext: {
+            theme: scheme(),
+            displayMode: "fullscreen",
+            availableDisplayModes: ["inline", "fullscreen"],
+          },
+        },
+      });
+      return;
+    }
+
+    if (method === "ui/notifications/initialized") {
+      initialized = true;
+      sendToolData();
+      return;
+    }
+
+    if (method === "ui/notifications/size-changed") {
+      const h = Math.round(Number(params && params.height));
+      if (Number.isFinite(h) && h > 0 && h <= 20000) {
+        if (embed) {
+          const clamped = Math.max(120, Math.min(1200, h));
+          frameEl.style.flex = "0 0 auto";
+          frameEl.style.height = `${clamped}px`;
+          frameEl.style.minHeight = `${clamped}px`;
+        } else {
+          frameEl.style.minHeight = `${Math.max(320, h)}px`;
+        }
+      }
+      return;
+    }
+
+    if (method === "ui/open-link") {
+      const url = String((params && params.url) || "");
+      if (/^https?:\/\//i.test(url)) window.open(url, "_blank", "noopener,noreferrer");
+      if (id !== undefined) postToFrame({ id, result: {} });
+      return;
+    }
+
+    if (method === "tools/call") {
+      try {
+        const result = await proxyToolCall(params);
+        if (id !== undefined) postToFrame({ id, result });
+        // oc-html calls `theme` right after initialized; make sure tool-result is delivered
+        if (!initialized) {
+          initialized = true;
+          sendToolData();
+        }
+      } catch (err) {
+        if (id !== undefined) {
+          postToFrame({ id, error: { code: -32000, message: String(err && err.message ? err.message : err) } });
+        }
+      }
+      return;
+    }
+
+    if (method === "resources/read") {
+      try {
+        const result = await proxyReadResource(params);
+        if (id !== undefined) postToFrame({ id, result });
+      } catch (err) {
+        if (id !== undefined) {
+          postToFrame({ id, error: { code: -32000, message: String(err && err.message ? err.message : err) } });
+        }
+      }
+      return;
+    }
+
+    if (id !== undefined) {
+      postToFrame({ id, result: {} });
+    }
+  });
+
+  darkMq.addEventListener("change", () => {
+    if (!initialized) return;
+    postToFrame({
+      method: "ui/notifications/host-context-changed",
+      params: { theme: scheme() },
+    });
+  });
+
+  async function load() {
+    if (!session || !message || !call) {
+      showError("Missing session, message, or call query parameters.");
+      return;
+    }
+    initialized = false;
+    statusEl.className = "";
+    statusEl.textContent = "Loading MCP App view…";
+    statusEl.style.display = "block";
+    frameEl.style.display = "none";
+    try {
+      const q = authQuery({ session, message, call });
+      const res = await fetch(`/_inline-ui/mcp-app/data?${q}`);
+      const text = await res.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch {}
+      if (!res.ok || !data) {
+        throw new Error((data && data.error) || text || `HTTP ${res.status}`);
+      }
+      payload = data;
+      const toolLabel = data.tool || "MCP App";
+      titleEl.textContent = toolLabel;
+      document.title = `${toolLabel} — OpenCode MCP App`;
+      serverEl.textContent = data.server || "mcp";
+      if (data.resourceUri) {
+        uriEl.textContent = data.resourceUri;
+        uriEl.style.display = "inline-block";
+      } else {
+        uriEl.style.display = "none";
+      }
+      statusEl.style.display = "none";
+      frameEl.style.display = "block";
+      frameEl.srcdoc = data.resourceHtml;
+    } catch (err) {
+      showError(`Could not load MCP App: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+
+  reloadBtn.addEventListener("click", load);
+  void load();
+})();
+</script>
+</body>
+</html>

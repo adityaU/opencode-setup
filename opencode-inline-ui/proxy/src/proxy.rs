@@ -22,7 +22,9 @@ use crate::audio;
 use crate::config::ProxyConfig;
 use crate::history::{HistoryReader, OlderPages};
 use crate::html_view::{self, Height, HtmlCall, HtmlError};
+use crate::mcp_app::{self, AppTarget, McpAppError, ServerTarget, SnapshotRequest};
 use crate::outline::{OutlineError, SessionId};
+use crate::file_view::{self, FileRoute};
 use crate::pdf_view::{self, PdfRoute};
 use crate::preview::{self, PreviewError, PreviewKind};
 use crate::preview_token;
@@ -86,6 +88,8 @@ self.addEventListener("activate", (event) => {
 const SERVICE_WORKER_ALLOWED: HeaderName = HeaderName::from_static("service-worker-allowed");
 const PREVIEW_KIND_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-kind");
 const PREVIEW_META_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-meta");
+const PREVIEW_WIDTH_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-width");
+const PREVIEW_HEIGHT_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-height");
 const FRAME_MS_HEADER: HeaderName = HeaderName::from_static("x-ocui-frame-ms");
 const AUDIO_SOURCE_HEADER: HeaderName = HeaderName::from_static("x-ocui-audio-source");
 
@@ -225,8 +229,8 @@ fn attach_preview_cors(headers: &mut hyper::HeaderMap, origin: CorsOrigin<'_>) {
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static(
-            "X-Ocui-Preview-Kind, X-Ocui-Preview-Meta, X-Ocui-Frame-Ms, X-Ocui-Audio-Source, \
-             Content-Range, Accept-Ranges, Content-Length",
+            "X-Ocui-Preview-Kind, X-Ocui-Preview-Meta, X-Ocui-Preview-Width, X-Ocui-Preview-Height, \
+             X-Ocui-Frame-Ms, X-Ocui-Audio-Source, Content-Range, Accept-Ranges, Content-Length",
         ),
     );
 }
@@ -529,6 +533,30 @@ async fn handle_pdf_request(route: PdfRoute<'_>, method: &Method, config: &Proxy
     res
 }
 
+/// `/_inline-ui/file/view` and its script and style.
+async fn handle_file_view_request(route: FileRoute, method: &Method, config: &ProxyConfig) -> Response<ProxyBody> {
+    if *method != Method::GET && *method != Method::HEAD {
+        return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
+    }
+    let bytes = match route.read(&config.file_assets).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("file page {route:?}: {err}");
+            return plain_response(StatusCode::NOT_FOUND, "File not found\n");
+        }
+    };
+    let len = HeaderValue::from(bytes.len());
+    let mut res = Response::new(full_body(if *method == Method::HEAD { Bytes::new() } else { bytes }));
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(route.content_type()));
+    headers.insert(CONTENT_LENGTH, len);
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+    if route == FileRoute::Page {
+        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(file_view::PAGE_POLICY));
+    }
+    res
+}
+
 /// `/_inline-ui/html`: a call's HTML. `/_inline-ui/html/height`: how tall it came out, kept with `h=`.
 async fn handle_html_request(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
     if let Err(res) = gate_preview_route(req, config, is_loopback).await {
@@ -553,6 +581,121 @@ async fn handle_html_request(req: &Request<Incoming>, config: &ProxyConfig, is_l
         Err(err @ (HtmlError::Missing | HtmlError::Upstream(UpstreamError::Refused(StatusCode::NOT_FOUND)))) => {
             fail(StatusCode::NOT_FOUND, err.to_string())
         }
+        Err(err) => fail(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+/// `/_inline-ui/mcp-app/view`: standalone MCP Apps host shell for TUI pop-outs (opened via Rex or browser).
+fn mcp_app_view_page() -> Response<ProxyBody> {
+    let mut res = Response::new(full_body(Bytes::from_static(mcp_app::HOST_PAGE.as_bytes())));
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
+}
+
+/// `/_inline-ui/mcp-app/data`: returns the tool call's MCP App payload and `ui://` resource HTML.
+async fn handle_mcp_app_data(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = cors_origin(req, config);
+    let fail = |status, message: String| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    let query = req.uri().query().unwrap_or("");
+    let Some(target) = AppTarget::from_query(query) else {
+        return fail(StatusCode::BAD_REQUEST, "Missing session, message, or call".to_owned());
+    };
+    match mcp_app::load_popout_data(config, &target).await {
+        Ok(body) => json_response(StatusCode::OK, body, origin),
+        Err(err @ (McpAppError::Missing | McpAppError::Upstream(UpstreamError::Refused(StatusCode::NOT_FOUND)))) => {
+            fail(StatusCode::NOT_FOUND, err.to_string())
+        }
+        Err(McpAppError::BadPayload(msg)) => fail(StatusCode::BAD_REQUEST, msg.to_owned()),
+        Err(err) => fail(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+/// `/_inline-ui/mcp-app/snapshot`: renders a cached Retina PNG snapshot of an MCP App view.
+async fn handle_mcp_app_snapshot(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = cors_origin(req, config);
+    let fail = |status, message: String| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    let query = req.uri().query().unwrap_or("");
+    let Some(snap_req) = SnapshotRequest::from_query(query) else {
+        return fail(StatusCode::BAD_REQUEST, "Missing session, message, or call".to_owned());
+    };
+    match mcp_app::render_snapshot(config, &snap_req).await {
+        Ok(rendered) => {
+            let len = rendered.png.len();
+            let body = if *req.method() == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                full_body(Bytes::from_owner(Arc::clone(&rendered.png)))
+            };
+            let mut res = Response::new(body);
+            let headers = res.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=60"));
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+            headers.insert(PREVIEW_WIDTH_HEADER, HeaderValue::from(rendered.width));
+            headers.insert(PREVIEW_HEIGHT_HEADER, HeaderValue::from(rendered.height));
+            attach_preview_cors(headers, origin);
+            res
+        }
+        Err(err @ (McpAppError::Missing | McpAppError::Upstream(UpstreamError::Refused(StatusCode::NOT_FOUND)))) => {
+            fail(StatusCode::NOT_FOUND, err.to_string())
+        }
+        Err(McpAppError::NoBrowser) => fail(StatusCode::SERVICE_UNAVAILABLE, McpAppError::NoBrowser.to_string()),
+        Err(McpAppError::BadPayload(msg)) => fail(StatusCode::BAD_REQUEST, msg.to_owned()),
+        Err(err) => fail(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+/// `/_inline-ui/mcp-app/call` and `/_inline-ui/mcp-app/resource`: proxies MCP App JSON-RPC calls.
+async fn handle_mcp_app_rpc(req: Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    let allowed = cors_origin(&req, config).0.and_then(|o| HeaderValue::from_bytes(o.as_bytes()).ok());
+    let origin = CorsOrigin(allowed.as_ref());
+    let fail = |status, message: String| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    if *req.method() == Method::OPTIONS {
+        let mut res = Response::new(full_body(Bytes::new()));
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        attach_preview_cors(res.headers_mut(), origin);
+        return res;
+    }
+    if *req.method() != Method::POST {
+        return fail(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed".to_owned());
+    }
+    if !preview_authorized(&req, config, is_loopback).await {
+        return fail(StatusCode::UNAUTHORIZED, "Unauthorized".to_owned());
+    }
+    let query = req.uri().query().unwrap_or("");
+    let Some(target) = ServerTarget::from_query(query) else {
+        return fail(StatusCode::BAD_REQUEST, "Missing session or server".to_owned());
+    };
+    let is_call = req.uri().path().ends_with("/call");
+    let max_bytes: usize = if is_call { 65_536 } else { 8_192 };
+    let Ok(collected) = http_body_util::Limited::new(req.into_body(), max_bytes).collect().await else {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large".to_owned());
+    };
+    let body = collected.to_bytes();
+    let result = if is_call {
+        mcp_app::forward_tool_call(config, &target, &body).await
+    } else {
+        mcp_app::forward_read_resource(config, &target, &body).await
+    };
+    match result {
+        Ok(bytes) => {
+            let mut res = Response::new(full_body(Bytes::from(bytes)));
+            let headers = res.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            attach_preview_cors(headers, origin);
+            res
+        }
+        Err(McpAppError::BadPayload(msg)) => fail(StatusCode::BAD_REQUEST, msg.to_owned()),
+        Err(McpAppError::Upstream(UpstreamError::Refused(status))) => fail(status, format!("Upstream answered {status}")),
         Err(err) => fail(StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
@@ -639,7 +782,7 @@ async fn handle_audio_stream_request(
         return res;
     }
     let origin = cors_origin(req, config);
-    let target = match audio::AudioTarget::parse(req.uri().query().unwrap_or("")) {
+    let target = match audio::StreamRequest::parse(req.uri().query().unwrap_or("")) {
         Ok(t) => t,
         Err(err) => return bad_audio_query(err, origin),
     };
@@ -1275,11 +1418,26 @@ async fn handle_own_route(
     if matches!(req.uri().path(), "/_inline-ui/html" | "/_inline-ui/html/height") {
         return ControlFlow::Break(handle_html_request(&req, config, is_loopback).await);
     }
+    if let Some(route) = FileRoute::parse(req.uri().path()) {
+        return ControlFlow::Break(handle_file_view_request(route, req.method(), config).await);
+    }
     if let Some(route) = PdfRoute::parse(req.uri().path()) {
         return ControlFlow::Break(handle_pdf_request(route, req.method(), config).await);
     }
     if req.uri().path() == "/_inline-ui/html/frame" {
         return ControlFlow::Break(html_frame_page());
+    }
+    if req.uri().path() == "/_inline-ui/mcp-app/view" {
+        return ControlFlow::Break(mcp_app_view_page());
+    }
+    if req.uri().path() == "/_inline-ui/mcp-app/data" {
+        return ControlFlow::Break(handle_mcp_app_data(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == "/_inline-ui/mcp-app/snapshot" {
+        return ControlFlow::Break(handle_mcp_app_snapshot(&req, config, is_loopback).await);
+    }
+    if matches!(req.uri().path(), "/_inline-ui/mcp-app/call" | "/_inline-ui/mcp-app/resource") {
+        return ControlFlow::Break(handle_mcp_app_rpc(req, config, is_loopback).await);
     }
     if matches!(req.uri().path(), "/_inline-ui/push/key" | "/_inline-ui/push/subscribe" | "/_inline-ui/push/unsubscribe") {
         return ControlFlow::Break(handle_push_request(req, config, is_loopback).await);

@@ -229,9 +229,23 @@ fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
             "files" | "toolCalls" => {
                 out.insert(k.clone(), compact_value(v, 0));
             }
-            // HTML for the chat, drawn over it by `web/html-frames.js`; it is fetched apart
-            "mcpApp" if v.pointer("/meta/html").is_some_and(Value::is_string) => {
-                out.insert("html".to_owned(), Value::Bool(true));
+            // MCP App metadata (`opencode-html` + any generic `ui://` MCP App server)
+            "mcpApp" => {
+                if v.pointer("/meta/html").is_some_and(Value::is_string) {
+                    out.insert("html".to_owned(), Value::Bool(true));
+                }
+                if let Some(obj) = v.as_object() {
+                    let mut app = Map::new();
+                    if let Some(server) = obj.get("server").and_then(Value::as_str) {
+                        app.insert("server".to_owned(), Value::String(server.to_owned()));
+                    }
+                    if let Some(uri) = obj.get("resourceUri").and_then(Value::as_str) {
+                        app.insert("resourceUri".to_owned(), Value::String(uri.to_owned()));
+                    }
+                    if !app.is_empty() {
+                        out.insert("mcpApp".to_owned(), Value::Object(app));
+                    }
+                }
             }
             _ => {}
         }

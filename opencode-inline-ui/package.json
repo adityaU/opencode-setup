@@ -6,19 +6,22 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./tui": "./tui/index.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
     "gui",
+    "tui",
     "dist",
     "policy.md",
     "README.md"
   ],
   "scripts": {
-    "build:web": "vite build --config vite.web.config.ts && vite build --config vite.pdf.config.ts",
-    "typecheck": "tsc --noEmit && tsc -p gui --noEmit",
-    "test": "node --test test/*.test.ts"
+    "build:web": "vite build --config vite.web.config.ts && vite build --config vite.pdf.config.ts && vite build --config vite.file.config.ts",
+    "typecheck": "tsc --noEmit && tsc -p gui --noEmit && tsc -p tui --noEmit",
+    "test": "node --test test/*.test.ts",
+    "test:tui": "BUN_BE_BUN=1 opencode test ./test/links.bun.ts"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.4.0",
@@ -26,6 +29,8 @@
   },
   "devDependencies": {
     "@opencode/plugin": "2.4.6",
+    "@opencode/theme": "^2.4.6",
+    "@opentui/core": "^0.9.13",
     "@types/node": "^22.0.0",
     "effect": "4.1.0",
     "pdfjs-dist": "^6.5.438",
