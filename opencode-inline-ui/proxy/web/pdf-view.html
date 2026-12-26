@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF</title>
+<link rel="stylesheet" href="/_inline-ui/pdf/view.css">
+</head>
+<body>
+<div id="scroll" tabindex="0"><div id="viewer" class="pdfViewer"></div></div>
+<form id="find" role="search" hidden>
+<input id="find-text" type="text" aria-label="Find in this PDF" placeholder="Find" autocomplete="off" spellcheck="false">
+<span id="find-count" role="status"></span>
+<button type="button" id="find-prev" aria-label="Previous match">↑</button>
+<button type="submit" id="find-next" aria-label="Next match">↓</button>
+<button type="button" id="find-close" aria-label="Close find">×</button>
+</form>
+<div id="password" hidden><form><label for="password-text" id="password-label">This PDF needs a password.</label><input id="password-text" type="password" autocomplete="off"><button type="submit">Open</button></form></div>
+<p id="message" role="status">Opening PDF…</p>
+<script type="module" src="/_inline-ui/pdf/view.js"></script>
+</body>
+</html>

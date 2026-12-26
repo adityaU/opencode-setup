@@ -10,7 +10,8 @@ import { renderPayload, renderStreaming } from "./render"
 import { DEMO_PAYLOAD } from "./demo"
 import { createLiveStore, proxyFetcher } from "./live"
 import { createAnswers } from "./answers"
-import { registerFileViewers, webProxy } from "./files"
+import { createFilePreviews, registerFileViewers, webProxy, type FileServices } from "./files"
+import { registerPanelViewers } from "./panel"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"]
 const MAX_STATES = 400
@@ -112,6 +113,8 @@ export default plugin.defineWindow((ctx) => {
   const gesturesPref = Store.Value<boolean>("phoneGestures", true)
   const notifyPref = Store.Value<boolean>("phoneNotify", false)
   const phonePrefs = [fpsPref, hidePref, densityPref, gesturesPref, notifyPref]
+  /** Desktop: the floating bar on code and text files too, in place of the app's own code view. */
+  const panelTextPref = Store.Value<boolean>("panelBarText", true)
   const phoneV = () => phonePrefs.map((p) => p.Version()).join(".")
 
   // Turning notifications on needs the server's leave: its proxy hands the page a token
@@ -152,25 +155,31 @@ export default plugin.defineWindow((ctx) => {
     else if (id === "phone-fps") fpsPref.Set(value === true)
     else if (id === "phone-composer-hide") hidePref.Set(String(value))
     else if (id === "phone-density") densityPref.Set(String(value))
+    else if (id === "panel-text") panelTextPref.Set(value === true)
   }
 
   // Tool Output UI shows these on its own settings page, with everything else these plugins add.
   // Without it they are rows of this plugin.
   const Contracts = ctx.GetService("Contracts")
-  Contracts.Provide("opencode-inline-ui.settings", { rows: phoneSettings, set: setPhone })
+  const panelSettings = (): SettingRow[] => web ? [] : [{
+    id: "panel-text", title: "Floating buttons on code and text", value: panelTextPref.Get(),
+    description: "Files in the side panel start right under the tabs. Turn this off to get OpenCode's own code view back: it jumps to the line in a link and lets you comment on lines.",
+  }]
+  Contracts.Provide("opencode-inline-ui.settings", { rows: phoneSettings, panelRows: panelSettings, set: setPhone })
   const hub = Contracts.Use<{ readonly page: string }>("opencode-tool-ui.settings-page")
   let ownRows: Contribution[] = []
   function placeSettings(): void {
-    const own = web && hub.State() !== "active"
+    const own = hub.State() !== "active"
     if (own === ownRows.length > 0) return
     for (const row of ownRows) row.Withdraw()
-    ownRows = own ? phoneSettings().map((row) => ctx.AddSetting({
+    const rows = (): SettingRow[] => [...phoneSettings(), ...panelSettings()]
+    ownRows = own ? rows().map((row) => ctx.AddSetting({
       id: row.id,
-      title: `Phone: ${row.title}`,
+      title: row.id.startsWith("phone-") ? `Phone: ${row.title}` : row.title,
       description: row.description,
       render(view) {
-        const now = phoneSettings().find((r) => r.id === row.id) ?? row
-        return view.Memo(row.id, `${String(now.value)}:${phoneV()}`, () => now.items
+        const now = rows().find((r) => r.id === row.id) ?? row
+        return view.Memo(row.id, `${String(now.value)}:${phoneV()}:${panelTextPref.Version()}`, () => now.items
           ? ui.segmented({ value: String(now.value), items: [...now.items], onChange: view.Handler((ev) => setPhone(row.id, String(ev.value))) })
           : ui.switch({ checked: now.value === true, label: row.title, onChange: view.Handler((ev) => setPhone(row.id, ev.checked === true)) }))
       },
@@ -433,6 +442,11 @@ export default plugin.defineWindow((ctx) => {
     return { id: e.id, status: e.status, error: e.error }
   }
 
+  function hasEmbed(st: BlockState): boolean {
+    for (const e of embeds.values()) if (e.readers.has(st)) return true
+    return false
+  }
+
   /** Follows a new web view until it loads or fails, redrawing its widgets as the state changes. */
   function watchEmbed(entry: EmbedEntry, tries: number): void {
     if (!entry.id || !Embeds) return
@@ -617,7 +631,8 @@ export default plugin.defineWindow((ctx) => {
       const payload = p.payload
       const st = state(key)
       const narrow = isNarrow()
-      const node = view.Memo("ocui", `${hash}:${narrow ? 1 : 0}:${answers.version(key)}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`, () => {
+      const version = `${hash}:${narrow ? 1 : 0}:${answers.version(key)}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`
+      const draw = (): UiNode => {
         st.images = []
         const env: Env = { view, host, st, key, narrow }
         try {
@@ -625,7 +640,9 @@ export default plugin.defineWindow((ctx) => {
         } catch (err) {
           return errorRow("ui", err)
         }
-      })
+      }
+      // Desktop stops drawing a web view (a PDF) inside a memo as soon as the memo is reused
+      const node = hasEmbed(st) ? draw() : view.Memo("ocui", version, draw)
       // Fields the build just made: read their versions too, so focus and typing redraw the block.
       editorVersion(key)
       return node
@@ -665,7 +682,24 @@ export default plugin.defineWindow((ctx) => {
   } catch {
     Audio = null
   }
-  registerFileViewers(ctx, { Http, Images, Theme, Workspace: ctx.GetService("Workspace"), Embeds, open, Audio, tint, proxy: webProxy(ctx) })
+  const Server = ctx.GetService("Server")
+  const fileServices: FileServices = {
+    Http, Images, Theme, Workspace: ctx.GetService("Workspace"), Embeds, open, Audio, tint, proxy: webProxy(ctx),
+    async serverText(path) {
+      const res = await Server.RequestAsync("GET", serverFileRoute(path))
+      if (!res.ok || typeof res.text !== "string") throw new Error(res.status === 404 ? "File not found" : `The file couldn't be read (${res.status}).`)
+      return res.text
+    },
+  }
+  const previews = createFilePreviews(ctx, fileServices)
+  // Web keeps the app's rows: its phone layout places them itself
+  if (web) registerFileViewers(ctx, previews)
+  else {
+    const panel = registerPanelViewers(ctx, { ...fileServices, System, Menu, Layout, openUrl: open }, previews)
+    const apply = (): void => panel.setText(panelTextPref.Get())
+    panelTextPref.Changed.Connect(apply)
+    apply()
+  }
 
   ctx.AddCommand({
     id: "demo",

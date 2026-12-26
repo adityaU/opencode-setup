@@ -61,6 +61,8 @@ pub struct ProxyConfig {
     pub upstream_authority: String,
     pub upstream_origin: String,
     pub assets: Arc<StaticAssets>,
+    /// The PDF page's files, read as they are asked for.
+    pub pdf_assets: PathBuf,
     /// Tokens that open the preview routes to the Web app.
     pub preview_tokens: PreviewTokens,
     /// Session messages read for their outlines.
@@ -102,6 +104,7 @@ impl ProxyConfig {
             upstream_authority,
             upstream_origin,
             assets,
+            pdf_assets: assets_dir.join("pdf"),
             preview_tokens: PreviewTokens::default(),
             outlines: Outlines::default(),
             html_heights: Heights::default(),

@@ -1,0 +1,22 @@
+/* The PDF page the file panel embeds. Its colours come from the plugin, which knows the theme. */
+:root { --bg: #161616; --surface: #232323; --text: #ededed; --muted: #8b8b8b; --border: #3a3a3a; --accent: #7aa2f7; color-scheme: dark; }
+:root.light { color-scheme: light; }
+html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+body { font: 13px system-ui, sans-serif; color: var(--text); }
+#scroll { position: absolute; inset: 0; overflow: auto; outline: none; }
+.pdfViewer { --page-margin: 0 auto 8px; --page-border: none; padding-bottom: 0; }
+[hidden] { display: none !important; }
+#find { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; margin: 0; padding: 5px 6px 5px 10px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface); box-shadow: 0 6px 24px #0006; animation: rise 0.12s ease-out; }
+@keyframes rise { from { opacity: 0; transform: translate(-50%, 6px); } }
+@media (prefers-reduced-motion: reduce) { #find { animation: none; } }
+input { font: inherit; color: var(--text); background: transparent; border: 0; outline: none; }
+#find input { width: 180px; }
+#find-count { color: var(--muted); min-width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
+button { font: inherit; color: var(--text); background: transparent; border: 0; border-radius: 6px; min-width: 26px; height: 26px; cursor: pointer; }
+button:hover { background: color-mix(in srgb, var(--text) 10%, transparent); }
+button:focus-visible, #password input:focus-visible { outline: 2px solid var(--accent); }
+#message { position: fixed; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; text-align: center; color: var(--muted); pointer-events: none; }
+#password { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); }
+#password form { display: flex; flex-direction: column; gap: 10px; width: 260px; }
+#password input { padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); }
+#password button { background: var(--surface); border: 1px solid var(--border); height: 30px; }

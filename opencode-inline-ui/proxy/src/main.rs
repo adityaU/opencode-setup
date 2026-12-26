@@ -7,6 +7,7 @@ mod history;
 mod html_view;
 mod mesh;
 mod outline;
+mod pdf_view;
 mod preview;
 mod preview_token;
 mod proxy;

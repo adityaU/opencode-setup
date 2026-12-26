@@ -1,8 +1,7 @@
 // File previews in the file panel for what the app can't show itself: 3D models (orbited live, each frame
 // drawn by the local web proxy in Rust), Quick Look 3D scenes, the image formats Preview.app opens and its
 // documents. The look follows the old web previewer (`src/filePreview.tsx`, `src/meshViewer.tsx`).
-// The app already shows png/jpg/gif/svg/bmp/ico/webp/avif, video, audio, pdf and Office files, so those stay
-// with it.
+// On Desktop `panel.ts` puts these, and the app's own kinds of file, under one small floating bar.
 
 import ui from "@opencode/ui"
 
@@ -20,6 +19,8 @@ const DEVICE_SCALE = 2
 const MAX_FILES = 12
 /** Waveform columns asked of the proxy. */
 const WAVE_BINS = 600
+/** Characters of source shown at most; more slows the window down. */
+export const MAX_SOURCE = 600_000
 /** Embedded web views for documents kept at once. */
 const MAX_EMBEDS = 4
 
@@ -37,6 +38,8 @@ const IMAGE_EXTS = [
   "iiq", "kdc", "dcr", "mrw", "erf", "gpr",
 ]
 const DOC_EXTS = ["ai", "eps", "ps", "lpdf", "ofd", "pset", "rtf", "rtfd", "doc", "odt", "pages", "numbers", "key", "webarchive"]
+/** Pictures the app decodes itself: read straight from the workspace, so they need no proxy. */
+export const APP_IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"]
 /** Formats Desktop's own viewers show in the file panel; the proxy previews them too, for other surfaces. */
 const OTHER_PREVIEW_EXTS = [
   "pdf", "docx", "xlsx", "pptx", "xls", "ppt", "mp4", "mov", "m4v", "webm", "mkv", "avi", "bmp", "ico", "avif",
@@ -58,6 +61,8 @@ export interface FileServices {
   /** Where the preview routes are, on Web: the session's server, with a token for them. Null on
    * Desktop, which uses this machine's proxy. Asked again once a token stops working. */
   readonly proxy: (() => Promise<ProxyAccess | null>) | null
+  /** A file's text through the window's server, for one outside the workspace. */
+  readonly serverText?: (path: string) => Promise<string>
 }
 
 /** A proxy's preview routes: its base URL and the token that opens them, if it needs one. */
@@ -102,6 +107,35 @@ function route(path: string, q: string): string {
 /** A file's preview URL on the current proxy. */
 export function previewUrl(path: string): string {
   return route("/_inline-ui/preview", `path=${encodeURIComponent(path)}`)
+}
+
+/** Tells when a file in the workspace changes on disk: `Workspace.FileChanged` alone stays silent about
+ *  files nobody watches. Null for a file outside the workspace, or on another machine. */
+export function watchFile(svc: FileServices, path: string, directory: string, onChange: () => void): WatchHandle | null {
+  const inside = svc.Workspace.Relative(path, directory)
+  if (inside === null) return null
+  try {
+    const watch = svc.Workspace.WatchPath(inside)
+    let n = 0
+    // An editor's save is often several changes in a row
+    watch.Changed.Connect(() => {
+      const mine = ++n
+      task.delay(0.15, () => {
+        if (mine === n) onChange()
+      })
+    })
+    return watch
+  } catch {
+    return null
+  }
+}
+
+/** A file's text, or why it can't be read. */
+export async function readText(svc: FileServices, path: string, directory: string): Promise<string> {
+  const res = await svc.Workspace.ReadFileAsync(svc.Workspace.Relative(path, directory) ?? path)
+  if (typeof res.text === "string") return res.text
+  if (svc.serverText && path.startsWith("/")) return svc.serverText(path)
+  throw new Error(res.error || "The file couldn't be read.")
 }
 
 /** On Web, previews come from the proxy in front of the window's server, opened with a token it
@@ -228,8 +262,11 @@ interface FileEntry {
   status: Status
   seq: number
   source: boolean
+  /** The file's text, once its source was asked for. */
+  text: string | null
   mesh: MeshView | null
   image: ImageView | null
+  watch: WatchHandle | null
   used: number
 }
 
@@ -240,13 +277,13 @@ interface EmbedEntry {
   used: number
 }
 
-function extOf(path: string): string {
+export function extOf(path: string): string {
   const base = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || ""
   const dot = base.lastIndexOf(".")
   return dot > 0 ? base.slice(dot + 1).toLowerCase() : ""
 }
 
-function baseName(path: string): string {
+export function baseName(path: string): string {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
 }
 
@@ -272,7 +309,7 @@ function groupDigits(n: number): string {
 }
 
 /** A size as the old viewer wrote one: 512 B, 12.3 KB, 4.20 MB. */
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return ""
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -327,7 +364,7 @@ function newImageView(): ImageView {
 const HINT_TEXT: UiTextProps = { size: 11, color: "text-weaker", noWrap: true }
 
 /** A toolbar button as `.ocfp-btn`: quiet text, a soft hover, and an info tint when active. */
-function toolButton(text: string, active: boolean, onPress: UiHandler, help?: string): UiNode {
+export function toolButton(text: string, active: boolean, onPress: UiHandler, help?: string): UiNode {
   return ui.row({
     h: 23,
     px: 8,
@@ -449,11 +486,11 @@ function centered(children: UiNode[]): UiNode {
   return ui.col({ w: "full", grow: 1, minH: 0, pad: 24, gap: 8, center: true, fill: "bg-base" }, children)
 }
 
-function loadingStage(text = "Rendering preview…"): UiNode {
+export function loadingStage(text = "Rendering preview…"): UiNode {
   return centered([ui.loader({ size: 20 }), ui.text(text, { size: 12.5, color: "text-weak" })])
 }
 
-function errorStage(message: string, retry: UiHandler): UiNode {
+export function errorStage(message: string, retry: UiHandler): UiNode {
   return centered([
     ui.icon("warning", { size: 20, color: "icon-weak" }),
     ui.text("Preview unavailable", { size: 13.5, weight: "semibold", color: "text-strong" }),
@@ -471,6 +508,14 @@ export interface FilePreviews {
   previewable(path: string): boolean
   /** Draws the preview; it fills its parent, so give the parent a height. */
   render(view: View, props: FileViewerProps): UiNode
+  /** The preview alone, for a panel that shows `controls` and `facts` in a bar of its own. */
+  renderBare(view: View, props: FileViewerProps): UiNode
+  /** The buttons of the preview as it stands, in groups. */
+  controls(view: View, props: FileViewerProps): UiNode[][]
+  /** Changes when `controls` or `facts` would. */
+  controlsVersion(props: FileViewerProps): string
+  /** Its size and the like, once known. */
+  facts(props: FileViewerProps): string
   /** Fires whenever a preview changes (loads, a new 3D frame, playback). */
   onChange(callback: () => void): Connection
 }
@@ -503,10 +548,13 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     let f = files.get(key)
     if (!f) {
       const ext = extOf(path)
-      const entry: FileEntry = { key, path, directory, ext, status: { s: "loading" }, seq: 0, source: false, mesh: null, image: null, used: 0 }
+      const entry: FileEntry = { key, path, directory, ext, status: { s: "loading" }, seq: 0, source: false, text: null, mesh: null, image: null, watch: null, used: 0 }
       f = entry
       files.set(key, entry)
-      task.defer(() => load(entry))
+      task.defer(() => {
+        load(entry)
+        if (files.get(key) === entry) entry.watch = watchFile(svc, path, directory, () => reread(entry))
+      })
       if (files.size > MAX_FILES) {
         let oldest: FileEntry | null = null
         files.forEach((v) => {
@@ -521,6 +569,8 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
 
   function forget(f: FileEntry): void {
     files.delete(f.key)
+    f.watch?.Close()
+    f.watch = null
     f.seq++
     if (f.mesh && f.mesh.surface) svc.Images.Release(f.mesh.surface)
     if (f.status.s === "ready" && f.status.data.kind === "image") svc.Images.Release(f.status.data.image)
@@ -528,12 +578,41 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
 
   // ── Loading ──
 
-  function load(f: FileEntry, retried = false): void {
+  /** The app decodes this one itself; null when it can't be read that way. */
+  async function appImage(f: FileEntry): Promise<Loaded | null> {
+    const bytes = await svc.Workspace.ReadBytesAsync(svc.Workspace.Relative(f.path, f.directory) ?? f.path)
+    const image = bytes ? svc.Images.FromEncoded(bytes) : null
+    if (!bytes || !image) return null
+    for (let i = 0; i < 100; i++) {
+      const at = svc.Images.State(image)
+      if (at.status === "failed") return null
+      if (at.width && at.height) {
+        return { kind: "image", image, meta: { format: f.ext.toUpperCase(), width: at.width, height: at.height, file_size: bytes.length, engine: "" } }
+      }
+      await task.wait(0.05)
+    }
+    return null
+  }
+
+  /** `quiet` keeps what shows until the new one is ready, for a file that changed on disk. */
+  function load(f: FileEntry, retried = false, quiet = false): void {
     const seq = ++f.seq
-    f.status = { s: "loading" }
+    const shown = f.status.s === "ready" && f.status.data.kind === "image" ? f.status.data.image : null
+    if (!quiet || f.status.s !== "ready") f.status = { s: "loading" }
     redraw()
     task.spawn(async () => {
       let next: Status
+      if (APP_IMAGE_EXTS.indexOf(f.ext) >= 0) {
+        const own = await appImage(f).catch(() => null)
+        if (seq !== f.seq) return
+        if (own) {
+          if (!f.image) f.image = newImageView()
+          f.status = { s: "ready", data: own }
+          if (shown) svc.Images.Release(shown)
+          redraw()
+          return
+        }
+      }
       await ensureAccess(retried)
       if (seq !== f.seq) return
       const url = route("/_inline-ui/preview", query(f.path, f.directory))
@@ -583,6 +662,16 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
       redraw()
     })
   }
+
+  function reread(f: FileEntry): void {
+    f.text = null
+    if (f.status.s === "ready" && f.status.data.kind !== "audio") load(f, false, true)
+  }
+  svc.Workspace.FileChanged.Connect((changedPath) => {
+    files.forEach((f) => {
+      if (!f.watch && (f.path === changedPath || f.path.endsWith(`/${changedPath}`))) reread(f)
+    })
+  })
 
   async function failure(url: string, res: HttpResponse): Promise<string> {
     if (res.status === 0) {
@@ -726,7 +815,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     }
   }
 
-  function meshStage(view: View, f: FileEntry, meta: MeshMeta): UiNode {
+  function meshControls(view: View, f: FileEntry): UiNode[][] {
     const v = f.mesh || (f.mesh = newMeshView())
     const setMode = (m: Shading) => view.Handler(() => {
       v.mode = m
@@ -737,6 +826,29 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
       presetCamera(v.cam, p)
       requestFrame(f, true)
     })
+    return [
+      [segment([
+        toolButton("Shaded", v.mode === "shaded", setMode("shaded")),
+        toolButton("Wire", v.mode === "wireframe", setMode("wireframe"), "Wireframe"),
+        toolButton("X-Ray", v.mode === "xray", setMode("xray")),
+        toolButton("Normals", v.mode === "normals", setMode("normals")),
+      ])],
+      [segment([
+        toolButton("Iso", false, preset("iso"), "Isometric view"),
+        toolButton("Front", false, preset("front"), "Front view"),
+        toolButton("Top", false, preset("top"), "Top view"),
+        toolButton("Right", false, preset("right"), "Right view"),
+      ])],
+      [toolButton("Grid", v.grid, view.Handler(() => {
+        v.grid = !v.grid
+        requestFrame(f, true)
+        redraw()
+      }), "Build plate grid")],
+    ]
+  }
+
+  function meshStage(view: View, f: FileEntry, meta: MeshMeta, bare: boolean): UiNode {
+    const v = f.mesh || (f.mesh = newMeshView())
     const down = view.Handler((ev) => {
       const e = ev as unknown as SurfacePointerEvent
       noteSize(f, v, e)
@@ -837,25 +949,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
             toolButton("Retry", false, view.Handler(() => requestFrame(f, true))),
           ])
         : null,
-      floatingToolbar("3D viewer controls", [
-        [segment([
-          toolButton("Shaded", v.mode === "shaded", setMode("shaded")),
-          toolButton("Wire", v.mode === "wireframe", setMode("wireframe"), "Wireframe"),
-          toolButton("X-Ray", v.mode === "xray", setMode("xray")),
-          toolButton("Normals", v.mode === "normals", setMode("normals")),
-        ])],
-        [segment([
-          toolButton("Iso", false, preset("iso"), "Isometric view"),
-          toolButton("Front", false, preset("front"), "Front view"),
-          toolButton("Top", false, preset("top"), "Top view"),
-          toolButton("Right", false, preset("right"), "Right view"),
-        ])],
-        [toolButton("Grid", v.grid, view.Handler(() => {
-          v.grid = !v.grid
-          requestFrame(f, true)
-          redraw()
-        }), "Build plate grid")],
-      ]),
+      bare ? null : floatingToolbar("3D viewer controls", meshControls(view, f)),
       hintPill("Drag to orbit · Shift+drag to pan · Scroll to zoom · Double-click to reset"),
     ])
 
@@ -869,7 +963,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     items.push(formatBytes(meta.file_size))
     return ui.col({ w: "full", h: "full", minH: 0 }, [
       stage,
-      hud(meta.format || f.ext.toUpperCase(), items, actions(view, f)),
+      hud(meta.format || f.ext.toUpperCase(), items, bare ? [] : actions(view, f)),
     ])
   }
 
@@ -890,23 +984,47 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     return checker
   }
 
-  function imageStage(view: View, f: FileEntry, image: ImageId, meta: ImageMeta): UiNode {
+  function resetImage(v: ImageView): void {
+    v.fit = true
+    v.zoom = 1
+    v.panX = 0
+    v.panY = 0
+    v.rotation = 0
+  }
+  function zoomImage(v: ImageView, factor: number): void {
+    v.fit = false
+    v.zoom = clampN(Number((v.zoom * factor).toFixed(3)), 0.15, 12)
+  }
+
+  function imageControls(view: View, f: FileEntry): UiNode[][] {
     const v = f.image || (f.image = newImageView())
-    const reset = (): void => {
-      v.fit = true
-      v.zoom = 1
-      v.panX = 0
-      v.panY = 0
-      v.rotation = 0
-    }
-    const step = (factor: number): void => {
-      v.fit = false
-      v.zoom = clampN(Number((v.zoom * factor).toFixed(3)), 0.15, 12)
-    }
     const act = (fn: () => void) => view.Handler(() => {
       fn()
       redraw()
     })
+    return [
+      [segment([
+        toolButton("Fit", v.fit, act(() => resetImage(v)), "Fit to the panel"),
+        toolButton("100%", !v.fit && Math.abs(v.zoom - 1) < 0.02, act(() => {
+          v.fit = false
+          v.zoom = 1
+          v.panX = 0
+          v.panY = 0
+        }), "Actual size"),
+        toolButton("−", false, act(() => zoomImage(v, 0.8)), "Zoom out"),
+        toolButton("+", false, act(() => zoomImage(v, 1.25)), "Zoom in"),
+      ])],
+      [toolButton("↻", false, act(() => {
+        v.rotation = (v.rotation + 90) % 360
+      }), "Rotate 90°")],
+      [toolButton("Alpha", v.checker, act(() => {
+        v.checker = !v.checker
+      }), "Show transparency as a checkerboard")],
+    ]
+  }
+
+  function imageStage(view: View, f: FileEntry, image: ImageId, meta: ImageMeta, bare: boolean): UiNode {
+    const v = f.image || (f.image = newImageView())
     const down = view.Handler((ev) => {
       const e = ev as unknown as SurfacePointerEvent
       const now = Date.now()
@@ -918,7 +1036,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
         if (v.fit) {
           v.fit = false
           v.zoom = 1.5
-        } else reset()
+        } else resetImage(v)
         redraw()
         return
       }
@@ -947,7 +1065,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
       if (v.fit && !e.ctrl && !e.meta && !e.mod) return
       const dy = (typeof e.dy === "number" ? e.dy : 0) * (e.precise ? 1 : 40)
       if (!dy) return
-      step(Math.exp(-dy * 0.002))
+      zoomImage(v, Math.exp(-dy * 0.002))
       redraw()
     })
 
@@ -955,7 +1073,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     const natW = meta.width > 0 ? meta.width / DEVICE_SCALE : 0
     const natH = meta.height > 0 ? meta.height / DEVICE_SCALE : 0
     const pic = v.fit || !natW || !natH
-      ? ui.box({ pin: { top: 46, left: 18, right: 18, bottom: 18 }, center: true }, [
+      ? ui.box({ pin: { top: bare ? 18 : 46, left: 18, right: 18, bottom: 18 }, center: true }, [
           ui.box({ w: "full", h: "full", rotate: v.rotation || undefined }, [
             ui.image({ image, w: "full", h: "full", fit: "contain", label: baseName(f.path) }),
           ]),
@@ -981,32 +1099,14 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
         onPointerUp: up,
         onScroll: scroll,
       }),
-      floatingToolbar("Image preview controls", [
-        [segment([
-          toolButton("Fit", v.fit, act(reset), "Fit to the panel"),
-          toolButton("100%", !v.fit && Math.abs(v.zoom - 1) < 0.02, act(() => {
-            v.fit = false
-            v.zoom = 1
-            v.panX = 0
-            v.panY = 0
-          }), "Actual size"),
-          toolButton("−", false, act(() => step(0.8)), "Zoom out"),
-          toolButton("+", false, act(() => step(1.25)), "Zoom in"),
-        ])],
-        [toolButton("↻", false, act(() => {
-          v.rotation = (v.rotation + 90) % 360
-        }), "Rotate 90°")],
-        [toolButton("Alpha", v.checker, act(() => {
-          v.checker = !v.checker
-        }), "Show transparency as a checkerboard")],
-      ]),
+      bare ? null : floatingToolbar("Image preview controls", imageControls(view, f)),
     ])
     const items: HudItem[] = []
     if (meta.width > 0 && meta.height > 0) items.push(`${meta.width} × ${meta.height} px`)
     items.push(formatBytes(meta.file_size))
     if (!v.fit) items.push(`${Math.round(v.zoom * 100)}%`)
     if (meta.engine) items.push({ text: meta.engine, muted: true })
-    return ui.col({ w: "full", h: "full", minH: 0 }, [stage, hud(meta.format || f.ext.toUpperCase(), items, actions(view, f))])
+    return ui.col({ w: "full", h: "full", minH: 0 }, [stage, hud(meta.format || f.ext.toUpperCase(), items, bare ? [] : actions(view, f))])
   }
 
   // ── Documents ──
@@ -1081,7 +1181,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     if (entry.status === "loading" && tries < 120) task.delay(0.25, () => watchEmbed(entry, tries + 1))
   }
 
-  function docStage(view: View, f: FileEntry, url: string, kind: "pdf" | "html", meta: DocMeta): UiNode {
+  function docStage(view: View, f: FileEntry, url: string, kind: "pdf" | "html", meta: DocMeta, bare: boolean): UiNode {
     const e = embedFor(url)
     let stage: UiNode
     if (e.id && (e.status === "ready" || e.status === "loading")) {
@@ -1108,7 +1208,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     const items: HudItem[] = []
     if (meta.file_size > 0) items.push(formatBytes(meta.file_size))
     if (meta.engine) items.push({ text: meta.engine, muted: true })
-    return ui.col({ w: "full", h: "full", minH: 0 }, [stage, hud(meta.format || (kind === "pdf" ? "PDF" : "DOC"), items, actions(view, f))])
+    return ui.col({ w: "full", h: "full", minH: 0 }, [stage, hud(meta.format || (kind === "pdf" ? "PDF" : "DOC"), items, bare ? [] : actions(view, f))])
   }
 
   // ── Audio ──
@@ -1252,7 +1352,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     return ui.canvas({ w: 16, h: 16, viewBox: [16, 16], shapes })
   }
 
-  function audioStage(view: View, f: FileEntry, meta: AudioMeta): UiNode {
+  function audioStage(view: View, f: FileEntry, meta: AudioMeta, bare: boolean): UiNode {
     const mine = player.key === f.key
     const status = mine ? player.status : "idle"
     const duration = meta.duration > 0 ? meta.duration : mine ? player.duration : 0
@@ -1334,74 +1434,121 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     if (meta.bitrate_kbps) items.push(`${Math.round(meta.bitrate_kbps)} kbps`)
     items.push(formatBytes(meta.file_size))
     if (meta.codec && meta.codec.toUpperCase() !== (meta.format || "").toUpperCase()) items.push({ text: meta.codec, muted: true })
-    return ui.col({ w: "full", h: "full", minH: 0 }, [stage, hud(meta.format || f.ext.toUpperCase(), items, actions(view, f))])
+    return ui.col({ w: "full", h: "full", minH: 0 }, [stage, hud(meta.format || f.ext.toUpperCase(), items, bare ? [] : actions(view, f))])
   }
 
   // ── Shared ──
 
+  function toggleSource(f: FileEntry): void {
+    f.source = !f.source
+    redraw()
+  }
+
   function actions(view: View, f: FileEntry): UiNode[] {
     const out: UiNode[] = []
     if (TEXT_SOURCE_EXTS.indexOf(f.ext) >= 0) {
-      out.push(hudButton(f.source ? "Preview" : "Source", f.source ? "eye" : "code", view.Handler(() => {
-        f.source = !f.source
-        redraw()
-      }), f.source ? "Switch to the visual preview" : "Switch to the raw source"))
+      out.push(hudButton(f.source ? "Preview" : "Source", f.source ? "eye" : "code", view.Handler(() => toggleSource(f)),
+        f.source ? "Switch to the visual preview" : "Switch to the raw source"))
     }
     const open = svc.open
     if (open) out.push(hudButton("Open", "arrow-up-right", view.Handler(() => open(f.path)), "Open in the default app"))
     return out
   }
 
-  function sourceView(view: View, f: FileEntry): UiNode {
-    let doc: CodeDocument | null = null
-    try {
-      doc = svc.Workspace.OpenDocument(f.path)
-    } catch {
-      doc = null
+  // `ui.codeView` would be the natural choice, but the app stops a file viewer that opens a document for it.
+  function sourceView(view: View, f: FileEntry, bare: boolean): UiNode {
+    if (f.text === null) {
+      f.text = ""
+      task.defer(() => void readText(svc, f.path, f.directory).then(
+        (text) => {
+          f.text = text.length > MAX_SOURCE ? `${text.slice(0, MAX_SOURCE)}\n…` : text
+          redraw()
+        },
+        (err: unknown) => {
+          f.text = String(err instanceof Error ? err.message : err)
+          redraw()
+        },
+      ))
     }
-    const format = f.ext.toUpperCase()
     return ui.col({ w: "full", h: "full", minH: 0 }, [
-      doc ? ui.codeView({ doc, w: "full", grow: 1 }) : centered([ui.text("The source couldn't be opened.", { size: 13, color: "text-weak" })]),
-      hud(format, ["Source"], actions(view, f)),
+      ui.box({ w: "full", grow: 1, minH: 0, scrollY: true, fill: "bg-base", pt: bare ? 44 : 6 }, [
+        ui.code({ content: f.text, language: f.ext, lineNumbers: true, wrap: true, w: "full" }),
+      ]),
+      hud(f.ext.toUpperCase(), ["Source"], bare ? [] : actions(view, f)),
     ])
   }
 
-  function render(view: View, props: FileViewerProps): UiNode {
+  function draw(view: View, props: FileViewerProps, bare: boolean): UiNode {
     const f = entryFor(props.path, props.directory)
     const st = f.status
-    const mv = f.mesh
-    const version = [
-      changed.Version(), themeV, view.dark ? 1 : 0, st.s, f.source ? 1 : 0,
-      mv ? `${mv.mode}${mv.grid ? 1 : 0}${mv.shown ? 1 : 0}${mv.error}${mv.surface || ""}${mv.drag ? 1 : 0}` : "",
-    ].join(":")
-    return view.Memo(`file-preview:${f.key}`, version, () => {
-      if (f.source) return sourceView(view, f)
+    const version = [changed.Version(), themeV, view.dark ? 1 : 0, st.s, bare ? 1 : 0, stateOf(f)].join(":")
+    const drawn = (): UiNode => {
+      if (f.source) return sourceView(view, f, bare)
       if (st.s === "loading") return loadingStage()
       if (st.s === "error") return errorStage(st.message, view.Handler(() => load(f)))
       const d = st.data
-      if (d.kind === "mesh") return meshStage(view, f, d.meta)
-      if (d.kind === "image") return imageStage(view, f, d.image, d.meta)
-      if (d.kind === "audio") return audioStage(view, f, d.meta)
-      return docStage(view, f, d.url, d.kind, d.meta)
-    }) || loadingStage()
+      if (d.kind === "mesh") return meshStage(view, f, d.meta, bare)
+      if (d.kind === "image") return imageStage(view, f, d.image, d.meta, bare)
+      if (d.kind === "audio") return audioStage(view, f, d.meta, bare)
+      return docStage(view, f, d.url, d.kind, d.meta, bare)
+    }
+    // Desktop stops drawing a web view inside a memo as soon as the memo is reused
+    const webView = st.s === "ready" && !f.source && st.data.kind !== "mesh" && st.data.kind !== "image" && st.data.kind !== "audio"
+    return webView ? drawn() : view.Memo(`file-preview:${f.key}`, version, drawn) || loadingStage()
+  }
+
+  function stateOf(f: FileEntry): string {
+    const m = f.mesh
+    const i = f.image
+    return [
+      f.status.s, f.source ? 1 : 0,
+      m ? `${m.mode}${m.grid ? 1 : 0}${m.shown ? 1 : 0}${m.error}${m.surface || ""}${m.drag ? 1 : 0}` : "",
+      i ? `${i.fit ? 1 : 0}${i.zoom === 1 ? 1 : 0}${i.checker ? 1 : 0}` : "",
+    ].join(":")
+  }
+
+  function controls(view: View, props: FileViewerProps): UiNode[][] {
+    const f = entryFor(props.path, props.directory)
+    const out: UiNode[][] = []
+    if (f.status.s === "ready" && !f.source) {
+      if (f.status.data.kind === "mesh") out.push(...meshControls(view, f))
+      if (f.status.data.kind === "image") out.push(...imageControls(view, f))
+    }
+    if (TEXT_SOURCE_EXTS.indexOf(f.ext) >= 0) {
+      out.push([toolButton("Source", f.source, view.Handler(() => toggleSource(f)), f.source ? "Switch to the visual preview" : "Switch to the raw source")])
+    }
+    return out
+  }
+
+  function facts(props: FileViewerProps): string {
+    const st = entryFor(props.path, props.directory).status
+    return st.s === "ready" && st.data.meta.file_size > 0 ? formatBytes(st.data.meta.file_size) : ""
   }
 
   const previewable = new Set([...MESH_EXTS, ...QUICKLOOK_3D_EXTS, ...IMAGE_EXTS, ...DOC_EXTS, ...AUDIO_EXTS, ...OTHER_PREVIEW_EXTS])
-  return { previewable: (path) => previewable.has(extOf(path)), render, onChange: (callback) => changed.Connect(() => callback()) }
+  return {
+    previewable: (path) => previewable.has(extOf(path)),
+    render: (view, props) => draw(view, props, false),
+    renderBare: (view, props) => draw(view, props, true),
+    controls,
+    controlsVersion: (props) => `${changed.Version()}:${stateOf(entryFor(props.path, props.directory))}`,
+    facts,
+    onChange: (callback) => changed.Connect(() => callback()),
+  }
 }
 
+/** The kinds of file these previews add to the file panel. */
+export const PREVIEW_VIEWERS: readonly (readonly [id: string, title: string, extensions: string[]])[] = [
+  ["mesh3d", "3D model", MESH_EXTS],
+  ["quicklook3d", "3D scene", QUICKLOOK_3D_EXTS],
+  ["preview-image", "Image", IMAGE_EXTS],
+  ["preview-document", "Document", DOC_EXTS],
+  ["audio", "Audio", AUDIO_EXTS],
+]
+
 /** The previews, as file viewers in the file panel. */
-export function registerFileViewers(ctx: WindowContext, svc: FileServices): FilePreviews {
-  const previews = createFilePreviews(ctx, svc)
-  const viewers: [string, string, string[]][] = [
-    ["mesh3d", "3D model", MESH_EXTS],
-    ["quicklook3d", "3D scene", QUICKLOOK_3D_EXTS],
-    ["preview-image", "Image", IMAGE_EXTS],
-    ["preview-document", "Document", DOC_EXTS],
-    ["audio", "Audio", AUDIO_EXTS],
-  ]
-  for (const [id, title, extensions] of viewers) {
+export function registerFileViewers(ctx: WindowContext, previews: FilePreviews): void {
+  for (const [id, title, extensions] of PREVIEW_VIEWERS) {
     ctx.AddFileViewer({ id, title, extensions, render: (view, props) => previews.render(view, props) })
   }
-  return previews
 }

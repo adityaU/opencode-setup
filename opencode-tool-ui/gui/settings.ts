@@ -41,6 +41,8 @@ interface OfferedRow {
 }
 interface OfferedSettings {
   rows(): OfferedRow[]
+  /** Settings for files in the side panel; older versions of the plugin have none. */
+  panelRows?(): OfferedRow[]
   set(id: string, value: string | boolean): void
 }
 
@@ -105,6 +107,10 @@ export function installSettings(ctx: WindowContext, deps: SettingsDeps): void {
     flag("turn-summary", "Summary after each turn", "Files changed, lines added and removed, and what failed. Open a file there to see its changes.", deps.turnSummary),
     flag("live-bar", "Bar while working", "The current step, the time so far and Stop, above the message box.", deps.liveBar),
   ]
+  const files = (): Row[] => {
+    const offered = inline.State() === "active" ? inline.Get() : null
+    return offered?.panelRows?.().map((row): Row => ({ ...row, set: (v) => offered.set(row.id, v) })) ?? []
+  }
   const phone = (): Row[] => {
     const offered = inline.State() === "active" ? inline.Get() : null
     const rows = offered ? offered.rows().map((row): Row => ({ ...row, set: (v) => offered.set(row.id, v) })) : []
@@ -164,7 +170,7 @@ export function installSettings(ctx: WindowContext, deps: SettingsDeps): void {
       ui.field({ editor: extensions, multiline: true, mono: true, w: "full", label: EXTENSIONS.title, placeholder: "None: every file opens in Neovim" }),
     ])
 
-  const all = (): Row[] => [...cards(), ...turns(), ...phone()]
+  const all = (): Row[] => [...cards(), ...turns(), ...files(), ...phone()]
   ctx.AddSettingsPage({
     id: PAGE,
     title: "Tools and replies",
@@ -181,6 +187,7 @@ export function installSettings(ctx: WindowContext, deps: SettingsDeps): void {
         list(view, "Tool steps", cards()),
         deps.openTarget.get() === "neovim" ? extensionList(view) : null,
         list(view, "Turns", turns()),
+        list(view, "Files in the side panel", files()),
         list(view, "Phone", phone()),
       ])
     },

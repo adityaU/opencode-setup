@@ -23,6 +23,7 @@ use crate::config::ProxyConfig;
 use crate::history::{HistoryReader, OlderPages};
 use crate::html_view::{self, Height, HtmlCall, HtmlError};
 use crate::outline::{OutlineError, SessionId};
+use crate::pdf_view::{self, PdfRoute};
 use crate::preview::{self, PreviewError, PreviewKind};
 use crate::preview_token;
 use crate::push::PushError;
@@ -494,6 +495,37 @@ fn html_frame_page() -> Response<ProxyBody> {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(html_view::FRAME_POLICY));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+    res
+}
+
+/// `/_inline-ui/pdf/view` and the files it loads.
+async fn handle_pdf_request(route: PdfRoute<'_>, method: &Method, config: &ProxyConfig) -> Response<ProxyBody> {
+    if *method != Method::GET && *method != Method::HEAD {
+        return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
+    }
+    let (bytes, content_type, cache_control) = match route {
+        PdfRoute::Page => (
+            Bytes::from_static(pdf_view::PAGE.as_bytes()),
+            "text/html; charset=utf-8",
+            "private, max-age=300",
+        ),
+        PdfRoute::Asset(asset) => match asset.read(&config.pdf_assets).await {
+            Ok(bytes) => (bytes, asset.content_type(), asset.cache_control()),
+            Err(err) => {
+                eprintln!("pdf page file {asset:?}: {err}");
+                return plain_response(StatusCode::NOT_FOUND, "File not found\n");
+            }
+        },
+    };
+    let len = HeaderValue::from(bytes.len());
+    let mut res = Response::new(full_body(if *method == Method::HEAD { Bytes::new() } else { bytes }));
+    let headers = res.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(CONTENT_LENGTH, len);
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if route == PdfRoute::Page {
+        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(pdf_view::PAGE_POLICY));
+    }
     res
 }
 
@@ -1242,6 +1274,9 @@ async fn handle_own_route(
     }
     if matches!(req.uri().path(), "/_inline-ui/html" | "/_inline-ui/html/height") {
         return ControlFlow::Break(handle_html_request(&req, config, is_loopback).await);
+    }
+    if let Some(route) = PdfRoute::parse(req.uri().path()) {
+        return ControlFlow::Break(handle_pdf_request(route, req.method(), config).await);
     }
     if req.uri().path() == "/_inline-ui/html/frame" {
         return ControlFlow::Break(html_frame_page());
