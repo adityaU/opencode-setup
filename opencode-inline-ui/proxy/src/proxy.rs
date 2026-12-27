@@ -1224,6 +1224,85 @@ async fn rewrite_html_response(
     Response::from_parts(parts, full_body(injected))
 }
 
+/// The app's manifest, up to which size it is rewritten (it is about 1 KB).
+const MANIFEST_MAX: usize = 64 * 1024;
+const MANIFEST_PATH: &str = "/manifest.webmanifest";
+
+/// The colour of the phone layout's bars, from the cookies `native-web.js` leaves: `rrggbb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BarColor([u8; 3]);
+
+impl BarColor {
+    fn parse(value: &str) -> Option<Self> {
+        if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let [_, rgb @ ..] = u32::from_str_radix(value, 16).ok()?.to_be_bytes();
+        Some(Self(rgb))
+    }
+
+    fn css(self) -> serde_json::Value {
+        let [r, g, b] = self.0;
+        serde_json::Value::String(format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+}
+
+/// The bars' colours while the phone is in light and in dark mode; one stands in for the other
+/// until both were seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BarColors {
+    light: BarColor,
+    dark: BarColor,
+}
+
+impl BarColors {
+    fn from_cookies(headers: &hyper::HeaderMap) -> Option<Self> {
+        let find = |name: &str| {
+            headers
+                .get_all(COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(';'))
+                .filter_map(|pair| pair.trim().split_once('='))
+                .find_map(|(key, value)| if key == name { BarColor::parse(value) } else { None })
+        };
+        let (light, dark) = (find("ocx-bar-light"), find("ocx-bar-dark"));
+        Some(Self { light: light.or(dark)?, dark: dark.or(light)? })
+    }
+}
+
+/// Android paints an installed web app's gesture bar, and its splash screen, with the manifest's
+/// colours: they become the phone layout's own. `None` if it isn't a JSON object.
+fn recolor_manifest(manifest: &[u8], colors: BarColors) -> Option<Vec<u8>> {
+    let mut manifest: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(manifest).ok()?;
+    manifest.insert("theme_color".to_owned(), colors.light.css());
+    manifest.insert("background_color".to_owned(), colors.light.css());
+    let dark = serde_json::json!({ "theme_color": colors.dark.css(), "background_color": colors.dark.css() });
+    manifest.insert("user_preferences".to_owned(), serde_json::json!({ "color_scheme_dark": dark }));
+    serde_json::to_vec(&manifest).ok()
+}
+
+async fn rewrite_manifest_response(
+    upstream_res: Response<Incoming>,
+    client_origin: Option<HeaderValue>,
+    upstream_origin: &str,
+    colors: BarColors,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = upstream_res.into_parts();
+    let Ok(collected) = http_body_util::Limited::new(body, MANIFEST_MAX).collect().await else {
+        return plain_response(StatusCode::BAD_GATEWAY, "Failed reading upstream manifest.\n");
+    };
+    let manifest = collected.to_bytes();
+    let manifest = recolor_manifest(&manifest, colors).map_or(manifest, Bytes::from);
+    for name in [CONTENT_LENGTH, TRANSFER_ENCODING, ETAG, LAST_MODIFIED] {
+        parts.headers.remove(name);
+    }
+    rewrite_response_headers(&mut parts.headers, client_origin, upstream_origin);
+    parts.headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(manifest.len()));
+    Response::from_parts(parts, full_body(manifest))
+}
+
 async fn rewrite_messages_response(
     upstream_res: Response<Incoming>,
     client_origin: Option<HeaderValue>,
@@ -1466,6 +1545,9 @@ pub async fn handle_request(
     let wants_sse = !wants_upgrade
         && *req.method() == Method::GET
         && tool_cards::is_event_stream_path(req.uri().path());
+    let bar_colors = (*req.method() == Method::GET && req.uri().path() == MANIFEST_PATH)
+        .then(|| BarColors::from_cookies(req.headers()))
+        .flatten();
     let client = client_kind(req.headers());
     let gzip = wants_messages && accepts_gzip(req.headers());
     // The event stream reads busy sessions' history with its own credentials
@@ -1485,7 +1567,7 @@ pub async fn handle_request(
     let client_origin = apply_upstream_headers(
         req.headers_mut(),
         &config,
-        wants_html || wants_messages || wants_sse,
+        wants_html || wants_messages || wants_sse || bar_colors.is_some(),
     );
 
     if wants_upgrade {
@@ -1525,6 +1607,13 @@ pub async fn handle_request(
 
     if wants_html && is_html && is_uncompressed {
         return Ok(rewrite_html_response(upstream_res, client_origin, &config.upstream_origin).await);
+    }
+
+    if let Some(colors) = bar_colors
+        && upstream_res.status() == StatusCode::OK
+        && is_uncompressed
+    {
+        return Ok(rewrite_manifest_response(upstream_res, client_origin, &config.upstream_origin, colors).await);
     }
 
     if wants_messages && upstream_res.status() == StatusCode::OK && is_json && is_uncompressed {
@@ -1616,7 +1705,7 @@ async fn handle_source_request(req: Request<Incoming>, config: &ProxyConfig, is_
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts_gzip, inject_into_html, is_local_cors_origin, is_loopback_authority, page_request, rewrite_upstream_uri};
+    use super::{BarColors, accepts_gzip, inject_into_html, is_local_cors_origin, is_loopback_authority, page_request, recolor_manifest, rewrite_upstream_uri};
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> hyper::HeaderMap {
         let mut map = hyper::HeaderMap::new();
@@ -1624,6 +1713,21 @@ mod tests {
             map.append(*name, hyper::header::HeaderValue::from_static(value));
         }
         map
+    }
+
+    #[test]
+    fn the_manifest_takes_the_bars_colours() -> Result<(), &'static str> {
+        let cookies = headers(&[("cookie", "a=1; ocx-bar-dark=0a0b0c; ocx-bar-light=red")]);
+        let colors = BarColors::from_cookies(&cookies).ok_or("no colours")?;
+        let out = recolor_manifest(br##"{"name":"OpenCode","theme_color":"#fafafa"}"##, colors).ok_or("not JSON")?;
+        let out: serde_json::Value = serde_json::from_slice(&out).map_err(|_| "not JSON")?;
+        // The light one isn't a colour, so the dark one stands in
+        assert_eq!(out.get("theme_color"), Some(&serde_json::json!("#0a0b0c")));
+        assert_eq!(out.pointer("/user_preferences/color_scheme_dark/theme_color"), Some(&serde_json::json!("#0a0b0c")));
+        assert_eq!(out.get("name"), Some(&serde_json::json!("OpenCode")));
+        assert_eq!(BarColors::from_cookies(&headers(&[("cookie", "ocx-bar-dark=\"><x")])), None);
+        assert_eq!(recolor_manifest(b"<html>", colors), None);
+        Ok(())
     }
 
     #[test]

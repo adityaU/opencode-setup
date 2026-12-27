@@ -29,7 +29,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 14
+  const VERSION = 15
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -43,13 +43,17 @@
   if (!touch || Math.min(window.screen.width, window.screen.height) >= NARROW_MAX) return
   const BAR_HEIGHT = 60
   const KEYBOARD_GAP = 120
-  /** How recent a touch or wheel must be for a timeline move to count as the reader scrolling. */
-  const SCROLL_INTENT_MS = 700
   /** How far back the reader must scroll before the composer hides. */
   const HIDE_AFTER_PX = 40
   const FRAME_MIN_MS = 250
-  /** How long the timeline must be still before a hidden composer is shown or hidden ("settle" mode). */
-  const SETTLE_MS = 180
+  /** After a flick the app's scroll slows by e every COAST_MS; under COAST_SLOW px/ms it counts as over. */
+  const COAST_MS = 480
+  const COAST_SLOW = 0.25
+  /** The shortest wait after a finger lifts, or the wheel stops, before the composer goes or comes. */
+  const SETTLE_MS = 100
+  /** How long the canvas must have kept its height for the app's element positions to match it. */
+  const FRESH_MS = 1200
+  const SLIDE_MS = 220
 
   // ── Phone speed settings ──
   // Chosen in the Inline UI plugin's settings, which publishes them in the accessibility tree; kept
@@ -160,13 +164,10 @@
 
   const FONT = `-apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`
   const STYLE = `
-/* Animatable, so the composer slides away and back instead of jumping */
-@property --ocx-hide { syntax: "<length>"; inherits: true; initial-value: 0px; }
 html.ocx-nav {
   --ocx-bar: calc(${BAR_HEIGHT}px + env(safe-area-inset-bottom));
   --ocx-hide: 0px;
   --ocx-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  transition: --ocx-hide 260ms var(--ocx-ease);
 }
 html.ocx-nav.ocx-keyboard { --ocx-bar: 0px; }
 /* What shows past the canvas, under the system bars, is the bars' colour too */
@@ -177,7 +178,9 @@ html.ocx-nav canvas {
   height: calc(100% + var(--ocx-shift) - var(--ocx-bar) + var(--ocx-hide) - var(--ocx-nudge, 0px)) !important;
 }
 html.ocx-nav .ocx-a11y-root { transform: translateY(calc(-1 * var(--ocx-shift))); }
-.ocx-title, .ocx-tabbar, .ocx-jump, .ocx-plus, .ocx-menu, .ocx-pull { display: none; }
+.ocx-title, .ocx-tabbar, .ocx-jump, .ocx-plus, .ocx-menu, .ocx-pull, .ocx-slip { display: none; }
+/* A picture of the part that slides away, over the canvas and under the bars */
+html.ocx-nav .ocx-slip.ocx-on { display: block; position: fixed; left: 0; width: 100%; z-index: 2147482998; pointer-events: none; }
 html.ocx-nav .ocx-pull { display: grid; }
 html.ocx-nav .ocx-title,
 html.ocx-nav:not(.ocx-keyboard) .ocx-tabbar { display: flex; }
@@ -277,7 +280,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
 }
 @media (prefers-reduced-motion: reduce) {
   .ocx-pull.ocx-going svg { animation: none; }
-  .ocx-pull.ocx-back, html.ocx-nav, .ocx-jump, .ocx-menu, .ocx-tab, .ocx-tab svg, .ocx-tabbar, .ocx-plus span, .ocx-menu button { transition: none !important; }
+  .ocx-pull.ocx-back, .ocx-jump, .ocx-menu, .ocx-tab, .ocx-tab svg, .ocx-tabbar, .ocx-plus span, .ocx-menu button { transition: none !important; }
 }
 `
 
@@ -376,7 +379,14 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     pull.setAttribute("aria-hidden", "true")
     pull.append(svgIcon({ stroke: "M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7" }, 20))
 
-    document.body.append(title, bar, jump, plus, menu, pull)
+    const slip = own("div", "ocx-slip")
+    slip.setAttribute("aria-hidden", "true")
+    // In a shadow root: the page's only canvas must stay the app's
+    const slipCanvas = document.createElement("canvas")
+    slipCanvas.style.cssText = "display:block;width:100%;height:100%"
+    slip.attachShadow({ mode: "open" }).append(slipCanvas)
+
+    document.body.append(title, bar, jump, plus, menu, pull, slip)
 
     // ── FPS meter ──
     // Frames the page gets per second, and the ones that ran long: over 16.7 ms misses even 60 Hz,
@@ -764,37 +774,154 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
     window.addEventListener("pointercancel", () => endSwipe(false), { capture: true, passive: true })
 
     // ── Composer: hides while reading back, returns at the bottom or from the arrow ──
+    // The app moves its elements only every 0.8 s or so while it scrolls, so their positions tell
+    // where the timeline was, not where it is or which way it goes. The direction comes from the
+    // finger, and the canvas takes its new height in one step once the scroll has slowed down.
     /** Whether the reader has scrolled back far enough for the composer to go. */
     let hidden = false
-    /** Whether it is gone now: follows `hidden`, in "settle" mode once the timeline is still. */
+    /** Whether it is gone now: follows `hidden`, in "settle" mode once the scroll is over. */
     let shownHidden = false
     let applyNow = false
-    let lastMove = 0
     let settleTimer = 0
+    /** The room the composer takes, up to the canvas's bottom. */
     let composerBlock = 0
-    let lastBlock = 0
-    let lastIntent = 0
+    /** From the composer's bottom to the canvas's, null until measured. */
+    let composerGap = null
+    let canvasHeight = 0
+    let canvasSince = 0
     let lastTimelineBottom = null
-    let scrolledBack = 0
+    /** The reader's last scroll: 1 back, -1 forward, and the timeline's bottom when it began. */
+    let direction = 0
+    let scrollBase = null
+    let finger = null
+    /** When that scroll counts as over. */
+    let quietAt = 0
 
-    const noteIntent = () => {
-      lastIntent = performance.now()
+    const scrollOver = (after) => {
+      quietAt = performance.now() + after
+      schedule()
     }
-    window.addEventListener("pointermove", noteIntent, { capture: true, passive: true })
-    window.addEventListener("wheel", noteIntent, { capture: true, passive: true })
-    window.addEventListener("touchmove", noteIntent, { capture: true, passive: true })
+    window.addEventListener("pointerdown", (ev) => {
+      if (!ev.isPrimary || ev.pointerId >= 9000 || ev.target !== canvas()) return
+      finger = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, moves: [], scrolling: false }
+    }, { capture: true, passive: true })
+    window.addEventListener("pointermove", (ev) => {
+      if (finger?.id !== ev.pointerId) return
+      const dy = ev.clientY - (finger.moves.at(-1)?.y ?? finger.y)
+      if (!finger.scrolling) {
+        const far = Math.abs(ev.clientY - finger.y)
+        if (far < 8 || far < Math.abs(ev.clientX - finger.x)) return
+        finger.scrolling = true
+        scrollBase = lastTimelineBottom
+      }
+      if (dy !== 0) direction = dy > 0 ? 1 : -1
+      finger.moves.push({ y: ev.clientY, t: ev.timeStamp })
+      while (finger.moves.length > 2 && ev.timeStamp - finger.moves[0].t > 100) finger.moves.shift()
+    }, { capture: true, passive: true })
+    const fingerUp = (ev) => {
+      if (finger?.id !== ev.pointerId) return
+      const [first] = finger.moves
+      const last = finger.moves.at(-1)
+      const speed = first && last && last.t > first.t && ev.timeStamp - last.t < 80 ? Math.abs(last.y - first.y) / (last.t - first.t) : 0
+      finger = null
+      scrollOver(Math.max(SETTLE_MS, COAST_MS * Math.log(speed / COAST_SLOW)))
+    }
+    window.addEventListener("pointerup", fingerUp, { capture: true, passive: true })
+    window.addEventListener("pointercancel", fingerUp, { capture: true, passive: true })
+    window.addEventListener("wheel", (ev) => {
+      if (ev.deltaY === 0) return
+      if (performance.now() > quietAt) scrollBase = lastTimelineBottom
+      direction = ev.deltaY < 0 ? 1 : -1
+      scrollOver(SETTLE_MS * 2)
+    }, { capture: true, passive: true })
+
+    // The canvas changes height at once: sliding it would make the app lay everything out on every
+    // frame. A picture of what goes slides instead, taken from the title's live copy of the canvas.
+    let slide = null
+    function endSlide() {
+      slide?.cancel()
+      slide = null
+      slip.classList.remove("ocx-on")
+    }
+    /** Copies a strip of the canvas, `top` in page coordinates, from the newest frame. */
+    function takeSlip(top, height) {
+      const cbox = canvas()?.getBoundingClientRect()
+      const k = cbox ? video.videoWidth / cbox.width : 0
+      const pen = slipCanvas.getContext("2d")
+      if (!k || !cbox || !pen || height < 1) return false
+      slipCanvas.width = video.videoWidth
+      slipCanvas.height = Math.round(height * k)
+      slip.style.top = `${top}px`
+      slip.style.height = `${height}px`
+      pen.drawImage(video, 0, Math.round((top - cbox.top) * k), slipCanvas.width, slipCanvas.height, 0, 0, slipCanvas.width, slipCanvas.height)
+      return true
+    }
+    /** Runs `then` once a frame of the canvas as it is now has arrived, or false after a moment without one. */
+    function withFrame(then) {
+      let done = false
+      const finish = (fresh) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        then(fresh)
+      }
+      const timer = setTimeout(finish, 120, false)
+      if (!track || !mirror || typeof video.requestVideoFrameCallback !== "function" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return finish(false)
+      video.requestVideoFrameCallback(() => finish(true))
+      void video.play().catch(() => {})
+      track.requestFrame()
+    }
+    let changing = false
+    /** Hides or shows the composer, sliding it if a picture of the canvas can be had. */
+    function applyHidden() {
+      changing = true
+      endSlide()
+      // The app follows the end only once it has settled there. Still bouncing back from a flick, it
+      // would keep its place when the canvas shrinks and leave the last lines under the composer.
+      if (!hidden && direction <= 0) scrollToEnd()
+      withFrame((fresh) => {
+        changing = false
+        if (hidden === shownHidden || (finger && perf.hide !== "scroll")) return schedule()
+        const cbox = canvas()?.getBoundingClientRect()
+        const block = composerBlock
+        const going = hidden
+        const titleHeight = title.getBoundingClientRect().bottom
+        // Hiding: the composer slides down off the conversation, which stays where it is. Showing: the
+        // app stays at the bottom, so the conversation and the composer come up together, and the
+        // strip that leaves at the top goes with them.
+        const pictured = fresh && cbox && (going ? takeSlip(cbox.bottom - block, block) : takeSlip(titleHeight, block))
+        shownHidden = going
+        root.classList.toggle("ocx-hidden", going)
+        setVar("--ocx-hide", going ? `${block}px` : "0px")
+        if (pictured) {
+          const timing = { duration: SLIDE_MS, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+          slip.classList.add("ocx-on")
+          slide = slip.animate([{ transform: "none" }, { transform: `translateY(${going ? block : -block}px)` }], timing)
+          slide.onfinish = () => {
+            endSlide()
+            schedule()
+          }
+          if (!going) canvas()?.animate([{ transform: `translateY(${block}px)` }, { transform: "none" }], timing)
+        }
+        schedule()
+      })
+    }
+
+    /** Takes the conversation to its end, as the End key does. */
+    function scrollToEnd() {
+      const c = canvas()
+      if (!c) return
+      c.focus({ preventScroll: true })
+      for (const type of ["keydown", "keyup"]) {
+        c.dispatchEvent(new KeyboardEvent(type, { key: "End", code: "End", keyCode: 35, bubbles: true, cancelable: true }))
+      }
+    }
 
     jump.addEventListener("click", () => {
-      const c = canvas()
-      if (c) {
-        c.focus({ preventScroll: true })
-        for (const type of ["keydown", "keyup"]) {
-          c.dispatchEvent(new KeyboardEvent(type, { key: "End", code: "End", keyCode: 35, bubbles: true, cancelable: true }))
-        }
-      }
+      scrollToEnd()
       hidden = false
       applyNow = true
-      scrolledBack = 0
+      direction = 0
       schedule()
     })
 
@@ -904,13 +1031,23 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         root.style.setProperty(`--ocx-${name}`, value)
       }
       themeKey = raw
+      rememberBarColor()
       requestFrame()
       return true
     }
 
     // ── System bars ──
-    // Installed as an app, the phone's status bar takes the page's theme colour and its gesture area
-    // the page background. Both get the title and tab bars' colour, so the app reads as one surface.
+    // Installed as an app, the phone's status bar takes the page's theme colour, and where the page
+    // runs under the gesture bar that shows its background. Both get the title and tab bars' colour.
+    // Android paints the gesture bar with the manifest's theme colour instead, which a page can't set:
+    // the proxy puts in the colour from these cookies, one for the phone's light mode and one for dark.
+    function rememberBarColor() {
+      const rgb = getComputedStyle(bar).backgroundColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/)
+      if (!rgb) return
+      const hex = rgb.slice(1).map((n) => Number(n).toString(16).padStart(2, "0")).join("")
+      const mode = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+      document.cookie = `ocx-bar-${mode}=${hex}; path=/; max-age=31536000; samesite=lax`
+    }
     let pageThemeMetas = null
     function syncSystemBars(on) {
       const color = on ? root.style.getPropertyValue("--ocx-bg").trim() : ""
@@ -955,6 +1092,8 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       shownHidden = false
       menuOpen = false
       lastTimelineBottom = null
+      direction = 0
+      endSlide()
       syncSystemBars(false)
     }
 
@@ -1043,46 +1182,55 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       if (composer && timeline && cbox && !keyboard && perf.hide !== "off") {
         const comp = composer.getBoundingClientRect()
         const tl = timeline.getBoundingClientRect()
-        // Tool UI's bar for the running turn sits right on the composer and goes with it. It comes and
-        // goes while the composer is hidden, so that is measured then too, once two passes agree: the
-        // app lays out a frame after the canvas resizes.
+        // Tool UI's bar for the running turn sits right on the composer and goes with it
         let top = comp.top
         for (const el of document.querySelectorAll('[role="status"]')) {
           const box = el.getBoundingClientRect()
           if (box.height > 20 && box.height < 60 && box.top < comp.top && box.bottom > comp.top - 16) top = box.top
         }
-        const block = Math.max(0, Math.round(cbox.bottom - top))
-        if (!shownHidden || block === lastBlock) composerBlock = block
-        lastBlock = block
-        const fromBottom = tl.bottom - comp.top
-        const moved = lastTimelineBottom === null ? 0 : tl.bottom - lastTimelineBottom
-        if (moved !== 0) lastMove = performance.now()
-        lastTimelineBottom = tl.bottom
-        const reading = performance.now() - lastIntent < SCROLL_INTENT_MS
-        if (hidden) {
-          if (fromBottom <= 4) hidden = false
-        } else if (reading && moved > 0) {
-          scrolledBack += moved
-          // Far enough back that the extra room can't pull the timeline to the bottom again
-          if (scrolledBack > HIDE_AFTER_PX && fromBottom > composerBlock + 80 && !menuOpen) hidden = true
-        } else if (moved < 0 || !reading) {
-          scrolledBack = 0
+        // After a resize the app's elements keep their old places for a while, so the space under the
+        // composer is measured only while the height has been the same for long enough. The rest is
+        // measured between elements, which move together.
+        const now = performance.now()
+        if (Math.abs(cbox.height - canvasHeight) > 0.5) {
+          canvasHeight = cbox.height
+          canvasSince = now
         }
+        const fresh = now - canvasSince >= FRESH_MS
+        if (!shownHidden && !popup && (fresh || composerGap === null)) composerGap = Math.max(0, cbox.bottom - comp.bottom)
+        const block = Math.round(comp.bottom - top + (composerGap ?? 0))
+        const over = !finger?.scrolling && now >= quietAt
+        if (!shownHidden || (over && fresh)) composerBlock = block
+        const fromBottom = tl.bottom - comp.top
+        lastTimelineBottom = tl.bottom
+        if (hidden) {
+          // At the bottom again, or turned back before the composer went
+          if (fromBottom <= 4 || (!shownHidden && direction < 0)) hidden = false
+        } else if (direction > 0 && scrollBase !== null) {
+          // Far enough back that the extra room can't pull the timeline to the bottom again
+          if (tl.bottom - scrollBase > HIDE_AFTER_PX && fromBottom > composerBlock + 80 && !menuOpen) hidden = true
+        }
+        // The timeline now moves for other reasons, such as a reply being written
+        if (over && now - quietAt > FRESH_MS) direction = 0
       } else {
         hidden = false
         lastTimelineBottom = null
+        direction = 0
       }
       // Hiding or showing the composer resizes the canvas, and the app lays everything out again.
-      // In "settle" mode that waits until the timeline is still, so it never lands mid-scroll.
-      if (hidden !== shownHidden) {
-        const waited = performance.now() - Math.max(lastMove, lastIntent)
-        if (perf.hide !== "settle" || applyNow || waited >= SETTLE_MS || popup) {
+      // In "settle" mode that waits until the scroll is over, so it never lands mid-scroll.
+      if (hidden !== shownHidden && !changing) {
+        const wait = finger?.scrolling ? Infinity : quietAt - performance.now()
+        if (applyNow || popup || !composer || keyboard) {
+          endSlide()
           shownHidden = hidden
-        } else if (!settleTimer) {
+        } else if (perf.hide === "scroll" || wait <= 0) {
+          applyHidden()
+        } else if (!settleTimer && wait !== Infinity) {
           settleTimer = setTimeout(() => {
             settleTimer = 0
             schedule()
-          }, SETTLE_MS - waited + 16)
+          }, wait + 16)
         }
       }
       applyNow = false
@@ -1094,7 +1242,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       // A framed + square over the composer's own +, as the old layout had it, opening our menu.
       // As large as fits before the agent picker, centred on the app's button.
       const attach = composer?.querySelector('button[aria-label="Add images and files"]')?.getBoundingClientRect()
-      const plusOn = Boolean(!shownHidden && attach && attach.height > 0 && attach.bottom > 0 && attach.top < window.innerHeight)
+      const plusOn = Boolean(!shownHidden && !slide && attach && attach.height > 0 && attach.bottom > 0 && attach.top < window.innerHeight)
       root.classList.toggle("ocx-plus-on", plusOn)
       if (plusOn && attach) {
         const cx = attach.left + attach.width / 2
