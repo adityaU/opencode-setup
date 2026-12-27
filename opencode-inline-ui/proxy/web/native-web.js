@@ -29,7 +29,7 @@
 // and hand taps through to its backdrop.
 ;(() => {
   // One copy per page, the newest: a newer one loaded first makes an older proxied copy step back
-  const VERSION = 15
+  const VERSION = 16
   if ((window.__ocxNav ?? 0) >= VERSION) return
   window.__ocxNav = VERSION
 
@@ -429,7 +429,7 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         const slow = second.filter(([, d]) => d > usual * 1.5).length
         const stutter = second.filter(([, d]) => d > 50).length
         const worst = Math.round(sorted.length ? sorted[sorted.length - 1] : 0)
-        meter.textContent = `${fps} fps of ${hz} Hz  missed ${slow}  stutter ${stutter}\nworst ${worst} ms  ${dprCap().toFixed(2)}x of ${REAL_DPR.toFixed(2)}x`
+        meter.textContent = `${fps} fps of ${hz} Hz  missed ${slow}  stutter ${stutter}\nworst ${worst} ms  ${dprCap().toFixed(2)}x of ${REAL_DPR.toFixed(2)}x  v${VERSION}`
       }
       meterFrame = requestAnimationFrame(tick)
     }
@@ -863,6 +863,8 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         if (done) return
         done = true
         clearTimeout(timer)
+        // As in requestFrame: left playing, it can hold the phone's screen at a video's rate
+        video.pause()
         then(fresh)
       }
       const timer = setTimeout(finish, 120, false)
@@ -1205,7 +1207,10 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
         lastTimelineBottom = tl.bottom
         if (hidden) {
           // At the bottom again, or turned back before the composer went
-          if (fromBottom <= 4 || (!shownHidden && direction < 0)) hidden = false
+          if (shownHidden ? fromBottom <= 4 && direction <= 0 : fromBottom <= 4 || direction < 0) hidden = false
+        } else if (shownHidden && direction > 0) {
+          // Scrolled back again before the composer came: it stays away
+          hidden = true
         } else if (direction > 0 && scrollBase !== null) {
           // Far enough back that the extra room can't pull the timeline to the bottom again
           if (tl.bottom - scrollBase > HIDE_AFTER_PX && fromBottom > composerBlock + 80 && !menuOpen) hidden = true
@@ -1220,7 +1225,8 @@ html.ocx-nav.ocx-popup .ocx-tabbar { filter: brightness(0.45); }
       // Hiding or showing the composer resizes the canvas, and the app lays everything out again.
       // In "settle" mode that waits until the scroll is over, so it never lands mid-scroll.
       if (hidden !== shownHidden && !changing) {
-        const wait = finger?.scrolling ? Infinity : quietAt - performance.now()
+        // A finger on the screen may be about to scroll
+        const wait = finger ? Infinity : quietAt - performance.now()
         if (applyNow || popup || !composer || keyboard) {
           endSlide()
           shownHidden = hidden
