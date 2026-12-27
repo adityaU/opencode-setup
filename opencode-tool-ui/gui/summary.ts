@@ -3,6 +3,7 @@
 
 import {
   classifyTool,
+  isQuestion,
   nestedScriptRecords,
   shortenPath,
   strVal,
@@ -103,7 +104,7 @@ export function describeGroup(members: readonly GroupMember[]): GroupSummary {
       if (!rec.metadata.fromExecute) servers.push(s.detail || s.title)
     } else if (s.category === "steps") others.push("updated the plan")
     else if (s.verb === "Skill") others.push(`loaded the ${s.title} skill`)
-    else if (s.verb === "Question") others.push("asked you a question")
+    else if (isQuestion(rec)) others.push("asked you a question")
     else if (s.verb === "Subagent") others.push("started a subagent")
     else if (s.verb !== "Notice" && !rec.metadata.fromExecute) others.push(`used ${s.verb}`)
   }
@@ -156,7 +157,7 @@ export function describeStep(rec: ToolRecord): string {
     case "mcp": return `Using ${s.detail || s.title}`
     default:
       if (s.verb === "Skill") return `Loading the ${s.title} skill`
-      if (s.verb === "Question") return "Waiting for your answer"
+      if (isQuestion(rec)) return "Waiting for your answer"
       if (s.verb === "Subagent") return "Waiting for a subagent"
       return `Using ${s.verb}`
   }

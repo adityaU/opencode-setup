@@ -15,6 +15,8 @@ import {
   extractShellOutput,
   formatReasoningDuration,
   homePrefix,
+  isDismissed,
+  isQuestion,
   isSafeUrl,
   isWebUrl,
   mcpCallOf,
@@ -25,6 +27,7 @@ import {
   parseDelimited,
   parseSearchToolOutput,
   parseWebToolOutput,
+  questionsOf,
   scriptCalls,
   shortenPath,
   strVal,
@@ -1148,64 +1151,16 @@ function renderSkillView(host: RenderHost, rec: ToolRecord, stateKey: string): U
   ])
 }
 
-function renderQuestionView(host: RenderHost, rec: ToolRecord, stateKey: string): UiNode {
-  const raw = Array.isArray(rec.input.questions) ? rec.input.questions : []
-  const questions = raw
-    .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
-    .map((q) => {
-      const opts = Array.isArray(q.options)
-        ? q.options
-            .map((o) =>
-              typeof o === "string"
-                ? o
-                : o && typeof o === "object"
-                  ? strVal(o as Record<string, unknown>, "label", "title", "value")
-                  : "",
-            )
-            .filter(Boolean)
-        : []
-      return {
-        header: strVal(q, "header"),
-        prompt: strVal(q, "question", "prompt", "text"),
-        options: opts,
-      }
-    })
-
-  const rawAns = unwrapJsonString(rec.textOutput || "").trim()
-  const parsedAns = tryParseJson(rawAns)
-  const answer =
-    parsedAns !== undefined && parseAcpStatusEnvelope(parsedAns)
-      ? ""
-      : rawAns
-          .replace(/^User has answered your questions:\s*/i, "")
-          .replace(/\.\s*You can now continue[\s\S]*$/i, "")
-          .trim()
-
-  return ui.col(FULL_COL, [
-    paneBar(
-      [ui.text(questions.length === 1 ? "1 question" : `${questions.length || 1} questions`, PANE_META_TEXT)],
-      [paneAction(host, "Raw", () => host.toggleRaw(stateKey))],
-    ),
-    ui.col({ w: "full", px: 14, py: 9, gap: 8 }, [
-      ...questions.map((q, idx) =>
-        ui.col({ key: `qa-${idx}`, w: "full", gap: 5 }, [
-          ui.text(q.prompt || q.header, { size: 12, weight: "medium", color: "text-base", wrap: true }),
-          q.options.length > 0
-            ? ui.row(
-                { w: "full", gap: 5, wrap: true },
-                q.options.map((opt, oi) => ui.badge({ key: `opt-${oi}`, text: opt, variant: "neutral" })),
-              )
-            : null,
-        ]),
-      ),
-      answer
-        ? ui.row({ w: "full", px: 9, py: 6, gap: 8, radius: 5, fill: "surface-1", align: "start" }, [
-            ui.text("Answer", { size: 11, weight: "semibold", color: "accent" }),
-            ui.text(answer, { size: 12, color: "text-base", grow: 1, shrink: true, wrap: true }),
-          ])
-        : null,
-    ]),
-  ])
+/** Each question with the reader's answers under it. */
+function renderQuestionView(rec: ToolRecord): UiNode {
+  const open = rec.status === "running" || rec.status === "streaming" || isDismissed(rec)
+  return ui.col({ w: "full", px: 14, py: 10, gap: 12 }, questionsOf(rec).map((q, at) =>
+    ui.col({ key: `qa-${at}`, w: "full", gap: 3 }, [
+      ui.text(q.prompt || "Question", { size: 12, lineHeight: 18, color: "text-weak", wrap: true, selectable: true }),
+      ...q.answers.map((answer, ai) =>
+        ui.text(answer, { key: `a-${ai}`, size: 12.5, lineHeight: 19, weight: "medium", color: "text-base", wrap: true, selectable: true })),
+      q.answers.length === 0 && !open ? ui.text("No answer", { size: 12, lineHeight: 18, color: "text-weaker" }) : null,
+    ])))
 }
 
 function renderSubagentView(host: RenderHost, rec: ToolRecord, stateKey: string): UiNode {
@@ -1418,9 +1373,8 @@ function renderToolBody(
   } else {
     const n = normalizedToolName(rec.name)
     if (n === "skill") main = renderSkillView(host, rec, stateKey)
-    else if (n === "question" || n === "ask_question" || n === "acp_ask_question" || n === "askuserquestion") {
-      main = renderQuestionView(host, rec, stateKey)
-    } else if (n === "subagent" || n === "task" || n === "agent" || n === "invoke_subagent" || n === "acp_invoke_subagent") {
+    else if (isQuestion(rec)) main = renderQuestionView(rec)
+    else if (n === "subagent" || n === "task" || n === "agent" || n === "invoke_subagent" || n === "acp_invoke_subagent") {
       main = renderSubagentView(host, rec, stateKey)
     } else {
       main = renderGenericView(host, rec, stateKey)
@@ -1452,7 +1406,7 @@ function renderToolBody(
       : null
 
   const inner = ui.col(FULL_COL, [
-    rec.errorMessage
+    rec.errorMessage && !isDismissed(rec)
       ? ui.col(FULL_COL, [
           ui.row({ w: "full", px: 14, py: 7, gap: 6, fill: tint("status-danger", 0.12), align: "start" }, [
             ui.icon("circle-exclamation", { size: 13, color: "status-danger", mt: 1 }),
@@ -1479,19 +1433,22 @@ export function renderToolRow(
 ): UiNode {
   const s = classifyTool(rec)
   const isLive = rec.status === "running" || rec.status === "streaming"
-  const isFailed = rec.status === "error" || (s.exitCode !== undefined && s.exitCode !== 0)
+  const isFailed = (rec.status === "error" && !isDismissed(rec)) || (s.exitCode !== undefined && s.exitCode !== 0)
   const effStatus: "running" | "error" | "completed" = isLive ? "running" : isFailed ? "error" : "completed"
 
   const stateKey = `${scopeKey}:${rec.id}`
+  // What was asked and answered is part of the conversation: it shows right away, on phones too
+  const asked = isQuestion(rec)
   const defaultOpen =
     !insideGroup &&
     !nestedCall &&
-    ((isLive && (s.category === "shell" || s.category === "code")) ||
+    (asked ||
+      (isLive && (s.category === "shell" || s.category === "code")) ||
       effStatus === "error" ||
       (host.autoExpandShell && s.category === "shell") ||
       (host.autoExpandEdit && s.category === "edit"))
   // On phones the details open in a bottom sheet, as the old Web phone layout did.
-  const openSheet = host.narrow && !nestedCall ? host.openSheet : undefined
+  const openSheet = host.narrow && !nestedCall && !asked ? host.openSheet : undefined
   const expanded = openSheet ? false : host.isExpanded(stateKey, defaultOpen)
 
   const onToggle = host.view.Handler(() =>
@@ -1592,7 +1549,7 @@ export function renderToolRow(
         [
           isLive
             ? ui.loader({ size: 12 })
-            : ui.icon(categoryIcon(s.category), { size: 14, color: statusInk(effStatus) }),
+            : ui.icon(asked ? "speech-bubble" : categoryIcon(s.category), { size: 14, color: statusInk(effStatus) }),
           ui.text(s.verb, VERB_TEXT),
           ui.row({ gap: 7, align: "center", shrink: true }, [
             s.title ? ui.text(s.title, TITLE_TEXT) : null,

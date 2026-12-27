@@ -1068,6 +1068,53 @@ export function isShellToolName(name: string): boolean {
 
 const classifyCache = new WeakMap<ToolRecord, ToolSummaryInfo>()
 
+// ── Questions the model asks ──────────────────────────────────────
+
+const QUESTION_TOOLS: readonly string[] = ["question", "ask_question", "acp_ask_question", "askuserquestion"]
+
+export interface AskedQuestion {
+  readonly prompt: string
+  readonly answers: readonly string[]
+}
+
+export function isQuestion(rec: ToolRecord): boolean {
+  return QUESTION_TOOLS.includes(normalizedToolName(rec.name))
+}
+
+/** Closed by the reader without an answer: a choice, not a failure. */
+export function isDismissed(rec: ToolRecord): boolean {
+  return rec.status === "error" && isQuestion(rec) && /\bdismissed\b/i.test(rec.errorMessage ?? "")
+}
+
+/** The questions of one call, each with the reader's answers: from its metadata, else from its result's text. */
+export function questionsOf(rec: ToolRecord): AskedQuestion[] {
+  const raw = Array.isArray(rec.input.questions) ? rec.input.questions : [rec.input]
+  const given = Array.isArray(rec.metadata.answers) ? rec.metadata.answers : null
+  const output = unwrapJsonString(rec.textOutput || "").trim()
+  const asked = raw
+    .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+    .map((q) => strVal(q, "question", "prompt", "text", "header"))
+  const texts = (value: unknown): string[] =>
+    (Array.isArray(value) ? value : [value]).filter((a): a is string => typeof a === "string" && a.trim() !== "")
+  const known = asked.map((prompt, at): AskedQuestion => {
+    if (given) return { prompt, answers: texts(given[at]) }
+    // `User has answered your questions: "Which one?"="This one", "How long?"="Short". You can now …`
+    const start = output.indexOf(`"${prompt}"="`)
+    if (!prompt || start < 0) return { prompt, answers: [] }
+    const rest = output.slice(start + prompt.length + 4)
+    const next = asked[at + 1]
+    const ends = [next ? rest.indexOf(`", "${next}"="`) : -1, rest.lastIndexOf('". You can now'), rest.lastIndexOf('"')]
+    const answer = rest.slice(0, ends.find((end) => end >= 0) ?? rest.length)
+    return { prompt, answers: texts(answer === "Unanswered" ? "" : answer) }
+  })
+  // One question whose result is just the answer, as some agents send it
+  if (known.length === 1 && !given && known[0].answers.length === 0 && rec.status === "completed") {
+    const parsed = tryParseJson(output)
+    if (output && !output.includes('"="') && !(parsed !== undefined && parseAcpStatusEnvelope(parsed))) return [{ prompt: known[0].prompt, answers: [output] }]
+  }
+  return known
+}
+
 export function classifyTool(rec: ToolRecord): ToolSummaryInfo {
   const cached = classifyCache.get(rec)
   if (cached) return cached
@@ -1291,16 +1338,15 @@ function classifyToolUncached(rec: ToolRecord): ToolSummaryInfo {
     return { category: "generic", verb: "Skill", title: id || "Load skill", duration }
   }
 
-  if (n === "question" || n === "ask_question" || n === "acp_ask_question" || n === "askuserquestion") {
-    const qs = Array.isArray(rec.input.questions) ? (rec.input.questions as Array<Record<string, unknown>>) : []
-    const first = qs[0]
-    const label = first ? strVal(first, "header", "question") : strVal(rec.input, "question")
+  if (QUESTION_TOOLS.includes(n)) {
+    const qs = questionsOf(rec)
+    const answered = qs.filter((q) => q.answers.length > 0).length
+    const live = rec.status === "running" || rec.status === "streaming"
+    const count = qs.length > 1 ? `${answered} of ${qs.length} answered` : answered ? "Answered" : "Not answered"
     return {
       category: "generic",
-      verb: "Question",
-      title: label || (qs.length ? `${qs.length} questions` : "Ask user"),
-      cue: qs.length > 1 ? `${qs.length}` : undefined,
-      cueTone: "muted",
+      verb: qs.length > 1 ? "Questions" : "Question",
+      title: live ? `${qs.length} to answer` : isDismissed(rec) ? "Dismissed" : qs.length > 1 && answered === qs.length ? `${answered} answered` : count,
       duration,
     }
   }

@@ -226,7 +226,8 @@ fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
             | "count" | "total" | "fromExecute" | "sourceCallID" | "repeatCount" => {
                 out.insert(k.clone(), v.clone());
             }
-            "files" | "toolCalls" => {
+            // `answers`: what the reader chose, per question
+            "files" | "toolCalls" | "answers" => {
                 out.insert(k.clone(), compact_value(v, 0));
             }
             // MCP App metadata (`opencode-html` + any generic `ui://` MCP App server)
@@ -261,9 +262,14 @@ fn pick_relevant_metadata(raw_meta: Option<&Value>) -> Option<Value> {
 /// itself; Web can't, so there Tool UI marks the place for `web/html-frames.js`.
 const HTML_TOOLS: [&str; 2] = ["html_show", "html_update"];
 
-/// Whether the client draws this call itself, so it stays out of the cards.
+fn is_question_tool(name: &str) -> bool {
+    ["question", "ask_question", "askuserquestion"].iter().any(|tool| name.eq_ignore_ascii_case(tool))
+}
+
+/// Whether the client draws this call itself, so it stays out of the cards. The Rune clients ask in
+/// a form over the composer, whatever the timeline shows, so there a question is a card from the start.
 fn stays_native(part: &Map<String, Value>, client: Client) -> bool {
-    is_interactive_live_question(part)
+    (!client.rune() && is_interactive_live_question(part))
         || (client == Client::Desktop && part
                 .get("name")
                 .or_else(|| part.get("tool"))
@@ -277,10 +283,7 @@ fn is_interactive_live_question(part: &Map<String, Value>) -> bool {
         .or_else(|| part.get("tool"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "question" | "ask_question" | "askuserquestion"
-    ) {
+    if !is_question_tool(name) {
         return false;
     }
     let status = part
@@ -751,7 +754,7 @@ pub fn continues_card(message: &Value) -> bool {
     for part in parts.filter_map(Value::as_object) {
         match part.get("type").and_then(Value::as_str) {
             Some("reasoning") => return true,
-            Some("tool") => return !is_interactive_live_question(part),
+            Some("tool") => return true,
             Some("text") if part.get("text").and_then(Value::as_str).is_none_or(|text| text.trim().is_empty()) => {}
             _ => return false,
         }
@@ -1507,7 +1510,7 @@ impl SseCardRewriter {
                 .unwrap_or("tool")
                 .to_owned();
             if (self.client == Client::Desktop && HTML_TOOLS.contains(&name.as_str()))
-                || matches!(name.to_ascii_lowercase().as_str(), "question" | "ask_question" | "askuserquestion")
+                || (!self.client.rune() && is_question_tool(&name))
             {
                 self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
                 self.state_for(ctx.session_id, ctx.msg_id)
@@ -1858,6 +1861,37 @@ mod tests {
             assert!(stays_native(&call, Client::Desktop) && !stays_native(&call, Client::Browser), "{name}");
         }
         assert!(live(Client::Browser).iter().all(|event| event.pointer("/type") != Some(&json!("session.tool.called"))));
+        Ok(())
+    }
+
+    /// The form for the answer doesn't need the call, so the timeline has a card from the start, and
+    /// the same one after a reload.
+    #[test]
+    fn questions_are_cards_while_they_wait_and_after() -> Result<(), String> {
+        let started = json!({"type":"session.tool.input.started","data":{"sessionID":"s1","assistantMessageID":"m1","id":"q1","name":"question"}});
+        let settled = json!({"type":"session.tool.success","data":{"sessionID":"s1","assistantMessageID":"m1","id":"q1",
+            "content":[{"type":"text","text":"done"}],"metadata":{"answers":[["Red"]]}}});
+        let events = [
+            started,
+            json!({"type":"session.tool.called","data":{"sessionID":"s1","assistantMessageID":"m1","id":"q1","input":{"questions":[{"question":"Which?"}]}}}),
+            settled,
+        ];
+        for client in [Client::Browser, Client::Desktop, Client::Other] {
+            let mut rewriter = SseCardRewriter::new(client);
+            let mut out = Vec::new();
+            for event in &events {
+                out.extend(feed(&mut rewriter, format!("data: {event}\n\n").as_bytes()));
+            }
+            let text = String::from_utf8(out).map_err(|err| err.to_string())?;
+            let native = text.contains("session.tool.called");
+            assert_eq!(native, client == Client::Other, "{client:?}: {text}");
+            assert_eq!(text.contains("Red") && text.contains("tool-cards"), client != Client::Other, "{client:?}: {text}");
+        }
+        for (client, native) in [(Client::Browser, false), (Client::Desktop, false), (Client::Other, true)] {
+            let page = json!({"data":[{"id":"m1","type":"assistant","role":"assistant","content":[
+                {"type":"tool","id":"q1","name":"question","state":{"status":"running","input":{"questions":[{"question":"Which?"}]}}}]}]});
+            assert_eq!(rewrite_messages_json(page.to_string().as_bytes(), client).is_none(), native, "{client:?}");
+        }
         Ok(())
     }
 

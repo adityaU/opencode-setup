@@ -13,7 +13,7 @@ import { hasExtension, sameExtensions, VIEWER_EXTENSIONS } from "./extensions"
 import { installSettings } from "./settings"
 import { createFilePreviews, webProxy } from "./previews"
 import { HTML_TOOLS, installHtmlViews, isHtml } from "./html"
-import type { ToolRecord } from "./classify"
+import { isQuestion, type ToolRecord } from "./classify"
 import { eventData, groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
 
 type InlineMode = "auto" | "always" | "off"
@@ -793,13 +793,18 @@ export default plugin.defineWindow((ctx) => {
           const grouped = groupToolAndReasoningParts(refs, parsed.tools, parsed.reasonings, showThoughts, groupMode)
           kids.push(renderUnifiedCard(host, grouped, from === 0 ? scope : `${scope}:${from}`))
         }
-        // The model's own HTML stands in the chat by itself, between the cards before and after it
+        // The model's own HTML and its questions stand in the chat by themselves, between the cards
+        // before and after them
         let from = 0
-        if (html && sessionId) parsed.refs.forEach((ref, at) => {
+        parsed.refs.forEach((ref, at) => {
           const rec = ref.kind === "tool" ? parsed.tools.get(ref.id) : undefined
-          if (!rec || !isHtml(rec)) return
+          const own = !rec ? null
+            : isQuestion(rec) ? renderUnifiedCard(host, [{ kind: "tool", item: rec }], `${scope}:question:${ref.id}`)
+            : html && sessionId && isHtml(rec) ? html.render(view, rec, sessionId, scope)
+            : null
+          if (!own) return
           card(from, at)
-          kids.push(html.render(view, rec, sessionId, scope))
+          kids.push(own)
           from = at + 1
         })
         card(from, parsed.refs.length)
@@ -917,14 +922,22 @@ export default plugin.defineWindow((ctx) => {
         // OpenCode draws the model's HTML in the chat itself where the call reaches it as it is
         const native = refs.filter((ref) => ref.embedded || ref.kind !== "tool" || !HTML_TOOLS.includes(store.tools.get(ref.id)?.name ?? ""))
         const footerRefs = inlineMode === "auto" ? native.filter((ref) => !ref.embedded) : native
-        const grouped = store.groupParts(footerRefs, showThoughts, groupMode)
-        if (grouped.length === 0) return null
-
         const host = makeHost(view, scope, sessionId, sessionDirectory(sessionId))
-        const card = renderUnifiedCard(host, grouped, scope)
-        if (!card) return null
+        const cards: UiNode[] = []
+        const add = (node: UiNode | null) => void (node && cards.push(node))
+        let from = 0
+        const steps = (to: number) => add(renderUnifiedCard(host, store.groupParts(footerRefs.slice(from, to), showThoughts, groupMode), from === 0 ? scope : `${scope}:${from}`))
+        footerRefs.forEach((ref, at) => {
+          const rec = ref.kind === "tool" ? store.tools.get(ref.id) : undefined
+          if (!rec || !isQuestion(rec)) return
+          steps(at)
+          add(renderUnifiedCard(host, [{ kind: "tool", item: rec }], `${scope}:question:${ref.id}`))
+          from = at + 1
+        })
+        steps(footerRefs.length)
+        if (cards.length === 0) return null
 
-        return ui.box({ w: "full", pt: 6, pb: 2 }, [card])
+        return ui.col({ w: "full", pt: 6, pb: 2, gap: 8 }, cards)
       })
     },
   })
