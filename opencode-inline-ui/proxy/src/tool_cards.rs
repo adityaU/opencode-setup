@@ -6,10 +6,14 @@
 //! Because this runs strictly on outbound HTTP/SSE responses, `OpenCode`'s database,
 //! tool execution, permissions, approvals, compaction, and model switching stay untouched.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::assistant_widgets;
 
@@ -17,6 +21,11 @@ const MAX_OUTPUT_CHARS: usize = 32_768;
 const MAX_REASONING_CHARS: usize = 24_576;
 const MAX_INPUT_STR_CHARS: usize = 24_576;
 const MAX_TRACKED_MESSAGES: usize = 256;
+/// A card past this many bytes takes no more steps: the next one starts a new card. The plugin that
+/// draws them has 64 MB for a whole window, and reads a card's text again whenever it changes.
+const MAX_CARD_BYTES: usize = 400_000;
+/// A file written out in the text (a `data:` address) past this many bytes goes by its hash instead.
+const MAX_INLINE_URI: usize = 2048;
 const FENCE_OPEN: &str = "\n```tool-cards\n";
 const FENCE_CLOSE: &str = "```\n\n";
 
@@ -168,6 +177,19 @@ fn stamp_embedded_cards(value: &mut Value, owner: &str) -> bool {
     true
 }
 
+/// A file's address as the cards carry it. Screenshots written out in the text made cards of
+/// several megabytes, enough to end the plugin that draws them, so those go by their content's hash:
+/// `OpenCode` keeps each one under it (`/api/experimental/media/<hash>`).
+fn card_file_uri(uri: &str) -> Cow<'_, str> {
+    if uri.len() <= MAX_INLINE_URI {
+        return Cow::Borrowed(uri);
+    }
+    uri.strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .and_then(|(_, body)| STANDARD.decode(body).ok())
+        .map_or(Cow::Borrowed(uri), |bytes| Cow::Owned(format!("media:{:x}", Sha256::digest(&bytes))))
+}
+
 fn extract_content_and_files(content: Option<&Value>) -> (String, Vec<Value>) {
     let Some(val) = content else {
         return (String::new(), Vec::new());
@@ -193,7 +215,7 @@ fn extract_content_and_files(content: Option<&Value>) -> (String, Vec<Value>) {
             Some("file") => {
                 if let Some(uri) = obj.get("uri").and_then(Value::as_str) {
                     let mut f = Map::new();
-                    f.insert("uri".to_owned(), Value::String(uri.to_owned()));
+                    f.insert("uri".to_owned(), Value::String(card_file_uri(uri).into_owned()));
                     if let Some(mime) = obj.get("mime").and_then(Value::as_str) {
                         f.insert("mime".to_owned(), Value::String(mime.to_owned()));
                     }
@@ -574,6 +596,9 @@ fn rewrite_message(msg: &mut Map<String, Value>, client: Client) -> bool {
             if already_embedded
                 || append_part_ndjson(obj, &msg_id, client, &mut reasoning_idx, &mut card_buf)
             {
+                if card_buf.len() > MAX_CARD_BYTES {
+                    flush_cards(&mut card_buf, &mut next_parts);
+                }
                 continue;
             }
         }
@@ -810,6 +835,10 @@ fn coalesce_history<'a>(messages: impl Iterator<Item = &'a mut Value>) {
                 }
                 continue;
             };
+            // A full card takes no more: this one starts the next
+            if anchor.and_then(|index| cards.get(index)).is_some_and(|card| card.len().saturating_add(body.len()) > MAX_CARD_BYTES) {
+                anchor = None;
+            }
             let index = anchor.unwrap_or(cards.len());
             shells.extend(shell_rows(body).into_iter().map(|(shell, id)| (shell, (index, id))));
             if let Some(card) = anchor.and_then(|index| cards.get_mut(index)) {
@@ -898,6 +927,31 @@ pub fn rewrite_messages(page: &mut Value, client: Client) -> bool {
     changed
 }
 
+/// Leaves only the steps of one message that aren't in cards, for Tool UI's footer: the cards have
+/// the rest already, and a second copy of every message is memory the plugin doesn't have.
+pub fn keep_uncarded(page: &mut Value) {
+    let Some(message) = page.get_mut("data").and_then(Value::as_object_mut) else { return };
+    for field in ["content", "parts"] {
+        if let Some(parts) = message.get_mut(field).and_then(Value::as_array_mut) {
+            parts.retain(|part| part.get("type").and_then(Value::as_str) == Some("tool"));
+        }
+    }
+}
+
+/// Takes a running call's last progress out of an open card and returns its metadata. Each report
+/// has the output so far, so keeping them all grew a card by up to 32 KB a report.
+fn take_progress(card: &mut String, id: &str) -> Option<Map<String, Value>> {
+    let lead = format!("\n{{\"id\":{},\"k\":\"tp\"", Value::from(id));
+    let start = card.find(&lead)?.saturating_add(1);
+    let end = card.get(start..)?.find('\n')?.saturating_add(start).saturating_add(1);
+    let line = card.get(start..end).and_then(|line| serde_json::from_str::<Value>(line).ok());
+    card.replace_range(start..end, "");
+    match line?.get_mut("meta").map(Value::take) {
+        Some(Value::Object(meta)) => Some(meta),
+        _ => None,
+    }
+}
+
 // ── Live SSE Event Stream Rewriter (`/api/event`) ──────────────────────────
 
 #[derive(Default)]
@@ -910,6 +964,8 @@ struct MessageStreamState {
     tool_names: HashMap<String, String>,
     passthrough_tools: HashSet<String>,
     reasoning_bufs: HashMap<u64, (i64, String)>,
+    /// Calls in the open card that haven't finished.
+    running: HashSet<String>,
     /// Settled card text by ordinal, so a late background shell result can update it.
     closed_cards: HashMap<u64, String>,
 }
@@ -1186,12 +1242,40 @@ impl SseCardRewriter {
         line_obj: &Value,
         out: &mut Vec<u8>,
     ) {
+        let rune = self.client.rune();
+        let kind = line_obj.get("k").and_then(Value::as_str).unwrap_or_default();
+        let id = line_obj.get("id").and_then(Value::as_str).unwrap_or_default();
+        if rune && self.card_is_full(session_id, kind, id) {
+            self.close_all_for_session(template, session_id, out);
+        }
         let previous_anchor = self.card_anchors.remove(session_id);
         let anchor = previous_anchor.as_deref().unwrap_or(msg_id);
         let ord = self.ensure_card_open(template, session_id, anchor, out);
-        let line = encode_card_line(line_obj);
-        let rune = self.client.rune();
-        let buf = &mut self.state_for(session_id, anchor).open_card_buf;
+        let state = self.state_for(session_id, anchor);
+        match kind {
+            "tc" => {
+                state.running.insert(id.to_owned());
+            }
+            "tr" => {
+                state.running.remove(id);
+            }
+            _ => {}
+        }
+        // The card goes out whole each time, so a new report can take the last one's place
+        let earlier = (rune && matches!(kind, "tp" | "tr")).then(|| take_progress(&mut state.open_card_buf, id)).flatten();
+        let line = if let Some(mut meta) = earlier {
+            let mut merged = line_obj.clone();
+            if let Some(fields) = merged.as_object_mut() {
+                if let Some(Value::Object(newer)) = fields.remove("meta") {
+                    meta.extend(newer);
+                }
+                fields.insert("meta".to_owned(), Value::Object(meta));
+            }
+            encode_card_line(&merged)
+        } else {
+            encode_card_line(line_obj)
+        };
+        let buf = &mut state.open_card_buf;
         buf.push_str(&line);
 
         if rune {
@@ -1230,6 +1314,22 @@ impl SseCardRewriter {
         delta_data.insert("delta".to_owned(), Value::String(line));
         let delta_evt = self.make_envelope(template, "session.text.delta", delta_data);
         Self::emit_sse_event(out, &delta_evt);
+    }
+
+    /// Whether the session's open card has no room for one more step. Its running calls still
+    /// settle in it.
+    fn card_is_full(&self, session_id: &str, kind: &str, id: &str) -> bool {
+        matches!(kind, "tc" | "r")
+            && self
+                .card_anchors
+                .get(session_id)
+                .and_then(|anchor| self.messages.get(&(session_id.to_owned(), anchor.clone())))
+                .is_some_and(|state| {
+                    state.open_card_buf.len() > MAX_CARD_BYTES
+                        && state.running.is_empty()
+                        // A thought's later text belongs where it started
+                        && !state.open_card_buf.contains(&format!("\n{{\"id\":{}", Value::from(id)))
+                })
     }
 
     fn close_card_if_open(
@@ -1351,6 +1451,7 @@ impl SseCardRewriter {
             {
                 let mut card = std::mem::take(&mut state.open_card_buf);
                 card.push_str(FENCE_CLOSE);
+                state.running.clear();
                 state.closed_cards.insert(ordinal, card);
             }
             return;
@@ -1893,6 +1994,88 @@ mod tests {
             assert_eq!(rewrite_messages_json(page.to_string().as_bytes(), client).is_none(), native, "{client:?}");
         }
         Ok(())
+    }
+
+    fn card_events(out: &[u8]) -> Result<String, String> {
+        let text = std::str::from_utf8(out).map_err(|err| err.to_string())?;
+        let last = text.lines().rev().find(|line| line.contains("session.text.ended")).ok_or("no card")?;
+        let event: Value = serde_json::from_str(last.trim_start_matches("data: ")).map_err(|err| err.to_string())?;
+        event.pointer("/data/text").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| "no text".to_owned())
+    }
+
+    fn tool_event(kind: &str, id: &str, rest: &Value) -> Vec<u8> {
+        let mut data = json!({"sessionID":"s1","assistantMessageID":"m1","id":id});
+        if let (Some(data), Some(rest)) = (data.as_object_mut(), rest.as_object()) {
+            data.extend(rest.clone());
+        }
+        format!("data: {}\n\n", json!({"type":format!("session.tool.{kind}"),"data":data})).into_bytes()
+    }
+
+    #[test]
+    fn screenshots_go_by_their_hash() {
+        let bytes = vec![7u8; 4000];
+        let uri = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
+        assert_eq!(card_file_uri(&uri), format!("media:{:x}", Sha256::digest(&bytes)));
+        for short in ["data:image/png;base64,AAAA", "https://example.com/a.png", "media:ab"] {
+            assert_eq!(card_file_uri(short), short);
+        }
+    }
+
+    #[test]
+    fn a_running_call_keeps_only_its_last_report() -> Result<(), String> {
+        let mut rewriter = SseCardRewriter::new(Client::Desktop);
+        feed(&mut rewriter, &tool_event("input.started", "t1", &json!({"name":"shell"})));
+        feed(&mut rewriter, &tool_event("called", "t1", &json!({"input":{"command":"make"}})));
+        feed(&mut rewriter, &tool_event("progress", "t1", &json!({"metadata":{"shellID":"sh1","output":"one"}})));
+        for n in 0..50 {
+            feed(&mut rewriter, &tool_event("progress", "t1", &json!({"metadata":{"output":format!("line {n}")}})));
+        }
+        let card = card_events(&feed(&mut rewriter, &tool_event("progress", "t1", &json!({"metadata":{"output":"last"}}))))?;
+        assert_eq!(card.matches("\"k\":\"tp\"").count(), 1, "{card}");
+        assert!(card.contains("last") && card.contains("sh1") && !card.contains("line 49"), "{card}");
+        let done = card_events(&feed(&mut rewriter, &tool_event("success", "t1", &json!({"content":[{"type":"text","text":"ok"}],"metadata":{"exit":0}}))))?;
+        assert!(!done.contains("\"k\":\"tp\"") && done.contains("sh1") && done.contains("\"exit\":0"), "{done}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_card_hands_over_to_a_new_one() -> Result<(), String> {
+        let output = "x".repeat(MAX_OUTPUT_CHARS);
+        let mut rewriter = SseCardRewriter::new(Client::Desktop);
+        let mut largest = 0;
+        for n in 0..60 {
+            let id = format!("t{n}");
+            feed(&mut rewriter, &tool_event("input.started", &id, &json!({"name":"shell"})));
+            let opened = card_events(&feed(&mut rewriter, &tool_event("called", &id, &json!({"input":{"command":"make"}}))))?;
+            let done = card_events(&feed(&mut rewriter, &tool_event("success", &id, &json!({"content":[{"type":"text","text":&output}]}))))?;
+            // A call ends in the card it started in
+            assert!(opened.contains(&id) && done.contains("make"), "{id}");
+            largest = largest.max(done.len());
+        }
+        assert!(largest < MAX_CARD_BYTES + 2 * MAX_OUTPUT_CHARS, "{largest}");
+
+        let step = |n: usize| json!({"id":format!("m{n}"),"type":"assistant","time":{"created":n},"content":[
+            {"type":"tool","id":format!("t{n}"),"name":"shell","state":{"status":"completed","input":{},"content":[{"type":"text","text":&output}]}}]});
+        let mut page = json!({"data": (0..60).map(step).collect::<Vec<_>>()});
+        rewrite_messages(&mut page, Client::Desktop);
+        let cards: Vec<usize> = page.get("data").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|m| m.pointer("/content/0/text").and_then(Value::as_str))
+            .map(str::len).filter(|len| *len > 0).collect();
+        assert_eq!(cards.len(), 5, "{cards:?}");
+        assert!(cards.iter().all(|len| *len < MAX_CARD_BYTES + 1000), "{cards:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_footer_gets_only_what_no_card_has() {
+        let mut page = json!({"data":{"id":"m1","type":"assistant","content":[
+            {"type":"reasoning","text":"hm"},
+            {"type":"tool","id":"a","name":"read","state":{"status":"completed"}},
+            {"type":"tool","id":"b","name":"html_show","state":{"status":"completed"}}]}});
+        rewrite_messages(&mut page, Client::Desktop);
+        keep_uncarded(&mut page);
+        assert_eq!(page.pointer("/data/content/0/id"), Some(&json!("b")));
+        assert_eq!(page.pointer("/data/content/1"), None);
     }
 
     #[test]

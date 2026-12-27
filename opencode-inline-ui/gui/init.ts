@@ -10,7 +10,7 @@ import { renderPayload, renderStreaming } from "./render"
 import { DEMO_PAYLOAD } from "./demo"
 import { createLiveStore, proxyFetcher } from "./live"
 import { createAnswers } from "./answers"
-import { createFilePreviews, registerFileViewers, webProxy, type FileServices } from "./files"
+import { createFilePreviews, registerFileViewers, webProxy, type FilePreviews, type FileServices, type ProxyAccess } from "./files"
 import { registerPanelViewers } from "./panel"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"]
@@ -49,6 +49,8 @@ function localPath(url: string): string | undefined {
   if (u.startsWith("/") && !u.startsWith("//") && !u.startsWith("/api/")) return u
   return undefined
 }
+
+const LOCAL_PROXY = "http://127.0.0.1:4096"
 
 /** The server route that reads a local file with the window's sign-in. */
 function serverFileRoute(path: string): string {
@@ -259,7 +261,7 @@ export default plugin.defineWindow((ctx) => {
       const next = new Map<string, BlockState>()
       for (const k of Object.keys(saved)) {
         const s = saved[k]
-        if (s && typeof s === "object") next.set(k, { v: Number(s.v) || 0, ui: s.ui || {}, images: [] })
+        if (s && typeof s === "object") next.set(k, { v: Number(s.v) || 0, ui: s.ui || {}, images: [], videos: [] })
       }
       states = next
     },
@@ -268,7 +270,7 @@ export default plugin.defineWindow((ctx) => {
   function state(key: string): BlockState {
     let st = states.get(key)
     if (!st) {
-      st = { v: 0, ui: {}, images: [] }
+      st = { v: 0, ui: {}, images: [], videos: [] }
       states.set(key, st)
       trimMap(states, MAX_STATES)
     }
@@ -388,24 +390,149 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  const Workspace = ctx.GetService("Workspace")
+  const Servers = ctx.GetService("Servers")
+  const Server = ctx.GetService("Server")
+
+  function sessionFolder(): string {
+    try {
+      return Composer.Directory() || ""
+    } catch {
+      return ""
+    }
+  }
+
+  /** The file a widget names, with `~` filled in from the session's folder. */
+  function filePath(url: string): string | undefined {
+    const u = url.trim()
+    const home = u.startsWith("~/") ? /^\/(?:Users|home)\/[^/]+/.exec(sessionFolder())?.[0] : undefined
+    return localPath(home ? home + u.slice(1) : u)
+  }
+
+  const inSessionFolder = (path: string): boolean => {
+    const dir = sessionFolder()
+    return Boolean(dir) && Workspace.Relative(path, dir) !== null
+  }
+
+  /** Opens a file outside the session's folder, which the app itself won't: in its own app on this
+   *  Mac, or in a browser tab from the server it is on. */
+  async function openOutside(path: string): Promise<void> {
+    let why = "The file is on another machine."
+    if (!web && (Servers.Endpoint()?.sameMachine ?? true)) {
+      const res = await Http.FetchAsync({ url: `${LOCAL_PROXY}/_inline-ui/open-file?path=${encodeURIComponent(path)}`, method: "POST", timeout: 12 })
+      if (res.ok) return
+      why = res.status === 404 && /not found/i.test(res.text ?? "") ? "The file isn't there any more." : (res.text ?? "").trim() || `The proxy answered ${res.status}.`
+    } else if (VIDEO.test(path) || AUDIO.test(path)) {
+      const from = await mediaAccess()
+      if (from) {
+        const url = AUDIO.test(path) ? audioUrl(from, path) : videoUrl(from, path)
+        const there = await Http.FetchAsync({ url, headers: { range: "bytes=0-0" }, timeout: 12 })
+        if (there.ok) return System.OpenExternal(url)
+        why = there.status === 404 ? "The file isn't there any more." : `The server answered ${there.status}.`
+      }
+    }
+    Toast.Show({ title: "Couldn't open the file", description: `${why}\n${path}`, variant: "error" })
+  }
+
   function open(href: string): void {
     const u = href.trim()
     if (/^(https?:|mailto:)/i.test(u)) {
       System.OpenExternal(u)
       return
     }
-    const local = localPath(u) || u
+    const path = filePath(u)
+    // The app says it opened a file outside the session's folder, and then shows nothing
+    // Web's app plays no audio at all, so a clip gets a tab, which does
+    if (path && (!inSessionFolder(path) || (web && AUDIO.test(path)))) {
+      void openOutside(path).catch((err: unknown) => Toast.Show({ title: "Couldn't open the file", description: String(err), variant: "error" }))
+      return
+    }
     try {
-      if (Links.Open({ href: local })) return
+      if (Links.Open({ href: path || u })) return
     } catch {
       // Fall through to the OS
     }
     try {
-      if (System.OpenPath(local)) return
+      if (System.OpenPath(path || u)) return
     } catch {
       // Fall through to the toast
     }
     Toast.Show({ title: "Couldn't open the link", description: u, variant: "error" })
+  }
+
+  // ── Videos and audio in cards ──
+  const AUDIO = /\.(mp3|mp2|wav|wave|aiff?|aifc|caf|m4[abr]|aac|adts|flac|og[ga]|opus|amr|au|snd|ac3)$/i
+  const VIDEO = /\.(mp4|m4v|mov|webm)$/i
+  let mediaFrom: ProxyAccess | null = null
+  let mediaAsk: Promise<ProxyAccess | null> | null = null
+  let mediaAt = 0
+
+  /** The session's server, with a token for it: a player takes only an address. Asked again well
+   *  before the token's day is over. */
+  function mediaAccess(): Promise<ProxyAccess | null> {
+    if (mediaAsk && Date.now() - mediaAt < 12 * 3600_000) return mediaAsk
+    mediaAt = Date.now()
+    mediaAsk = (async () => {
+      const url = Servers.Endpoint()?.url.replace(/\/+$/, "")
+      const res = url ? await Server.RequestAsync<{ token?: string }>("GET", "/_inline-ui/preview-token").catch(() => null) : null
+      const token = res?.ok ? res.json?.token : undefined
+      // Connected to OpenCode without the proxy: this Mac's own one has the same files
+      return url && token ? { url, token } : web ? null : { url: LOCAL_PROXY, token: null }
+    })().catch(() => null).then((from) => {
+      mediaFrom = from
+      if (!from) mediaAsk = null
+      return from
+    })
+    return mediaAsk
+  }
+
+  function videoUrl(from: ProxyAccess, path: string): string {
+    const name = encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))
+    return `${from.url}/_inline-ui/media/${name}?path=${encodeURIComponent(path)}${from.token ? `&t=${from.token}` : ""}`
+  }
+
+  /** The address each file plays from, kept so a new token doesn't restart a player. */
+  const videoUrls = new Map<string, string>()
+
+  function audioUrl(from: ProxyAccess, path: string): string {
+    const format = /\.(mp3|m4a|m4b|aac|wav|flac)$/i.test(path) ? "" : "&format=wav"
+    return `${from.url}/_inline-ui/audio/stream?path=${encodeURIComponent(path)}${format}${from.token ? `&t=${from.token}` : ""}`
+  }
+
+  function videoSource(url: string, st: BlockState): string | null {
+    if (/^https?:/i.test(url.trim())) return url.trim()
+    const path = filePath(url)
+    if (!path || !VIDEO.test(path)) return null
+    const known = videoUrls.get(path)
+    if (known) return known
+    if (mediaFrom) {
+      const src = videoUrl(mediaFrom, path)
+      videoUrls.set(path, src)
+      trimMap(videoUrls, 60)
+      return src
+    }
+    if (mediaAt && !mediaAsk) return null
+    void mediaAccess().then(() => host.bump(st))
+    return ""
+  }
+
+  const videoFailed = (src: string): boolean => {
+    try {
+      return Images.VideoFailed(src)
+    } catch {
+      return false
+    }
+  }
+
+  let previews: FilePreviews | null = null
+  /** The blocks that show an audio player, which draws itself again as it plays. */
+  const audioBlocks = new Set<BlockState>()
+
+  function audioPlayer(view: View, url: string, st: BlockState): UiNode | null {
+    const path = filePath(url)
+    if (web || !path || !previews?.previewable(path)) return null
+    audioBlocks.add(st)
+    return previews.renderBare(view, { path, directory: sessionFolder() })
   }
 
   interface EmbedEntry {
@@ -583,6 +710,13 @@ export default plugin.defineWindow((ctx) => {
       },
       open,
       image: imageRef,
+      video(url, st) {
+        const src = videoSource(url, st)
+        if (!src) return src
+        st.videos.push(src)
+        return videoFailed(src) ? null : src
+      },
+      audio: audioPlayer,
       diff(patch) {
         const k = hashText(patch)
         if (diffs.has(k)) return diffs.get(k) || null
@@ -625,11 +759,11 @@ export default plugin.defineWindow((ctx) => {
   /** Which images a block drew last time and their load state, so it rebuilds as they land. The state alone isn't
    *  enough: another tab's image landing would look like the first tab's, long loaded. */
   function imageVersion(st: BlockState): string {
-    if (!st.images.length) return ""
+    if (!st.images.length && !st.videos.length) return ""
     return st.images.map((src) => {
       const ref = imageRef(src)
       return `${ref.id ?? ""}${ref.state ? ref.state.status : "-"}`
-    }).join()
+    }).concat(st.videos.map((src) => (videoFailed(src) ? "x" : "v"))).join()
   }
 
   ctx.AddCodeBlock({
@@ -663,6 +797,7 @@ export default plugin.defineWindow((ctx) => {
       const version = `${hash}:${narrow ? 1 : 0}:${answers.version(key)}:${st.v}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion(key)}`
       const draw = (): UiNode => {
         st.images = []
+        st.videos = []
         const env: Env = { view, host, st, key, narrow }
         try {
           return renderPayload(env, payload)
@@ -687,6 +822,7 @@ export default plugin.defineWindow((ctx) => {
       const st = state("demo:gallery")
       const node = view.Memo("gallery", `${st.v}:${answers.version("demo:gallery")}:${view.dark ? 1 : 0}:${themeV}:${imageVersion(st)}:${editorVersion("demo:gallery")}`, () => {
         st.images = []
+          st.videos = []
         const env: Env = { view, host: demoHost, st, key: "demo:gallery", narrow: isNarrow() }
         let body: UiNode
         try {
@@ -711,20 +847,25 @@ export default plugin.defineWindow((ctx) => {
   } catch {
     Audio = null
   }
-  const Server = ctx.GetService("Server")
   const fileServices: FileServices = {
-    Http, Images, Theme, Workspace: ctx.GetService("Workspace"), Embeds, open, Audio, tint, proxy: webProxy(ctx),
+    Http, Images, Theme, Workspace, Embeds, open, Audio, tint, proxy: webProxy(ctx),
     async serverText(path) {
       const res = await Server.RequestAsync("GET", serverFileRoute(path))
       if (!res.ok || typeof res.text !== "string") throw new Error(res.status === 404 ? "File not found" : `The file couldn't be read (${res.status}).`)
       return res.text
     },
   }
-  const previews = createFilePreviews(ctx, fileServices)
+  const filePreviews = createFilePreviews(ctx, fileServices)
+  previews = filePreviews
+  filePreviews.onChange(() => {
+    if (!audioBlocks.size) return
+    for (const st of audioBlocks) st.v++
+    changed.Fire()
+  })
   // Web keeps the app's rows: its phone layout places them itself
-  if (web) registerFileViewers(ctx, previews)
+  if (web) registerFileViewers(ctx, filePreviews)
   else {
-    const panel = registerPanelViewers(ctx, { ...fileServices, System, Menu, Layout, openUrl: open }, previews)
+    const panel = registerPanelViewers(ctx, { ...fileServices, System, Menu, Layout, openUrl: open }, filePreviews)
     const apply = (): void => panel.setText(panelTextPref.Get())
     panelTextPref.Changed.Connect(apply)
     apply()

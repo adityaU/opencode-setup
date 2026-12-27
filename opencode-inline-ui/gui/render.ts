@@ -102,7 +102,7 @@ function dispatch(env: Env, block: UIBlock, path: string, depth: number): UiNode
     case "image": return imageBlock(env, d)
     case "pdf": return pdfBlock(env, d)
     case "video": return videoBlock(env, d)
-    case "audio": return mediaLink(env, d, "outline-audio", "Audio")
+    case "audio": return audioBlock(env, d)
     case "avatar": return avatarBlock(env, d)
     case "gauge": return gaugeBlock(env, d)
     case "sparkline": return sparklineBlock(env, d, path)
@@ -1334,11 +1334,27 @@ function imageBlock(env: Env, d: Rec): UiNode | null {
 function videoBlock(env: Env, d: Rec): UiNode | null {
   const url = sfOr(d, "url", "src")
   if (!url) return null
-  if (!/^https?:/i.test(url)) return mediaLink(env, d, "outline-video", "Video")
-  const caption = sfOr(d, "title", "caption")
-  return ui.col({ w: "full", gap: 6 }, [
-    ui.video({ src: url, w: px(d.width) || "full", h: px(d.height) || 300, controls: true, playing: false, muted: false, loop: false, fit: "contain", radius: 8, poster: sf(d, "poster") || undefined }),
-    caption ? ui.text(plain(caption), { size: 12, color: "text-weak" }, WRAP) : null,
+  const src = env.host.video(url, env.st)
+  if (src === null) return mediaLink(env, d, "outline-video", "Video")
+  const w = px(d.width)
+  const h = px(d.height)
+  return ui.col({ w: "full", maxW: w || 760, radius: 10, clip: true, fill: "surface-1", border: "border-weak" }, [
+    ui.box({ w: "full", aspect: w && h ? w / h : 16 / 9, fill: "#000000", center: true }, [
+      src
+        ? ui.video({ src, w: "full", h: "full", controls: true, playing: false, muted: false, loop: false, fit: "contain", poster: sf(d, "poster") || undefined, label: mediaName(d, url, "Video") })
+        : ui.shimmer("Loading video…", WEAK),
+    ]),
+    mediaRow(env, d, null, "Video"),
+  ])
+}
+
+function audioBlock(env: Env, d: Rec): UiNode | null {
+  const url = sfOr(d, "url", "src")
+  const player = url ? env.host.audio(env.view, url, env.st) : null
+  if (!player) return mediaLink(env, d, "outline-audio", "Audio")
+  return ui.col({ w: "full", radius: 10, clip: true, fill: "surface-1", border: "border-weak" }, [
+    ui.box({ w: "full", h: 330 }, [player]),
+    mediaRow(env, d, null, "Audio"),
   ])
 }
 
@@ -1400,18 +1416,30 @@ function pdfBlock(env: Env, d: Rec): UiNode | null {
   ], [body], { pad: 12, gap: 8 })
 }
 
+const mediaName = (d: Rec, url: string, kind: string): string =>
+  sfOr(d, "title", "label", "caption") || url.split(/[\\/]/).pop() || kind
+
 function mediaLink(env: Env, d: Rec, icon: IconName, kind: string): UiNode | null {
+  if (!sfOr(d, "url", "src")) return null
+  return ui.box({ w: "full", radius: 10, fill: "surface-1", border: "border-weak" }, [mediaRow(env, d, icon, kind)])
+}
+
+/** A file's name with Copy and Open. The icon opens it too: a video's looks like a play button. */
+function mediaRow(env: Env, d: Rec, icon: IconName | null, kind: string): UiNode {
   const url = sfOr(d, "url", "src")
-  if (!url) return null
-  const name = sfOr(d, "title", "label", "caption") || url.split(/[\\/]/).pop() || kind
-  return ui.row({ w: "full", gap: 10, px: 12, py: 10, radius: 10, fill: "surface-1", border: "border-weak", align: "center" }, [
-    ui.box({ w: 32, h: 32, radius: 8, fill: "surface-2", center: true }, [ui.icon(icon, { size: 16, color: "icon-base" })]),
+  const name = mediaName(d, url, kind)
+  const open = handler(env, () => env.host.open(url))
+  return ui.row({ w: "full", gap: 10, px: 12, py: 10, align: "center" }, [
+    icon ? ui.box({
+      w: 32, h: 32, radius: 8, fill: "surface-2", hover: "surface-hover", press: "surface-press", center: true,
+      cursor: "pointer", role: "button", label: `Open ${plain(name)}`, focusable: true, onPress: open,
+    }, [ui.icon(icon, { size: 16, color: "icon-base" })]) : null,
     ui.col({ grow: 1, shrink: true, gap: 2 }, [
       ui.text(plain(name), LABEL, { truncate: true }),
       ui.text(`${kind} · ${url}`, { size: 11, color: "text-weaker", truncate: true }),
     ]),
     copyButton(env, url, `Copy ${kind.toLowerCase()} link`),
-    actionButton({ text: "Open", tone: "neutral", small: true, icon: isWeb(url) ? "arrow-up-right" : "open-file", help: url, onPress: handler(env, () => env.host.open(url)) }),
+    actionButton({ text: "Open", tone: "neutral", small: true, icon: isWeb(url) ? "arrow-up-right" : "open-file", help: url, onPress: open }),
   ])
 }
 

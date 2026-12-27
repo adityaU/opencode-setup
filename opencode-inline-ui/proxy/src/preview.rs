@@ -255,6 +255,8 @@ fn is_allowed_canonical_path(canonical: &Path) -> bool {
         || s.starts_with("/home/")
         || s.starts_with("/tmp/")
         || s.starts_with("/private/tmp/")
+        // This user's temporary folders, where generated pictures and videos land
+        || s.starts_with("/private/var/folders/")
         || s.starts_with("/Volumes/")
 }
 

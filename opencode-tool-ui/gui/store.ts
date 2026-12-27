@@ -3,7 +3,7 @@
 // output streams (`/api/shell/:id/output`), and full file text (`/api/fs/read/...`).
 // Optimized for O(1) per-message footer renders with per-message version tracking.
 
-import { BoundedMap, capReasoning, capTool, toolWeight } from "./limits"
+import { BoundedMap, capReasoning, capTool, fileUri, toolWeight } from "./limits"
 import {
   asObj,
   classifyTool,
@@ -79,7 +79,7 @@ function extractContent(rawContent: unknown): { text: string; files: ToolFileIte
       texts.push(obj.text)
     } else if (obj.type === "file" && typeof obj.uri === "string") {
       files.push({
-        uri: obj.uri,
+        uri: fileUri(obj.uri),
         mime: typeof obj.mime === "string" ? obj.mime : undefined,
         name: typeof obj.name === "string" ? obj.name : undefined,
       })
@@ -126,13 +126,12 @@ export function eventData(evt: ServerEvent): Record<string, unknown> {
 export class ToolStore {
   // Bounded: a long session's tool outputs alone can pass Web's 64 MB plugin heap. A dropped record
   // comes back when its message is read again.
-  readonly tools = new BoundedMap<string, ToolRecord>(1500, 6_000_000, capTool, toolWeight)
-  readonly reasonings = new BoundedMap<string, ReasoningRecord>(1500, 2_000_000, capReasoning, (r) => r.text.length)
+  readonly tools = new BoundedMap<string, ToolRecord>(1500, 4_000_000, capTool, toolWeight)
+  readonly reasonings = new BoundedMap<string, ReasoningRecord>(1500, 1_000_000, capReasoning, (r) => r.text.length)
   readonly shellStreams = new Map<string, { text: string; cursor: number; active: boolean; messageId?: string }>()
   readonly fileTexts = new Map<string, { status: "loading" | "ready" | "error"; text: string }>()
   private readonly liveOrder = new Map<string, MessagePartRef[]>()
   private readonly msgVersions = new Map<string, number>()
-  private readonly snapshotCache = new Map<string, { payload: unknown; liveRev: number; snap: SessionSnapshot }>()
   private liveOrderRev = 0
 
   /** Changes when live part order changes, so cached snapshots know to rebuild. */
@@ -198,15 +197,10 @@ export class ToolStore {
   }
 
   /**
-   * Cached ingestion of `/api/session/:id/message` JSON (V2 `{ data: [...] }` or V1 `[...]`).
-   * Runs O(N) once per payload reference instead of once per message footer slot.
+   * Reads `/api/session/:id/message` JSON (V2 `{ data: [...] }` or V1 `[...]`) into the store.
+   * Callers keep the result: holding on to the payloads here kept every message in memory twice.
    */
-  ingestMessages(payload: unknown, sessionId = "_"): SessionSnapshot {
-    const cached = this.snapshotCache.get(sessionId)
-    if (cached && cached.payload === payload && cached.liveRev === this.liveOrderRev) {
-      return cached.snap
-    }
-
+  ingestMessages(payload: unknown): SessionSnapshot {
     const byMessage = new Map<string, MessagePartRef[]>()
     const allParts: MessagePartRef[] = []
 
@@ -361,13 +355,7 @@ export class ToolStore {
       }
     })
 
-    const snap: SessionSnapshot = { byMessage, allParts }
-    this.snapshotCache.set(sessionId, { payload, liveRev: this.liveOrderRev, snap })
-    if (this.snapshotCache.size > 12) {
-      const first = this.snapshotCache.keys().next()
-      if (!first.done) this.snapshotCache.delete(first.value)
-    }
-    return snap
+    return { byMessage, allParts }
   }
 
   /** Ingests a live `Server.OnEvent` payload without forcing full-transcript HTTP refetches on deltas. */

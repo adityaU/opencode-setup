@@ -20,9 +20,10 @@ use tokio::net::TcpStream;
 
 use crate::audio;
 use crate::config::ProxyConfig;
-use crate::history::{HistoryReader, OlderPages};
+use crate::history::{self, HistoryReader, OlderPages};
 use crate::html_view::{self, Height, HtmlCall, HtmlError};
 use crate::mcp_app::{self, AppTarget, McpAppError, ServerTarget, SnapshotRequest};
+use crate::media;
 use crate::outline::{OutlineError, SessionId};
 use crate::file_view::{self, FileRoute};
 use crate::pdf_view::{self, PdfRoute};
@@ -786,10 +787,51 @@ async fn handle_audio_stream_request(
         Ok(t) => t,
         Err(err) => return bad_audio_query(err, origin),
     };
-    let stream = match audio::audio_stream(&target).await {
-        Ok(s) => s,
-        Err(err) => return preview_error_response(err, origin),
+    match audio::audio_stream(&target).await {
+        Ok(stream) => stream_response(req, stream, origin),
+        Err(err) => preview_error_response(err, origin),
+    }
+}
+
+/// `/_inline-ui/media/<name>?path=…`: a video from disk, with `Range` support.
+async fn handle_video_request(req: &Request<Incoming>, config: &ProxyConfig, is_loopback: bool) -> Response<ProxyBody> {
+    if let Err(res) = gate_preview_route(req, config, is_loopback).await {
+        return res;
+    }
+    let origin = cors_origin(req, config);
+    let target = match audio::AudioTarget::parse(req.uri().query().unwrap_or("")) {
+        Ok(target) => target,
+        Err(err) => return bad_audio_query(err, origin),
     };
+    match media::video_stream(&target).await {
+        Ok(stream) => stream_response(req, stream, origin),
+        Err(err) => preview_error_response(err, origin),
+    }
+}
+
+/// `POST /_inline-ui/open-file?path=…`: opens a file in its own app, for the Desktop app on this
+/// machine only. A web page can't: its POST names it in `Origin`.
+async fn handle_open_file_request(req: &Request<Incoming>, is_loopback: bool) -> Response<ProxyBody> {
+    let origin = CorsOrigin(None);
+    if *req.method() != Method::POST {
+        return plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed\n");
+    }
+    let page = req.headers().contains_key("sec-fetch-site") || req.headers().get(ORIGIN).is_some_and(|origin| origin != "oc://renderer");
+    if page || !is_loopback || !is_trusted_local_request(req) {
+        return plain_response(StatusCode::FORBIDDEN, "Only the app on this machine can open files\n");
+    }
+    let target = match audio::AudioTarget::parse(req.uri().query().unwrap_or("")) {
+        Ok(target) => target,
+        Err(err) => return bad_audio_query(err, origin),
+    };
+    match media::open_file(&target).await {
+        Ok(()) => json_response(StatusCode::OK, r#"{"ok":true}"#.to_owned(), origin),
+        Err(err) => preview_error_response(err, origin),
+    }
+}
+
+/// Playable bytes, whole or the range the player asked for.
+fn stream_response(req: &Request<Incoming>, stream: audio::AudioStream, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
     let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
     let Ok(range) = audio::ByteRange::parse(range_header, stream.len) else {
         let mut res = plain_response(StatusCode::RANGE_NOT_SATISFIABLE, "Range not satisfiable\n");
@@ -999,6 +1041,10 @@ fn inject_into_html(html: &[u8]) -> Bytes {
 }
 
 fn rewrite_upstream_uri(original: &Uri, web_history: bool) -> Uri {
+    if original.query() == Some(UNCARDED_QUERY) {
+        // The proxy's own question
+        return original.path().parse().unwrap_or_else(|_| Uri::from_static("/"));
+    }
     if web_history
         && let Some(query) = original.query()
         && !query.split('&').any(|pair| pair.starts_with("cursor="))
@@ -1303,12 +1349,41 @@ async fn rewrite_manifest_response(
     Response::from_parts(parts, full_body(manifest))
 }
 
+/// What a history request reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageScope {
+    Page,
+    /// One message, which only plugins ask for.
+    One,
+    /// One message's steps that aren't in cards (`?inline-ui=uncarded`).
+    Uncarded,
+}
+
+impl MessageScope {
+    fn of(uri: &Uri) -> Self {
+        if !uri.path().contains("/message/") {
+            return Self::Page;
+        }
+        let uncarded = uri.query().is_some_and(|query| query.split('&').any(|pair| pair == UNCARDED_QUERY));
+        if uncarded { Self::Uncarded } else { Self::One }
+    }
+}
+
+const UNCARDED_QUERY: &str = "inline-ui=uncarded";
+
+/// How a history answer goes out to its client.
+#[derive(Clone, Copy)]
+struct HistoryView {
+    client: Client,
+    gzip: bool,
+    scope: MessageScope,
+}
+
 async fn rewrite_messages_response(
     upstream_res: Response<Incoming>,
     client_origin: Option<HeaderValue>,
     upstream_origin: &str,
-    client: Client,
-    gzip: bool,
+    view: HistoryView,
     older: Option<(HistoryReader, OlderPages)>,
 ) -> Response<ProxyBody> {
     let (mut parts, body) = upstream_res.into_parts();
@@ -1322,14 +1397,18 @@ async fn rewrite_messages_response(
                 Some((history, pages)) => history.complete(pages, &mut page).await,
                 None => false,
             };
-            let changed = tool_cards::rewrite_messages(&mut page, client);
-            (grew || changed).then(|| serde_json::to_vec(&page).ok()).flatten()
+            let changed = tool_cards::rewrite_messages(&mut page, view.client);
+            let trimmed = view.scope == MessageScope::Uncarded && view.client != Client::Other;
+            if trimmed {
+                tool_cards::keep_uncarded(&mut page);
+            }
+            (grew || changed || trimmed).then(|| serde_json::to_vec(&page).ok()).flatten()
         }
         Err(_) => None,
     };
     let out_bytes = adapted.map_or(raw, Bytes::from);
     // History pages run to megabytes of tool output; upstream would have compressed them
-    let gzipped = (gzip && out_bytes.len() > MIN_GZIP_BYTES).then(|| gzip_bytes(&out_bytes)).flatten();
+    let gzipped = (view.gzip && out_bytes.len() > MIN_GZIP_BYTES).then(|| gzip_bytes(&out_bytes)).flatten();
     let compressed = gzipped.is_some();
     let out_bytes = gzipped.map_or(out_bytes, Bytes::from);
     parts.headers.remove(CONTENT_LENGTH);
@@ -1491,6 +1570,13 @@ async fn handle_own_route(
         return ControlFlow::Break(handle_audio_stream_request(&req, config, is_loopback).await);
     }
 
+    if req.uri().path().starts_with(media::STREAM_PREFIX) {
+        return ControlFlow::Break(handle_video_request(&req, config, is_loopback).await);
+    }
+    if req.uri().path() == media::OPEN_PATH {
+        return ControlFlow::Break(handle_open_file_request(&req, is_loopback).await);
+    }
+
     if req.uri().path() == "/_inline-ui/outline" {
         return ControlFlow::Break(handle_outline_request(&req, config, is_loopback).await);
     }
@@ -1550,6 +1636,10 @@ pub async fn handle_request(
         .flatten();
     let client = client_kind(req.headers());
     let gzip = wants_messages && accepts_gzip(req.headers());
+    let scope = MessageScope::of(req.uri());
+    if wants_messages && scope != MessageScope::Page && client != Client::Other {
+        history::take_media_by_hash(req.headers_mut());
+    }
     // The event stream reads busy sessions' history with its own credentials
     let history = wants_sse.then(|| HistoryReader::for_stream(Arc::clone(&config), req.headers()));
     // A page of tool cards ends where a card does
@@ -1621,8 +1711,7 @@ pub async fn handle_request(
             upstream_res,
             client_origin,
             &config.upstream_origin,
-            client,
-            gzip,
+            HistoryView { client, gzip, scope },
             older,
         )
         .await);

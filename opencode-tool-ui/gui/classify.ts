@@ -716,7 +716,8 @@ export function extractShellOutput(rec: ToolRecord): {
   }
 }
 
-export function extractReadContent(rec: ToolRecord): {
+/** `withText: false` leaves the text as it came, for a caller that wants only where it starts and ends. */
+export function extractReadContent(rec: ToolRecord, withText = true): {
   readonly filePath: string
   readonly text: string
   readonly startLine: number
@@ -738,20 +739,23 @@ export function extractReadContent(rec: ToolRecord): {
   let totalLines: number | undefined
   let isPartial = numVal(rec.input, "StartLine", "EndLine", "offset", "limit") !== undefined
 
-  const pathTag = /<path>([\s\S]*?)<\/path>/.exec(text)
-  const reportedPath = pathTag?.[1].trim()
+  // Plain searches first: the app's script engine is slow with a pattern over a whole file, and
+  // every read in a long session is looked at as its card is first drawn
+  const between = (open: string, close: string): string | undefined => {
+    const from = text.indexOf(open)
+    const to = from < 0 ? -1 : text.indexOf(close, from + open.length)
+    return to < 0 ? undefined : text.slice(from + open.length, to)
+  }
+  const reportedPath = between("<path>", "</path>")?.trim()
   if (reportedPath && (!filePath || (!filePath.startsWith("/") && reportedPath.startsWith("/")))) {
     filePath = reportedPath
   }
-  const contentTag = /<content>([\s\S]*?)<\/content>/.exec(text)
-  if (contentTag) {
-    text = contentTag[1].replace(/^\n/, "")
-  } else {
-    const contentOpen = /<content>\n?([\s\S]*)$/.exec(text)
-    if (contentOpen) text = contentOpen[1]
-  }
+  const content = between("<content>", "</content>")
+  const contentOpen = text.indexOf("<content>")
+  if (content !== undefined) text = content.replace(/^\n/, "")
+  else if (contentOpen >= 0) text = text.slice(contentOpen + 9).replace(/^\n/, "")
 
-  if (/^Showing binary file of type\s+/i.test(text.trim())) {
+  if (/^\s*Showing binary file of type\s+/i.test(text.slice(0, 200))) {
     return { filePath, text: "", startLine: 1, isBinaryPlaceholder: true, isPartial: false }
   }
 
@@ -781,31 +785,28 @@ export function extractReadContent(rec: ToolRecord): {
     }
   }
 
-  const lines = text.replace(/\r\n/g, "\n").split("\n")
-  const nonEmpty = lines.filter((l) => l.length > 0)
-  if (nonEmpty.length > 0) {
-    const colonCount = nonEmpty.filter((l) => /^\s*\d+:\s?/.test(l)).length
-    const pipeCount = nonEmpty.filter((l) => /^\s*\d+\|\s?/.test(l)).length
-    const colonPrefixed = colonCount / nonEmpty.length >= 0.6
-    const pipePrefixed = !colonPrefixed && pipeCount / nonEmpty.length >= 0.6
-    if (colonPrefixed || pipePrefixed) {
-      const firstPrefixed = nonEmpty.find((l) =>
-        colonPrefixed ? /^\s*\d+:\s?/.test(l) : /^\s*\d+\|\s?/.test(l),
-      )
-      const firstMatch = firstPrefixed ? /^\s*(\d+)[:|]/.exec(firstPrefixed) : null
-      if (firstMatch) startLine = Number.parseInt(firstMatch[1], 10)
-      const re = colonPrefixed ? /^\s*\d+:\s?/ : /^\s*\d+\|\s?/
-      text = lines.map((l) => l.replace(re, "")).join("\n")
-    }
-  }
-
-  text = text.replace(/\n?\(End of file[^)]*\)\s*$/, "")
-  const truncated = /\n*[[(](?:Output truncated|File has more lines)[^\])]*[\])]\s*$/.exec(text)
+  // Notes after the file's own lines
+  const tailAt = Math.max(0, text.length - 600)
+  let tail = text.slice(tailAt).replace(/\n?\(End of file[^)]*\)\s*$/, "")
+  const truncated = /\n*[[(](?:Output truncated|File has more lines)[^\])]*[\])]\s*$/.exec(tail)
   if (truncated) {
-    text = text.slice(0, truncated.index)
+    tail = tail.slice(0, truncated.index)
     isPartial = true
   }
-  const endLine = text ? startLine + text.replace(/\n$/, "").split("\n").length - 1 : undefined
+  text = text.slice(0, tailAt) + tail
+
+  const lines = (text.includes("\r\n") ? text.replace(/\r\n/g, "\n") : text).split("\n")
+  // Its first lines tell whether they are numbered, and how
+  const sample = lines.slice(0, 80).filter((l) => l.length > 0)
+  const numbered = (re: RegExp): boolean => sample.length > 0 && sample.filter((l) => re.test(l)).length / sample.length >= 0.6
+  const prefix = [/^\s*(\d+):\s?/, /^\s*(\d+)\|\s?/].find(numbered)
+  if (prefix) {
+    const first = sample.map((l) => prefix.exec(l)).find(Boolean)
+    if (first) startLine = Number.parseInt(first[1], 10)
+    if (withText) text = lines.map((l) => l.replace(prefix, "")).join("\n")
+  }
+  const count = lines.length - (lines[lines.length - 1] === "" ? 1 : 0)
+  const endLine = text ? startLine + Math.max(1, count) - 1 : undefined
   return { filePath, text, startLine, endLine, totalLines, isBinaryPlaceholder: false, isPartial }
 }
 
@@ -1153,7 +1154,7 @@ function classifyToolUncached(rec: ToolRecord): ToolSummaryInfo {
     const start = numVal(rec.input, "StartLine", "offset")
     const end = numVal(rec.input, "EndLine")
     const limit = numVal(rec.input, "limit")
-    const read = rec.textOutput ? extractReadContent(rec) : undefined
+    const read = rec.textOutput ? extractReadContent(rec, false) : undefined
     const range =
       read?.endLine !== undefined
         ? read.isPartial ? `L${read.startLine}–${read.endLine}` : undefined

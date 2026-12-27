@@ -5,7 +5,7 @@
 
 import { asObj, type ReasoningRecord, type ToolFileItem, type ToolRecord } from "./classify"
 import type { MessagePartRef } from "./store"
-import { capReasoning, capTool } from "./limits"
+import { capReasoning, capTool, fileUri } from "./limits"
 
 export interface ParsedToolCardsBlock {
   readonly blockKey: string
@@ -18,11 +18,58 @@ export interface ParsedToolCardsBlock {
 // Parses kept: one per block (a streaming block's older revisions go), within a character budget,
 // since each holds its source text and the records made from it
 const MAX_CACHE = 64
-const MAX_CACHE_CHARS = 3_000_000
+const MAX_CACHE_CHARS = 2_000_000
 const parseCache = new Map<string, ParsedToolCardsBlock>()
 const cacheChars = new Map<string, number>()
 const blockCacheKey = new Map<string, string>()
 let cachedChars = 0
+
+/** Where reading stopped in the blocks that grew last: a running card only gets lines added, and
+ * reading all of a long one again for each took longer than a render may. */
+interface Resume {
+  readonly code: string
+  readonly owner: string
+  readonly result: ParsedToolCardsBlock
+  readonly blockId: string
+  readonly firstEvent: string
+}
+const MAX_RESUMES = 4
+const resumes: Resume[] = []
+
+/** A block as one cheap look at its text tells: enough to know whether its drawing is still right. */
+export interface CardGlance {
+  readonly parsed: null | ParsedToolCardsBlock
+  readonly blockKey: string
+  readonly revision: number
+  readonly empty: boolean
+  /** One of its calls hadn't finished. */
+  readonly running: boolean
+}
+const MAX_GLANCES = 2000
+const glances = new Map<string, Omit<CardGlance, "parsed">>()
+
+const glanceId = (code: string): string => `${code.length}\0${code.slice(0, 160)}\0${code.slice(-240)}`
+
+/** Whether `glanceToolCards` knows this text already, so it costs nothing. */
+export const isGlanced = (code: string): boolean => glances.has(glanceId(code))
+
+/** What `code` was when it was last read, without reading it again. Every change adds a line at the
+ * end, so its length, start and end tell one text of a block from the next. */
+export function glanceToolCards(code: string): CardGlance {
+  const id = glanceId(code)
+  const known = glances.get(id)
+  if (known) return { ...known, parsed: null }
+  const parsed = parseToolCardsNdjson(code)
+  let running = false
+  parsed.tools.forEach((rec) => (running ||= rec.status === "running" || rec.status === "streaming"))
+  const glance = { blockKey: parsed.blockKey, revision: parsed.revision, empty: parsed.refs.length === 0, running }
+  glances.set(id, glance)
+  if (glances.size > MAX_GLANCES) {
+    const first = glances.keys().next()
+    if (!first.done) glances.delete(first.value)
+  }
+  return { ...glance, parsed }
+}
 
 function dropCached(key: string): void {
   cachedChars -= cacheChars.get(key) ?? 0
@@ -47,7 +94,7 @@ function parseFiles(raw: unknown): ToolFileItem[] {
     const obj = asObj(item)
     if (typeof obj.uri === "string" && obj.uri) {
       out.push({
-        uri: obj.uri,
+        uri: fileUri(obj.uri),
         mime: typeof obj.mime === "string" ? obj.mime : undefined,
         name: typeof obj.name === "string" ? obj.name : undefined,
       })
@@ -62,14 +109,17 @@ export function parseToolCardsNdjson(code: string, messageId?: string, blockInde
   const cached = parseCache.get(cacheKey)
   if (cached) return cached
 
-  const refs: MessagePartRef[] = []
-  const seen = new Set<string>()
-  const tools = new Map<string, ToolRecord>()
-  const reasonings = new Map<string, ReasoningRecord>()
-  let blockId = ""
-  let firstEvent = ""
+  const at = resumes.findIndex((r) => r.owner === owner && code.length > r.code.length && code.startsWith(r.code))
+  const from = at < 0 ? undefined : resumes.splice(at, 1)[0]
+  const refs: MessagePartRef[] = from ? [...from.result.refs] : []
+  const seen = new Set<string>(refs.map((ref) => `${ref.kind === "tool" ? "t" : "r"}:${ref.id}`))
+  const tools = new Map<string, ToolRecord>(from?.result.tools)
+  const reasonings = new Map<string, ReasoningRecord>(from?.result.reasonings)
+  let blockId = from?.blockId ?? ""
+  let firstEvent = from?.firstEvent ?? ""
 
-  const lines = code.split("\n")
+  let whole = true
+  const lines = (from ? code.slice(from.code.length) : code).split("\n")
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim()
     if (!trimmed || trimmed[0] !== "{") continue
@@ -81,6 +131,7 @@ export function parseToolCardsNdjson(code: string, messageId?: string, blockInde
       ev = parsed as Record<string, unknown>
     } catch {
       // Incomplete trailing line while streaming — ignore safely
+      whole = false
       continue
     }
 
@@ -201,6 +252,12 @@ export function parseToolCardsNdjson(code: string, messageId?: string, blockInde
     refs,
     tools,
     reasonings,
+  }
+
+  // Whole lines only: a line still arriving is read once it is complete
+  if (whole) {
+    resumes.push({ code, owner, result, blockId, firstEvent })
+    if (resumes.length > MAX_RESUMES) resumes.shift()
   }
 
   const blockOwner = `${owner}\0${result.blockKey}`

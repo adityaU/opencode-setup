@@ -25,6 +25,7 @@ const EXTRA_PAGE: usize = 100;
 const MAX_EXTRA_PAGES: usize = 6;
 
 const CAPABILITIES: HeaderName = HeaderName::from_static("x-opencode-capabilities");
+const MEDIA_BY_HASH: HeaderValue = HeaderValue::from_static("experimental-media-uri");
 const DIRECTORY: HeaderName = HeaderName::from_static("x-opencode-directory");
 
 /// Upstream's cursor for the messages before `id`, newest first.
@@ -74,6 +75,12 @@ impl OlderPages {
     }
 }
 
+/// Asks upstream for files by their hash instead of written out in the answer, as the app's own
+/// requests do. A plugin's don't, and one message's screenshots run to megabytes.
+pub fn take_media_by_hash(headers: &mut HeaderMap) {
+    headers.entry(CAPABILITIES).or_insert(MEDIA_BY_HASH);
+}
+
 /// Reads history from upstream with a client's own credentials.
 pub struct HistoryReader {
     config: Arc<ProxyConfig>,
@@ -97,7 +104,7 @@ impl HistoryReader {
         reader
             .headers
             .entry(CAPABILITIES)
-            .or_insert(HeaderValue::from_static("experimental-media-uri"));
+            .or_insert(MEDIA_BY_HASH);
         reader
     }
 

@@ -8,7 +8,14 @@ import type { ReasoningRecord, ToolFileItem, ToolRecord } from "./classify"
 const MAX_TEXT = 64_000
 const KEEP_TAIL = 16_000
 /** An inline file (a `data:` URI) past this many characters is dropped; the path still opens it. */
-const MAX_INLINE_FILE = 1_500_000
+const MAX_INLINE_FILE = 200_000
+
+/** Where a tool's file loads from. OpenCode names the ones it keeps by their hash, which leaves
+ * their bytes (screenshots of a megabyte each) out of this plugin's memory. */
+export function fileUri(uri: string): string {
+  const hash = /^media:([0-9a-f]{64})$/i.exec(uri)
+  return hash ? `/api/experimental/media/${hash[1]}` : uri
+}
 
 /** The text, or its start and end with a note of how much was left out. */
 export function capText(text: string, max = MAX_TEXT): string {

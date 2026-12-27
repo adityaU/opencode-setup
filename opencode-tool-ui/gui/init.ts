@@ -5,7 +5,7 @@
 
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
-import { parseToolCardsNdjson } from "./ndjson"
+import { glanceToolCards, isGlanced, parseToolCardsNdjson } from "./ndjson"
 import { renderSheetHeader, renderToolDetails, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
 import { createSheetDrag, renderSheet } from "./sheet"
 import { installFeatures } from "./features"
@@ -752,14 +752,49 @@ export default plugin.defineWindow((ctx) => {
   // provider-executed tools & thoughts run (live while streaming, above the reply),
   // on both OpenCode Desktop and OpenCode Web (WASM).
 
+  // The app stops a plugin that draws for 250 ms at a stretch. A long session's cards can all come
+  // at once, so past a share of that the rest wait for the next redraw.
+  const DRAW_BUDGET_MS = 70
+  let drawMs = 0
+  let drawReset = false
+  const waiting = new Set<string>()
+  let othersWait = false
+  const overBudget = (): boolean => drawMs > DRAW_BUDGET_MS
+  function timed<T>(work: () => T): T {
+    const at = Date.now()
+    try {
+      return work()
+    } finally {
+      drawMs += Date.now() - at
+      if (!drawReset) {
+        drawReset = true
+        task.delay(0.02, () => {
+          drawReset = false
+          drawMs = 0
+          const scopes = [...waiting]
+          waiting.clear()
+          for (const scope of scopes) scopeVersions.set(scope, (scopeVersions.get(scope) ?? 0) + 1)
+          if (scopes.length || othersWait) changed.Fire()
+          othersWait = false
+        })
+      }
+    }
+  }
+  const cardPlaceholder = (): UiNode =>
+    ui.box({ w: "full", px: 12, py: 9, radius: 7, fill: "surface-1", border: "border-weak" }, [ui.shimmer("Loading steps…", { size: 12, color: "text-weak" })])
+
   ctx.AddCodeBlock({
     id: "tool-cards",
     languages: ["tool-cards"],
     render(view, props) {
       changed.Version()
       const code = props?.code ?? ""
-      const parsed = parseToolCardsNdjson(code)
-      if (parsed.refs.length === 0) {
+      if (overBudget() && !isGlanced(code)) {
+        othersWait = true
+        return cardPlaceholder()
+      }
+      const glance = timed(() => glanceToolCards(code))
+      if (glance.empty) {
         const label = props?.streaming ? "Loading tool activity…" : "Tool activity is unavailable."
         return ui.box({ w: "full", px: 12, py: 8, radius: 7, fill: "surface-1", border: "border-weak" }, [
           props?.streaming
@@ -769,21 +804,22 @@ export default plugin.defineWindow((ctx) => {
       }
 
       const sessionId = props?.sessionId || activeSessionId()
-      const scope = `cb:${JSON.stringify([sessionId, parsed.blockKey])}`
+      const scope = `cb:${JSON.stringify([sessionId, glance.blockKey])}`
       // A running call in the sheet follows its block's new parses
       if (sheet && sheet.scope === scope) {
-        const fresh = parsed.tools.get(sheet.toolId)
+        const fresh = parseToolCardsNdjson(code).tools.get(sheet.toolId)
         if (fresh && fresh !== sheet.rec) sheet = { ...sheet, rec: fresh }
       }
       if (sessionId) {
         let running: ToolRecord | null = null
-        for (const rec of parsed.tools.values()) if (rec.status === "running" || rec.status === "streaming") running = rec
+        if (glance.running) for (const rec of parseToolCardsNdjson(code).tools.values()) if (rec.status === "running" || rec.status === "streaming") running = rec
         features.noteStep(sessionId, scope, running)
       }
       const uiV = getScopeVersion(scope)
-      const memoKey = `${parsed.revision}:${isNarrow() ? 1 : 0}:${props?.streaming ? 1 : 0}:${uiV}:${prefsV}:${view.dark ? 1 : 0}:${themeV}`
+      const memoKey = `${glance.revision}:${isNarrow() ? 1 : 0}:${props?.streaming ? 1 : 0}:${uiV}:${prefsV}:${view.dark ? 1 : 0}:${themeV}`
 
-      return view.Memo(scope, memoKey, () => {
+      const build = (): UiNode => {
+        const parsed = glance.parsed ?? parseToolCardsNdjson(code)
         const showThoughts = Boolean(showThoughtsPref.Get())
         const groupMode = normalizeGroupMode(groupModePref.Get())
         const host = makeHost(view, scope, sessionId, sessionDirectory(sessionId))
@@ -811,6 +847,11 @@ export default plugin.defineWindow((ctx) => {
         const drawn = kids.filter(Boolean)
         // A null result asks the host to draw the source, including hidden thoughts.
         return drawn.length > 0 ? ui.col({ w: "full", py: 2, gap: 8 }, drawn) : ui.box({})
+      }
+      return view.Memo(scope, memoKey, () => {
+        if (!overBudget()) return timed(build)
+        waiting.add(scope)
+        return cardPlaceholder()
       })
     },
   })
@@ -835,7 +876,7 @@ export default plugin.defineWindow((ctx) => {
     const body = res.json as { data?: unknown } | undefined
     if (body === undefined) return hit?.snap ?? null
     const message = body && typeof body === "object" && "data" in body ? body.data : body
-    const snap = store.ingestMessages(message ? [message] : [], id)
+    const snap = store.ingestMessages(message ? [message] : [])
     messageSnaps.delete(id)
     messageSnaps.set(id, { key, snap })
     if (messageSnaps.size > 400) {
@@ -900,7 +941,8 @@ export default plugin.defineWindow((ctx) => {
 
       const version = props.completed ? "done" : fetchEpoch
       const res = Server.Resource(
-        `/api/session/${Server.EncodeUri(sessionId)}/message/${Server.EncodeUri(messageId)}`,
+        // On its own the footer shows only what the proxy put in no card: it leaves the rest out
+        `/api/session/${Server.EncodeUri(sessionId)}/message/${Server.EncodeUri(messageId)}${inlineMode === "auto" ? "?inline-ui=uncarded" : ""}`,
         version,
       )
       const scope = `inline:${JSON.stringify([sessionId, messageId])}`

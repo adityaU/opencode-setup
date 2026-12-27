@@ -9,6 +9,8 @@ export interface BlockState {
   readonly ui: Record<string, unknown>
   /** Image sources the last build drew, so the memo version can follow their load state. */
   images: string[]
+  /** Videos the last build drew, for the same reason. */
+  videos: string[]
 }
 
 export interface ImageRef {
@@ -24,6 +26,11 @@ export interface Host {
   copy(text: string): void
   open(href: string): void
   image(src: string): ImageRef
+  /** Where a video plays from: a web address as it is, a file through the session's proxy. "" until
+   *  that is known, null when it can't play here. */
+  video(url: string, st: BlockState): string | null
+  /** The audio player for a file on the session's machine, or null when there is none for it. */
+  audio(view: View, url: string, st: BlockState): UiNode | null
   diff(patch: string): DiffDocument | null
   /** A widget's live data through the local proxy: the cached answer, fetched or refreshed as needed. */
   live(req: LiveRequest, st: BlockState): LiveEntry

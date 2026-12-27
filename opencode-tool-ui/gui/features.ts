@@ -158,7 +158,7 @@ export function installFeatures(ctx: WindowContext, deps: FeatureDeps): Features
         loading = loading || res.status === "loading"
         continue
       }
-      const refs = store.ingestMessages([res.json.data ?? res.json], `${sessionId}:${msg}`).byMessage.get(msg) ?? []
+      const refs = store.ingestMessages([res.json.data ?? res.json]).byMessage.get(msg) ?? []
       for (const ref of refs) {
         const rec = ref.kind === "tool" ? store.tools.get(ref.id) : undefined
         if (!rec) continue
