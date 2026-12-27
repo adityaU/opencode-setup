@@ -5,13 +5,15 @@
 // So the messages the TUI draws from are wrapped: each run of tool and thought parts shows as one text
 // part holding a small ```tool-cards reference, which this plugin's block renderer looks up. The TUI
 // lists a message's rows with `content.forEach` and looks a row's part up with `content.find`, so only
-// those two answer differently; anything else reading a message gets it as stored.
+// those two answer differently; anything else reading a message gets it as stored. A user's message only
+// differs in its files; see attachments.ts.
 
 import type { Plugin } from "@opencode/plugin/tui"
 import { createMemo, createRoot, mapArray, untrack } from "solid-js"
 import { unwrap } from "solid-js/store"
 import type { ReasoningRecord, ToolRecord } from "../gui/classify.ts"
 import { ToolStore, type MessagePartRef } from "../gui/store.ts"
+import { createAttachmentPreviews, type AttachmentPreviews } from "./attachments.ts"
 
 type Rec = Record<string, unknown>
 const rec = (value: unknown): Rec => (value && typeof value === "object" ? (value as Rec) : {})
@@ -207,6 +209,7 @@ function wrapSession(
   original: () => readonly unknown[],
   showThoughts: () => boolean,
   asking: () => ReadonlySet<string>,
+  attachments: AttachmentPreviews,
 ): WrappedSession {
   const cards = new Map<string, unknown>()
   const shown = new WeakMap<object, { readonly key: string; readonly message: unknown }>()
@@ -243,7 +246,8 @@ function wrapSession(
       const raw = original()
       return plan().cells.map((cells, i) => {
         const message = raw[i]
-        if (!cells || !message || typeof message !== "object") return message
+        if (!message || typeof message !== "object") return message
+        if (!cells) return attachments.wrap(message)
         const key = JSON.stringify(cells)
         const before = shown.get(message)
         if (before?.key === key) return before.message
@@ -324,6 +328,7 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
   const original = { list: api.list, get: api.get, on: data.on }
   const stored = (sessionID: string): readonly unknown[] => original.list.call(api, sessionID)
   const sessions = new Map<string, WrappedSession>()
+  const attachments = createAttachmentPreviews((hash) => ctx.client.experimental.media.get({ hash }))
 
   // A tool waiting for approval stays the TUI's: its prompt reads the call from the message
   const asking = (sessionID: string): ReadonlySet<string> =>
@@ -338,7 +343,7 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
     return untrack(() => {
       const known = sessions.get(sessionID)
       if (known) return known
-      const session = wrapSession(sessionID, () => stored(sessionID), options.showThoughts, () => asking(sessionID))
+      const session = wrapSession(sessionID, () => stored(sessionID), options.showThoughts, () => asking(sessionID), attachments)
       sessions.set(sessionID, session)
       const oldest = sessions.size > MAX_SESSIONS ? [...sessions].find(([id]) => id !== sessionID) : undefined
       if (oldest) {

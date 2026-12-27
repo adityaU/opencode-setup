@@ -8,10 +8,12 @@ import { DEMO_PAYLOAD } from "../gui/demo.ts"
 import { hashText, looksLikeJson, parseSource, scanPartial, type UIBlock } from "../gui/parse.ts"
 import { callbackMessage } from "../gui/reply.ts"
 import { createTuiAnswers } from "./answers.ts"
+import { roundScreen } from "./corners.ts"
 import { copyToClipboard, openLinkOrFile } from "./files.ts"
-import { renderPayload, renderSingleBlock, renderStreaming } from "./render.ts"
+import { makePanel, mix, outdent } from "./panel.ts"
+import { renderPayload, renderSingleBlock, renderStreaming } from "./blocks.ts"
 import { resolvePalette } from "./theme.ts"
-import type { TuiRenderEnv } from "./widgets.ts"
+import type { TuiRenderEnv } from "./controls.ts"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"] as const
 const MAX_STATE_ENTRIES = 600
@@ -55,12 +57,7 @@ function createReplySender(ctx: Plugin.Context): (label: string, payload?: unkno
 
 function errorBox(ctx: Plugin.Context, message: string): Renderable {
   const palette = resolvePalette(ctx.theme, ctx.themeMode)
-  const box = new BoxRenderable(ctx.renderer, {
-    border: ["left"],
-    borderColor: palette.error,
-    backgroundColor: palette.errorBg,
-    paddingX: 1,
-  })
+  const box = makePanel(ctx.renderer, palette, { backgroundColor: mix(palette.raised, palette.error, 0.1) })
   box.add(new TextRenderable(ctx.renderer, { content: `✕ Inline UI: ${message}`, fg: palette.error, wrapMode: "word" }))
   return box
 }
@@ -116,7 +113,7 @@ export default Plugin.define({
         const shape = scanPartial(code)
         if (!shape) return nodeCtx.defaultRender()
         try {
-          return renderStreaming(env, shape)
+          return outdent(renderStreaming(env, shape))
         } catch (err) {
           return errorBox(ctx, err instanceof Error ? err.message : String(err))
         }
@@ -125,7 +122,7 @@ export default Plugin.define({
       if (parsed.kind !== "ok") return errorBox(ctx, "Incomplete or invalid widget JSON")
 
       try {
-        return renderPayload(env, parsed.payload)
+        return outdent(renderPayload(env, parsed.payload))
       } catch (err) {
         return errorBox(ctx, err instanceof Error ? err.message : String(err))
       }
@@ -192,7 +189,9 @@ export default Plugin.define({
     }))
 
     const unregisters = LANGUAGES.map((lang) => ctx.markdown.registerCodeBlockRenderer(lang, renderCodeBlock))
+    const square = roundScreen(ctx.renderer, () => resolvePalette(ctx.theme, ctx.themeMode))
     return () => {
+      square()
       for (const unregister of unregisters) unregister()
       answers.dispose()
       state.clear()

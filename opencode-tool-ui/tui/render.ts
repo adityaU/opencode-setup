@@ -81,6 +81,7 @@ import {
   isRexAvailable,
   TEXT_SOURCE_PREVIEW_EXTS,
 } from "../../opencode-inline-ui/tui/files.ts"
+import { clearChildren, highlight, makePanel, mix, round } from "../../opencode-inline-ui/tui/panel.ts"
 import {
   buildMcpAppPopoutUrl,
   extractMcpAppTarget,
@@ -115,13 +116,6 @@ const MAX_SEARCH_ROWS = 40
 
 // ── Shared Primitives ──────────────────────────────────────────────
 
-export function clearChildren(parent: BoxRenderable): void {
-  for (const child of [...parent.getChildren()]) {
-    parent.remove(child)
-    child.destroyRecursively()
-  }
-}
-
 export function isActivateKey(key: KeyEvent): boolean {
   return key.name === "return" || key.name === "enter" || key.name === "space"
 }
@@ -154,29 +148,48 @@ export function makeText(
   })
 }
 
-export function makeHairline(env: ToolTuiEnv): BoxRenderable {
-  return new BoxRenderable(env.ctx.renderer, {
-    width: "100%",
-    height: 1,
-    border: ["top"],
-    borderStyle: "single",
-    borderColor: env.palette.border,
+/** An action on a line of its own, with its label under the text above. */
+function makeMore(...args: Parameters<typeof makeAction>): BoxRenderable {
+  const action = makeAction(...args)
+  action.alignSelf = "flex-start"
+  action.marginLeft = -1
+  return action
+}
+
+/** The card's own column holds its round corners, and its rows' padding makes up the rest of `INSET`. */
+export function makeCard(env: ToolTuiEnv): BoxRenderable {
+  return makePanel(env.ctx.renderer, env.palette, { paddingX: 1 })
+}
+
+/** What a row opens, on a panel of its own with the content under the row's text. `color` tints it, as for an error. */
+export function makeDetail(env: ToolTuiEnv, color?: RGBA): BoxRenderable {
+  const { raised, text } = env.palette
+  return makePanel(env.ctx.renderer, env.palette, {
+    backgroundColor: color ? mix(raised, color, 0.1) : mix(raised, text, 0.05),
+    width: "auto",
+    marginLeft: 1,
+    paddingLeft: 2,
+    paddingRight: 1,
   })
 }
+
+/** Rows that belong to the row above, set in below it. */
+const makeSteps = (env: ToolTuiEnv): BoxRenderable => new BoxRenderable(env.ctx.renderer, { flexDirection: "column", paddingLeft: 2 })
 
 export function makeAction(env: ToolTuiEnv, label: string, onClick: () => void, active = false, fg?: RGBA): BoxRenderable {
   const { palette } = env
   const color = fg ?? (active ? palette.text : palette.muted)
+  const fill = active ? mix(palette.raisedHigh, palette.accent, 0.15) : undefined
   const btn = new BoxRenderable(env.ctx.renderer, {
     paddingX: 1,
-    backgroundColor: active ? palette.raisedHigh : undefined,
+    backgroundColor: fill,
     focusable: true,
     onMouseOver: () => {
-      btn.backgroundColor = palette.raisedHigh
+      btn.backgroundColor = mix(palette.raisedHigh, palette.text, 0.1)
       btn.requestRender()
     },
     onMouseOut: () => {
-      btn.backgroundColor = active ? palette.raisedHigh : undefined
+      btn.backgroundColor = fill
       btn.requestRender()
     },
     onMouseUp: (ev) => {
@@ -191,6 +204,7 @@ export function makeAction(env: ToolTuiEnv, label: string, onClick: () => void, 
       }
     },
   })
+  round(btn, palette)
   btn.add(makeText(env, [active ? bold(label, color) : chunk(label, { fg: color })], { wrapMode: "none" }))
   return btn
 }
@@ -201,10 +215,8 @@ export function makePaneBar(env: ToolTuiEnv, left: Renderable[], right: Renderab
     flexWrap: "wrap",
     gap: 1,
     alignItems: "center",
-    width: "100%",
-    border: ["bottom"],
-    borderStyle: "single",
-    borderColor: env.palette.border,
+    // An action has its own padding, and its label belongs under the text above
+    marginLeft: left[0] instanceof BoxRenderable ? -1 : 0,
   })
   for (const el of left) bar.add(el)
   if (right.length > 0) {
@@ -342,7 +354,7 @@ function renderKvPairs(env: ToolTuiEnv, pairs: readonly [string, unknown][]): Bo
   return box
 }
 
-// ── MCP App Inline Kitty Preview (Transparent Cell Background) ─────
+// ── MCP App Inline Kitty Preview ───────────────────────────────────
 
 function renderMcpAppInlinePreview(env: ToolTuiEnv, mcpApp: McpAppTarget, popoutUrl: string): Renderable {
   const { palette } = env
@@ -354,16 +366,8 @@ function renderMcpAppInlinePreview(env: ToolTuiEnv, mcpApp: McpAppTarget, popout
     else env.openTarget(popoutUrl)
   }
 
-  // Keep backgroundColor unset (transparent/default terminal cell bg) so Kitty graphics render cleanly in Rex.
-  const card = new BoxRenderable(env.ctx.renderer, {
-    border: true,
-    borderStyle: "rounded",
-    borderColor: palette.border,
-    paddingX: 1,
-    gap: 0,
-    flexDirection: "column",
-    width: "100%",
-  })
+  const card = makeDetail(env)
+  const fill = card.backgroundColor
 
   let destroyed = false
   let controller: AbortController | null = null
@@ -382,11 +386,11 @@ function renderMcpAppInlinePreview(env: ToolTuiEnv, mcpApp: McpAppTarget, popout
         focusable: true,
         border: false,
         onMouseOver: () => {
-          card.borderColor = palette.accent
+          card.backgroundColor = mix(palette.raised, palette.text, 0.1)
           card.requestRender()
         },
         onMouseOut: () => {
-          card.borderColor = palette.border
+          card.backgroundColor = fill
           card.requestRender()
         },
         onMouseUp: (ev) => {
@@ -421,11 +425,11 @@ function renderMcpAppInlinePreview(env: ToolTuiEnv, mcpApp: McpAppTarget, popout
       const fallback = new BoxRenderable(env.ctx.renderer, {
         focusable: true,
         onMouseOver: () => {
-          card.borderColor = palette.accent
+          card.backgroundColor = mix(palette.raised, palette.text, 0.1)
           card.requestRender()
         },
         onMouseOut: () => {
-          card.borderColor = palette.border
+          card.backgroundColor = fill
           card.requestRender()
         },
         onMouseUp: (ev) => {
@@ -673,7 +677,7 @@ function appendAnsiView(
   if (live) box.add(makeText(env, [bold("▌", palette.accent)], { wrapMode: "none" }))
   if (!live && lines.length > ANSI_PREVIEW_LINES) {
     box.add(
-      makeAction(env, showAll ? "Show less" : `Show all ${Math.min(lines.length, 300)} lines`, () => {
+      makeMore(env, showAll ? "Show less" : `Show all ${Math.min(lines.length, 300)} lines`, () => {
         setFlag(env, `${stateKey}:ansiAll`, !showAll)
         redraw()
       }),
@@ -689,16 +693,8 @@ function renderToolDetail(
   stateKey: string,
 ): Renderable {
   const { palette } = env
-  const rail = effStatus === "running" ? palette.accent : effStatus === "error" ? palette.error : palette.border
-  const box = new BoxRenderable(env.ctx.renderer, {
-    border: ["left"],
-    borderColor: rail,
-    paddingLeft: 1,
-    paddingRight: 1,
-    gap: 0,
-    flexDirection: "column",
-    width: "100%",
-  })
+  const tint = effStatus === "running" ? palette.accent : effStatus === "error" ? palette.error : undefined
+  const box = makeDetail(env, tint)
 
   const draw = (): void => {
     clearChildren(box)
@@ -860,7 +856,7 @@ function renderToolDetail(
       )
       if (isLong) {
         box.add(
-          makeAction(env, showAll ? "Show less" : `Show all ${diff.lines.length} lines`, () => {
+          makeMore(env, showAll ? "Show less" : `Show all ${diff.lines.length} lines`, () => {
             setFlag(env, `${stateKey}:diffAll`, !showAll)
             redraw()
           }),
@@ -982,7 +978,7 @@ function renderToolDetail(
       if (!text) {
         if (file && isPreviewableFile(file)) {
           box.add(
-            makeAction(
+            makeMore(
               env,
               `${ICON_GLOBE} Open ${info.badge} preview in ${isRexAvailable() ? "Rex" : "default app"}`,
               () => env.openTarget(file),
@@ -1009,17 +1005,15 @@ function renderToolDetail(
           box.add(
             new TextTableRenderable(env.ctx.renderer, {
               content,
-              border: true,
-              borderStyle: "rounded",
-              borderColor: palette.border,
-              cellPaddingX: 1,
+              border: false,
+              columnGap: 2,
               wrapMode: "word",
             }),
           )
         }
         if (parsed.rows.length > 25) {
           box.add(
-            makeAction(env, showAll ? "Show less" : `Show all ${parsed.rows.length} rows`, () => {
+            makeMore(env, showAll ? "Show less" : `Show all ${parsed.rows.length} rows`, () => {
               setFlag(env, `${stateKey}:all`, !showAll)
               redraw()
             }),
@@ -1046,7 +1040,7 @@ function renderToolDetail(
       )
       if (lines.length > MAX_READ_LINES) {
         box.add(
-          makeAction(env, showAll ? "Show less" : `Show all ${Math.min(lines.length, 300)} lines`, () => {
+          makeMore(env, showAll ? "Show less" : `Show all ${Math.min(lines.length, 300)} lines`, () => {
             setFlag(env, `${stateKey}:all`, !showAll)
             redraw()
           }),
@@ -1102,7 +1096,7 @@ function renderToolDetail(
       if (parsed.note) box.add(makeText(env, [dim(parsed.note, palette.faint)]))
       if (parsed.entries.length > MAX_SEARCH_ROWS) {
         box.add(
-          makeAction(env, showAll ? "Show less" : `Show all ${parsed.entries.length} results`, () => {
+          makeMore(env, showAll ? "Show less" : `Show all ${parsed.entries.length} results`, () => {
             setFlag(env, `${stateKey}:all`, !showAll)
             redraw()
           }),
@@ -1550,14 +1544,6 @@ function renderToolRow(
       paddingX: 1,
       width: "100%",
       focusable: true,
-      onMouseOver: () => {
-        headerRow.backgroundColor = palette.raised
-        headerRow.requestRender()
-      },
-      onMouseOut: () => {
-        headerRow.backgroundColor = undefined
-        headerRow.requestRender()
-      },
       onMouseUp: (ev) => {
         ev.stopPropagation()
         toggle()
@@ -1570,6 +1556,8 @@ function renderToolRow(
         }
       },
     })
+
+    highlight(headerRow, palette.raisedHigh)
 
     // Left: icon + verb
     headerRow.add(
@@ -1636,25 +1624,14 @@ function renderToolRow(
 
     container.add(headerRow)
     if (mcpApp && mcpAppUrl) {
-      const wrap = new BoxRenderable(env.ctx.renderer, { paddingX: 1, width: "100%" })
-      wrap.add(renderMcpAppInlinePreview(env, mcpApp, mcpAppUrl))
-      container.add(wrap)
+      container.add(renderMcpAppInlinePreview(env, mcpApp, mcpAppUrl))
     }
     if (open) {
       container.add(renderToolDetail(env, rec, s.category, effStatus, stateKey))
     }
     if (nestedCalls.length > 0) {
-      const nestedBox = new BoxRenderable(env.ctx.renderer, {
-        border: ["left"],
-        borderColor: palette.border,
-        marginLeft: 1,
-        flexDirection: "column",
-        width: "100%",
-      })
-      nestedCalls.forEach((child, ci) => {
-        if (ci > 0) nestedBox.add(makeHairline(env))
-        nestedBox.add(renderToolRow(env, child, `${scopeKey}:sub`, true, true))
-      })
+      const nestedBox = makeSteps(env)
+      for (const child of nestedCalls) nestedBox.add(renderToolRow(env, child, `${scopeKey}:sub`, true, true))
       container.add(nestedBox)
     }
   }
@@ -1687,18 +1664,6 @@ function renderThoughtRow(env: ToolTuiEnv, items: readonly ReasoningRecord[], sc
       paddingX: 1,
       width: "100%",
       focusable: text.length > 0,
-      onMouseOver: text.length
-        ? () => {
-            header.backgroundColor = palette.raised
-            header.requestRender()
-          }
-        : undefined,
-      onMouseOut: text.length
-        ? () => {
-            header.backgroundColor = undefined
-            header.requestRender()
-          }
-        : undefined,
       onMouseUp: text.length
         ? (ev) => {
             ev.stopPropagation()
@@ -1715,6 +1680,7 @@ function renderThoughtRow(env: ToolTuiEnv, items: readonly ReasoningRecord[], sc
           }
         : undefined,
     })
+    if (text.length > 0) highlight(header, palette.raisedHigh)
 
     header.add(
       makeText(
@@ -1752,14 +1718,7 @@ function renderThoughtRow(env: ToolTuiEnv, items: readonly ReasoningRecord[], sc
 
     container.add(header)
     if (open) {
-      const body = new BoxRenderable(env.ctx.renderer, {
-        border: ["left"],
-        borderColor: isLive ? palette.accent : palette.border,
-        paddingLeft: 1,
-        paddingRight: 1,
-        flexDirection: "column",
-        width: "100%",
-      })
+      const body = makeDetail(env, isLive ? palette.accent : undefined)
       body.add(
         makePaneBar(
           env,
@@ -1792,19 +1751,8 @@ function runningLabelOf(members: readonly GroupMember[]): string | null {
 
 export function renderGroupedToolCards(env: ToolTuiEnv, entries: readonly GroupedEntry[]): Renderable {
   const { palette } = env
-  const outer = new BoxRenderable(env.ctx.renderer, {
-    border: true,
-    borderStyle: "rounded",
-    borderColor: palette.border,
-    paddingX: 0,
-    gap: 0,
-    flexDirection: "column",
-    width: "100%",
-  })
-
+  const outer = makeCard(env)
   entries.forEach((entry, idx) => {
-    if (idx > 0) outer.add(makeHairline(env))
-
     if (entry.kind === "reasoning") {
       outer.add(renderThoughtRow(env, entry.items, env.scope))
       return
@@ -1857,14 +1805,6 @@ export function renderGroupedToolCards(env: ToolTuiEnv, entries: readonly Groupe
         paddingX: 1,
         width: "100%",
         focusable: true,
-        onMouseOver: () => {
-          header.backgroundColor = palette.raised
-          header.requestRender()
-        },
-        onMouseOut: () => {
-          header.backgroundColor = undefined
-          header.requestRender()
-        },
         onMouseUp: (ev) => {
           ev.stopPropagation()
           toggle()
@@ -1877,6 +1817,8 @@ export function renderGroupedToolCards(env: ToolTuiEnv, entries: readonly Groupe
           }
         },
       })
+
+      highlight(header, palette.raisedHigh)
 
       // Left: spinner or primary category icon + natural-language summary ("Edited foo.ts · ran npm test")
       const headerTitle = liveStep && summary.title === "Thinking" ? liveStep : summary.title
@@ -1915,14 +1857,11 @@ export function renderGroupedToolCards(env: ToolTuiEnv, entries: readonly Groupe
       grpBox.add(header)
 
       if (open) {
+        const steps = makeSteps(env)
         for (const m of entry.members) {
-          grpBox.add(makeHairline(env))
-          if (m.kind === "reasoning") {
-            grpBox.add(renderThoughtRow(env, m.items, env.scope))
-          } else {
-            grpBox.add(renderToolRow(env, m.item, env.scope, true))
-          }
+          steps.add(m.kind === "reasoning" ? renderThoughtRow(env, m.items, env.scope) : renderToolRow(env, m.item, env.scope, true))
         }
+        grpBox.add(steps)
       }
     }
     drawGroup()

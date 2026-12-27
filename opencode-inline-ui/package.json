@@ -21,7 +21,7 @@
     "build:web": "vite build --config vite.web.config.ts && vite build --config vite.pdf.config.ts && vite build --config vite.file.config.ts",
     "typecheck": "tsc --noEmit && tsc -p gui --noEmit && tsc -p tui --noEmit",
     "test": "node --test test/*.test.ts",
-    "test:tui": "BUN_BE_BUN=1 opencode test ./test/links.bun.ts"
+    "test:tui": "BUN_BE_BUN=1 opencode test ./test/links.bun.ts ./test/corners.bun.ts"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.4.0",

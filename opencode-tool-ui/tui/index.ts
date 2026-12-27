@@ -15,6 +15,7 @@ import {
   popOutMcpApp,
   type McpAppTarget,
 } from "./mcp-apps.ts"
+import { makePanel, outdent } from "../../opencode-inline-ui/tui/panel.ts"
 import { renderCompaction } from "./compaction.ts"
 import { installNativeCards, parseNativeRef, readRecords } from "./native.ts"
 import { renderGroupedToolCards, resolvePalette, type ToolTuiEnv } from "./render.ts"
@@ -172,17 +173,12 @@ export default Plugin.define({
       const compaction = ref && native.compaction(ref)
       if (ref && compaction) {
         trimExpanded(expanded, MAX_EXPANDED)
-        return renderCompaction(envFor(ref.run), compaction)
+        return outdent(renderCompaction(envFor(ref.run), compaction))
       }
       const found = ref && native.records(ref)
       const parsed = ref ? { refs: [], tools: new Map(), reasonings: new Map(), ...found, blockKey: ref.run } : parseToolCardsNdjson(block.text ?? "")
       if (parsed.refs.length === 0) {
-        const box = new BoxRenderable(ctx.renderer, {
-          border: true,
-          borderStyle: "rounded",
-          borderColor: palette.border,
-          paddingX: 1,
-        })
+        const box = outdent(makePanel(ctx.renderer, palette))
         box.add(
           new TextRenderable(ctx.renderer, {
             content: block.closed ? "Tool activity unavailable." : "◌ Loading tool activity…",
@@ -197,7 +193,7 @@ export default Plugin.define({
       const grouped = groupToolAndReasoningParts(parsed.refs, parsed.tools, parsed.reasonings, prefs.showThoughts !== false, groupMode)
       if (grouped.length === 0) return new BoxRenderable(ctx.renderer, {})
 
-      return renderGroupedToolCards(envFor(parsed.blockKey), grouped)
+      return outdent(renderGroupedToolCards(envFor(parsed.blockKey), grouped))
     }
 
     // /tools, /apps, /popout, and /apps-auto commands

@@ -13,6 +13,7 @@ import {
   type TextTableCellContent,
 } from "@opentui/core"
 import { isRexAvailable } from "./files.ts"
+import { clearChildren, highlight, makeInset, makePanel, mix, nested, pill } from "./panel.ts"
 import {
   arr,
   childBlocks,
@@ -27,7 +28,7 @@ import {
   type UIBlock,
   type UIPayload,
 } from "../gui/parse.ts"
-import { parseLiveRequest, renderLiveBlock } from "./live.ts"
+import { parseLiveRequest, renderLiveBlock } from "./live-data.ts"
 import {
   ansiSpansToChunks,
   barString,
@@ -53,7 +54,6 @@ import {
   buttonBlock,
   chartBlock,
   checklistBlock,
-  clearChildren,
   commandBlock,
   comparisonBlock,
   countdownBlock,
@@ -78,7 +78,7 @@ import {
   tagGroupBlock,
   toggleBlock,
   type TuiRenderEnv,
-} from "./widgets.ts"
+} from "./controls.ts"
 import { makeLinkedMarkdown, makeLinkedTable } from "./links.ts"
 
 const MAX_DEPTH = 10
@@ -95,11 +95,7 @@ function alertBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const title = sf(d, "title")
   const message = sfOr(d, "message", "content", "body", "text")
   const box = makeCardBox(env, {
-    border: ["left", "top", "right", "bottom"],
-    borderStyle: "rounded",
-    borderColor: lc.fg,
-    backgroundColor: lc.bg,
-    paddingX: 1,
+    tint: lc.fg,
   })
   if (title) {
     box.add(makeText(env, [bold(`${lc.icon} ${title}`, lc.fg)]))
@@ -119,19 +115,14 @@ function calloutBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): R
   const lc = levelColors(palette, normalizeLevel(variant))
   const title = sf(d, "title") || variant.toUpperCase()
   const body = sfOr(d, "body", "content", "text")
-  const nested = childBlocks(d)
+  const inner = childBlocks(d)
 
   const box = makeCardBox(env, {
-    border: ["left"],
-    borderStyle: "heavy",
-    borderColor: lc.fg,
-    backgroundColor: lc.bg,
-    paddingX: 1,
-    gap: 0,
+    tint: lc.fg,
   })
   box.add(makeText(env, [bold(`${lc.icon} ${title}`, lc.fg)]))
   if (body) box.add(makeRichText(env, body, palette.text))
-  appendNested(env, box, nested, path, depth)
+  appendNested(env, box, inner, path, depth)
   return box
 }
 
@@ -141,10 +132,7 @@ function statusBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const label = sfOr(d, "label", "title") || "Status"
   const detail = sfOr(d, "detail", "message", "description")
   const box = makeCardBox(env, {
-    border: ["left"],
-    borderColor: lc.fg,
-    backgroundColor: palette.raised,
-    paddingX: 1,
+    tint: lc.fg,
   })
   if (detail) {
     const rich = inlineRichChunks(palette, detail, palette.muted)
@@ -164,36 +152,36 @@ function cardBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): Rend
   const subtitle = sf(d, "subtitle")
   const header = icon && title ? `${icon} ${title}` : title || icon || undefined
   const body = sfOr(d, "body", "content", "text")
-  const nested = childBlocks(d)
+  const inner = childBlocks(d)
 
   const box = makeCardBox(env, { title: header, titleColor: palette.text, gap: 1 })
   if (subtitle) box.add(makeRichText(env, subtitle, palette.muted))
   if (body) box.add(makeRichText(env, body, palette.text))
-  appendNested(env, box, nested, path, depth)
+  appendNested(env, box, inner, path, depth)
   return box
 }
 
 function markdownBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const content = sfOr(d, "content", "text", "body")
-  return makeLinkedMarkdown(env.ctx.renderer, env.openTarget, {
+  const box = makeInset(env.ctx.renderer, env.palette)
+  // Plain text of the chat, not a panel
+  box.backgroundColor = undefined
+  box.add(makeLinkedMarkdown(env.ctx.renderer, env.openTarget, {
     content,
     syntaxStyle: env.syntaxStyle,
     treeSitterClient: env.treeSitterClient,
     conceal: true,
     fg: env.palette.text,
-  }, { color: env.palette.cyan, cwd: env.cwd })
+  }, { color: env.palette.cyan, cwd: env.cwd }))
+  return box
 }
 
 function blockquoteBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const { palette } = env
   const content = sfOr(d, "content", "text")
   const attribution = sfOr(d, "attribution", "author", "cite")
-  const box = makeCardBox(env, {
-    border: ["left"],
-    borderColor: palette.accent,
-    paddingX: 1,
-  })
-  box.add(makeText(env, [italic(content, palette.text)]))
+  const box = makePanel(env.ctx.renderer, palette)
+  box.add(makeText(env, [bold("“ ", palette.accent), italic(content, palette.text)]))
   if (attribution) box.add(makeText(env, [dim(`— ${attribution}`, palette.muted)]))
   return box
 }
@@ -231,7 +219,7 @@ function kvBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
   const searchOpenKey = `${env.key}:${path}:kvSearchOpen`
   if (!env.state.has(searchOpenKey)) env.state.set(searchOpenKey, items.length > 8)
 
-  const outer = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", gap: 0, width: "100%" })
+  const outer = makeCardBox(env)
   const headerBox = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", alignItems: "center", gap: 1, width: "100%" })
   const searchSlot = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
   const resultsBox = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
@@ -320,12 +308,10 @@ function kvBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
     resultsBox.add(
       makeLinkedTable(env.ctx.renderer, env.openTarget, {
         content: rows,
-        border: true,
-        borderStyle: "rounded",
-        borderColor: palette.border,
-        cellPaddingX: 1,
+        border: false,
+        columnGap: 2,
         wrapMode: "word",
-        columnWidthMode: "full",
+        columnWidthMode: "content",
       }),
     )
   }
@@ -371,7 +357,7 @@ function tableBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
   const searchOpenKey = `${env.key}:${path}:tableSearchOpen`
   if (!env.state.has(searchOpenKey)) env.state.set(searchOpenKey, rows.length > 6)
 
-  const outer = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", gap: 0, width: "100%" })
+  const outer = makeCardBox(env)
   const headerBox = new BoxRenderable(env.ctx.renderer, {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -521,10 +507,8 @@ function tableBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
       {
         content,
         columnAlignments: numeric.map((isNum) => (isNum ? "right" : "left")),
-        border: true,
-        borderStyle: "rounded",
-        borderColor: palette.border,
-        cellPaddingX: 1,
+        border: false,
+        columnGap: 2,
         wrapMode: "word",
         columnWidthMode: "full",
       },
@@ -570,13 +554,8 @@ function metricTile(env: TuiRenderEnv, d: Rec): Renderable {
   const trend = sf(d, "trend")
   const desc = sf(d, "description")
 
-  const tile = new BoxRenderable(env.ctx.renderer, {
-    border: true,
-    borderStyle: "rounded",
-    borderColor: palette.border,
-    backgroundColor: palette.raised,
-    paddingX: 1,
-    flexDirection: "column",
+  const tile = makePanel(env.ctx.renderer, palette, {
+    width: "auto",
     flexGrow: 1,
     minWidth: 16,
   })
@@ -616,7 +595,7 @@ function progressBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const pct = clamp(num(d.percent !== undefined ? d.percent : d.percentage !== undefined ? d.percentage : d.value) ?? 0, 0, 100)
   const desc = sf(d, "description")
   const lc = levelColors(palette, normalizeLevel(sf(d, "level") || "info"))
-  const box = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
+  const box = makeInset(env.ctx.renderer, palette)
   if (label) box.add(makeText(env, [bold(label, palette.text), dim(` (${Math.round(pct)}%)`, palette.muted)]))
   box.add(makeText(env, [chunk(barString(pct / 100, 32), { fg: lc.fg }), bold(` ${Math.round(pct)}%`, lc.fg)], { wrapMode: "none" }))
   if (desc) box.add(makeRichText(env, desc, palette.muted))
@@ -632,7 +611,8 @@ function badgeBlock(env: TuiRenderEnv, d: Rec): Renderable {
     if (!label) return
     const lc = levelColors(palette, normalizeLevel(sf(b, "variant") || "neutral"))
     if (i > 0) chunks.push(chunk(" ", {}))
-    chunks.push(chunk(` ${label} `, { fg: lc.fg, bg: lc.bg, attributes: TextAttributes.BOLD }))
+    const fill = mix(palette.raisedHigh, lc.fg, 0.15)
+    chunks.push(...pill(` ${label} `, lc.fg, fill))
   })
   return makeText(env, chunks)
 }
@@ -669,7 +649,7 @@ function listBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const { palette } = env
   const ordered = Boolean(d.ordered)
   const title = sf(d, "title")
-  const box = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
+  const box = makeInset(env.ctx.renderer, palette)
   if (title) box.add(makeText(env, [bold(title, palette.text)]))
   const addItems = (items: unknown[], indent: number): void => {
     items.forEach((raw, i) => {
@@ -730,7 +710,6 @@ function codeBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
 
   const box = makeCardBox(env, {
     title: title ? (lang ? `${title} (${lang})` : title) : lang || "Code",
-    backgroundColor: palette.raised,
   })
   const draw = (): void => {
     clearChildren(box)
@@ -748,7 +727,7 @@ function codeBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
         fg: palette.text,
       }),
     )
-    const actions = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1 })
+    const actions = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1, marginLeft: -1 })
     if (long) {
       actions.add(
         makeActionChip(env, expanded ? "Show fewer lines" : `Show all ${allLines.length} lines`, () => {
@@ -792,7 +771,7 @@ function diffBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
   const draw = (): void => {
     clearChildren(box)
     const view = env.state.get(viewKey) === "split" ? "split" : "unified"
-    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1 })
+    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1, marginLeft: -1 })
     bar.add(
       makeActionChip(
         env,
@@ -860,7 +839,7 @@ function terminalBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
   const wrapKey = `${env.key}:${path}:termWrap`
   if (!env.state.has(wrapKey)) env.state.set(wrapKey, true)
 
-  const box = makeCardBox(env, { title: `${title}${lines.length > 1 ? ` (${lines.length} lines)` : ""}`, backgroundColor: palette.raised })
+  const box = makeCardBox(env, { title: `${title}${lines.length > 1 ? ` (${lines.length} lines)` : ""}` })
   const draw = (): void => {
     clearChildren(box)
     const expanded = env.state.get(allKey) === true
@@ -878,7 +857,7 @@ function terminalBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
         box.add(makeText(env, ansiSpansToChunks(palette, segs), { wrapMode: wrap ? "char" : "none" }))
       }
     }
-    const actions = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1 })
+    const actions = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1, marginLeft: -1 })
     if (tall) {
       actions.add(
         makeActionChip(env, expanded ? "Collapse" : `Show all ${lines.length} lines`, () => {
@@ -968,7 +947,7 @@ function fileTreeBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
 
     if (allDirs.length > 1) {
       const allOpen = !allDirs.some((id) => closed.has(id))
-      const top = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1 })
+      const top = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1, marginLeft: -1 })
       top.add(
         makeActionChip(env, allOpen ? "Collapse all" : "Expand all", () => {
           closed.clear()
@@ -1038,7 +1017,7 @@ function mermaidBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
   const code = sfOr(d, "content", "text", "code").trim()
   const srcKey = `${env.key}:${path}:mermaidSrc`
 
-  const box = makeCardBox(env, { title, backgroundColor: palette.raised })
+  const box = makeCardBox(env, { title })
   const draw = (): void => {
     clearChildren(box)
     const showSource = env.state.get(srcKey) === true
@@ -1074,7 +1053,7 @@ function mermaidBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
         )
       }
     }
-    const actions = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1 })
+    const actions = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1, marginLeft: -1 })
     actions.add(
       makeActionChip(
         env,
@@ -1140,7 +1119,7 @@ function jsonBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
     env.state.set(openKey, new Set(containers.filter((c) => c.depth < openDepth).map((c) => c.path)))
   }
 
-  const box = makeCardBox(env, { title, backgroundColor: palette.raised, gap: 0 })
+  const box = makeCardBox(env, { title })
   const bodyBox = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
 
   const { box: searchBox } = makeCompactSearchBar(env, {
@@ -1168,7 +1147,7 @@ function jsonBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
     const open = env.state.get(openKey) as Set<string>
     const q = String(env.state.get(qKey) ?? "").trim().toLowerCase()
 
-    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1, flexWrap: "wrap" })
+    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1, flexWrap: "wrap", marginLeft: -1 })
     if (!rawView && containers.length > 0) {
       bar.add(
         makeActionChip(env, "Expand all", () => {
@@ -1303,7 +1282,7 @@ function logBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
   if (!env.state.has(hiddenKey)) env.state.set(hiddenKey, new Set<string>())
   if (!env.state.has(wrapKey)) env.state.set(wrapKey, true)
 
-  const box = makeCardBox(env, { title: `${title} (${lines.length})`, backgroundColor: palette.raised, gap: 0 })
+  const box = makeCardBox(env, { title: `${title} (${lines.length})` })
   const bodyBox = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
 
   const { box: searchBox } = makeCompactSearchBar(env, {
@@ -1326,7 +1305,7 @@ function logBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
     const wrap = env.state.get(wrapKey) !== false
     const q = String(env.state.get(qKey) ?? "").trim().toLowerCase()
 
-    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1 })
+    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1, marginLeft: -1 })
     const presentLevels = [...LOG_LEVELS, "other"].filter((k) => counts[k])
     if (presentLevels.length > 1) {
       for (const lv of presentLevels) {
@@ -1386,7 +1365,7 @@ function logBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
     }
 
     if (filtered.length > LOG_PREVIEW_LINES) {
-      const more = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1 })
+      const more = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", gap: 1, marginLeft: -1 })
       more.add(
         makeActionChip(env, showAll ? "Show recent" : `Show all ${filtered.length} lines`, () => {
           env.state.set(allKey, !showAll)
@@ -1407,8 +1386,10 @@ function logBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable {
 
 function appendNested(env: TuiRenderEnv, parent: BoxRenderable, blocks: readonly UIBlock[], path: string, depth: number): void {
   if (depth >= MAX_DEPTH) return
-  blocks.forEach((b, i) => {
-    parent.add(env.renderBlock(b, `${path}.${i}`, depth + 1))
+  nested(parent, () => {
+    blocks.forEach((b, i) => {
+      parent.add(env.renderBlock(b, `${path}.${i}`, depth + 1))
+    })
   })
 }
 
@@ -1424,6 +1405,7 @@ function gridBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): Rend
   blocks.forEach((b, i) => {
     const cell = new BoxRenderable(env.ctx.renderer, {
       flexGrow: 1,
+      flexBasis: `${Math.floor(100 / cols) - 2}%`,
       minWidth: cols >= 3 ? 20 : 28,
       flexDirection: "column",
     })
@@ -1434,7 +1416,7 @@ function gridBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): Rend
 }
 
 function flexBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): Renderable {
-  const direction = /^row/i.test(sf(d, "direction")) ? "row" : "column"
+  const direction = /^col/i.test(sf(d, "direction")) ? "column" : "row"
   const wrap = d.wrap === false ? "no-wrap" : "wrap"
   const box = new BoxRenderable(env.ctx.renderer, {
     flexDirection: direction,
@@ -1471,25 +1453,18 @@ function tabsBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): Rend
       const lbl = sfOr(t, "label", "title") || `Tab ${i + 1}`
       const badge = sf(t, "badge")
       const fullLabel = badge ? `${lbl} (${badge})` : lbl
-      const tabBtn = new BoxRenderable(env.ctx.renderer, {
-        border: ["bottom"],
-        borderColor: isCur ? palette.accent : palette.border,
-        focusedBorderColor: palette.accent,
-        backgroundColor: isCur ? palette.raisedHigh : undefined,
-        paddingX: 1,
+      const fill = isCur ? mix(palette.raisedHigh, palette.accent, 0.25) : palette.raisedHigh
+      const lit = mix(fill, palette.text, 0.15)
+      const shade = (on: boolean) => (): void => {
+        tabBtn.backgroundColor = on ? lit : fill
+        tabBtn.requestRender()
+      }
+      const tabBtn: BoxRenderable = makePanel(env.ctx.renderer, palette, {
+        backgroundColor: fill,
+        width: "auto",
         focusable: true,
-        onMouseOver: () => {
-          if (!isCur) {
-            tabBtn.backgroundColor = palette.raised
-            tabBtn.requestRender()
-          }
-        },
-        onMouseOut: () => {
-          if (!isCur) {
-            tabBtn.backgroundColor = undefined
-            tabBtn.requestRender()
-          }
-        },
+        onMouseOver: shade(true),
+        onMouseOut: shade(false),
         onMouseUp: (ev) => {
           ev.stopPropagation()
           selectTab(i)
@@ -1511,6 +1486,8 @@ function tabsBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number): Rend
         },
       })
       tabBtn.add(makeText(env, [isCur ? bold(fullLabel, palette.accent) : dim(fullLabel, palette.muted)], { wrapMode: "none" }))
+      tabBtn.on("focused", shade(true))
+      tabBtn.on("blurred", shade(false))
       bar.add(tabBtn)
     })
     outer.add(bar)
@@ -1542,14 +1519,8 @@ function accordionBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number):
     }
     const header = new BoxRenderable(env.ctx.renderer, {
       focusable: true,
-      onMouseOver: () => {
-        header.backgroundColor = palette.raised
-        header.requestRender()
-      },
-      onMouseOut: () => {
-        header.backgroundColor = undefined
-        header.requestRender()
-      },
+      marginX: -1,
+      paddingX: 1,
       onMouseUp: (ev) => {
         ev.stopPropagation()
         toggle()
@@ -1562,6 +1533,7 @@ function accordionBlock(env: TuiRenderEnv, d: Rec, path: string, depth: number):
         }
       },
     })
+    highlight(header, mix(palette.raised, palette.text, 0.1))
     header.add(
       makeText(env, [
         bold(`${open ? "▾" : "▸"} ${title}`, palette.accent),
@@ -1603,7 +1575,7 @@ function mcpAppBlock(env: TuiRenderEnv, d: Rec): Renderable {
     return makeText(env, [dim("MCP App widget requires session, message, and call IDs (or url).", palette.muted)])
   }
 
-  const card = makeCardBox(env, { title: `\uF484 ${title}`, borderColor: palette.border, gap: 0 })
+  const card = makeCardBox(env, { title: `\uF484 ${title}` })
   let destroyed = false
   let controller: AbortController | null = null
   let bytes: Uint8Array | null = null
@@ -1623,11 +1595,11 @@ function mcpAppBlock(env: TuiRenderEnv, d: Rec): Renderable {
       const imgWrap = new BoxRenderable(env.ctx.renderer, {
         focusable: true,
         onMouseOver: () => {
-          card.borderColor = palette.accent
+          card.backgroundColor = mix(palette.raised, palette.text, 0.1)
           card.requestRender()
         },
         onMouseOut: () => {
-          card.borderColor = palette.border
+          card.backgroundColor = palette.raised
           card.requestRender()
         },
         onMouseUp: (ev) => {
@@ -1662,7 +1634,7 @@ function mcpAppBlock(env: TuiRenderEnv, d: Rec): Renderable {
       card.add(makeText(env, [dim(`Preview unavailable (${errMsg.slice(0, 90)}) · Click below to open in ${destLabel}`, palette.muted)]))
     }
 
-    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1, alignItems: "center" })
+    const bar = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", flexWrap: "wrap", gap: 1, alignItems: "center", marginLeft: -1 })
     bar.add(makeText(env, [chunk(server, { fg: palette.accent }), dim(bytes ? ` · Click preview to open in ${destLabel}` : "", palette.faint)], { wrapMode: "none", onClick: openLive }))
     bar.add(new BoxRenderable(env.ctx.renderer, { flexGrow: 1 }))
     bar.add(makeActionChip(env, isRexAvailable() ? "↗ Pop out in Rex" : "↗ Open in Browser", openLive, { active: true }))
@@ -1791,7 +1763,7 @@ function dispatchBlock(env: TuiRenderEnv, block: UIBlock, path: string, depth: n
       return formOrWizardBlock(env, d, "datetime", path)
     case "wizard": return formOrWizardBlock(env, d, "wizard", path)
     default: {
-      const box = makeCardBox(env, { title: `Widget: ${block.type}`, borderColor: env.palette.border })
+      const box = makeCardBox(env, { title: `Widget: ${block.type}` })
       box.add(makeText(env, [dim(str(d.message ?? d.body ?? JSON.stringify(d)), env.palette.muted)]))
       return box
     }
@@ -1813,8 +1785,10 @@ export function renderPayload(env: TuiRenderEnv, payload: UIPayload): Renderable
   const container = payload.title
     ? makeCardBox(env, { title: payload.title, gap: 1 })
     : new BoxRenderable(env.ctx.renderer, { flexDirection: "column", gap: 1, width: "100%" })
-  payload.blocks.forEach((b, i) => {
-    container.add(env.renderBlock(b, String(i), 0))
+  nested(container, () => {
+    payload.blocks.forEach((b, i) => {
+      container.add(env.renderBlock(b, String(i), 0))
+    })
   })
   return container
 }
@@ -1829,13 +1803,15 @@ export function renderStreaming(env: TuiRenderEnv, shape: StreamShape): Renderab
     container.add(makeText(env, [dim("◌ Building widget…", palette.muted)]))
     return container
   }
-  shape.items.forEach((item, i) => {
-    if (item.block) {
-      container.add(env.renderBlock(item.block, `s${i}`, 0))
-    } else {
-      const label = item.type ? `Building ${item.type.replace(/[-_]/g, " ")}…` : "Building widget…"
-      container.add(makeText(env, [dim(`◌ ${label}`, palette.muted)]))
-    }
+  nested(container, () => {
+    shape.items.forEach((item, i) => {
+      if (item.block) {
+        container.add(env.renderBlock(item.block, `s${i}`, 0))
+      } else {
+        const label = item.type ? `Building ${item.type.replace(/[-_]/g, " ")}…` : "Building widget…"
+        container.add(makeText(env, [dim(`◌ ${label}`, palette.muted)]))
+      }
+    })
   })
   return container
 }

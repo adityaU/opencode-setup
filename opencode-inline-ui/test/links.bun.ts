@@ -3,7 +3,7 @@
 import { SyntaxStyle } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { expect, test } from "bun:test"
-import { renderSingleBlock } from "../tui/render.ts"
+import { renderSingleBlock } from "../tui/blocks.ts"
 import { resolvePalette } from "../tui/theme.ts"
 
 async function show(type: string, data: unknown, width = 70) {

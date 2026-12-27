@@ -4,6 +4,8 @@ local M = {}
 local tmux = { h = "NvimTmuxNavigateLeft", j = "NvimTmuxNavigateDown", k = "NvimTmuxNavigateUp", l = "NvimTmuxNavigateRight" }
 local opposite = { h = "l", j = "k", k = "j", l = "h" }
 
+local rex_direction = { h = "left", j = "down", k = "up", l = "right" }
+
 local function rex_bin()
   if vim.fn.executable("rex") == 1 then
     return "rex"
@@ -16,24 +18,11 @@ local function rex_bin()
 end
 
 local function rex_navigate(dir)
-  local block = vim.env.REX_BLOCK
   local bin = rex_bin()
-  if not block or not bin then
+  if not vim.env.REX_BLOCK or not bin then
     return false
   end
-  local cmd
-  if dir == "h" then
-    cmd = { bin, "api", "call", "-s", block, "session.focus_previous_window", '{"wrap":true}' }
-  elseif dir == "l" then
-    cmd = { bin, "api", "call", "-s", block, "session.focus_next_window", '{"wrap":true}' }
-  elseif dir == "j" then
-    cmd = { bin, "focus", "-s", block, "down" }
-  elseif dir == "k" then
-    cmd = { bin, "focus", "-s", block, "up" }
-  else
-    return false
-  end
-  vim.system(cmd)
+  vim.system({ bin, "focus", rex_direction[dir] })
   return true
 end
 

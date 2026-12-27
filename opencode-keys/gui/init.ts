@@ -69,7 +69,7 @@ const HELP: [keys: string, what: string][] = [
   ["h j k l", "Move the cursor. Also w b e, 0 $, { }"],
   ["d  u", "Half a page down, up"],
   ["gg  G", "Top, bottom"],
-  ["y", "Copy the marked paragraph, code block or tool header"],
+  ["y", "Copy the paragraph, code block or tool header the cursor is in"],
   ["v  V", "Select text or whole lines, then y copies. o goes to the other end"],
   ["s", "Put the cursor anywhere by its letters"],
   ["f", "Click anything by its letters. In a web page this needs our browser extension"],
@@ -105,7 +105,7 @@ const KEYS: [key: string, id: string, title: string, bind?: string][] = [
   ["G", "bottom", "Bottom", "shift+g"],
   ["v", "select", "Select text"],
   ["V", "select-lines", "Select lines", "shift+v"],
-  ["y", "yank", "Copy the marked text"],
+  ["y", "yank", "Copy the text the cursor is in"],
   ["o", "open", "Open the marked row"],
   ["f", "click", "Click by letters"],
   ["s", "jump", "Put the cursor by letters"],
@@ -183,7 +183,7 @@ export default plugin.defineWindow((ctx) => {
       case "list":
         return ["NORMAL", "accent", "Enter opens the session, Ctrl+L goes back"]
       default:
-        return ["NORMAL", "accent", "i to write, y copies the marked text, ? for all keys"]
+        return ["NORMAL", "accent", "i to write, y copies the text the cursor is in, ? for all keys"]
     }
   }
 
@@ -526,16 +526,6 @@ export default plugin.defineWindow((ctx) => {
     ...caret(on.caret),
   ]
 
-  /** The cursor, and a line beside the text `y` copies. No fill: that would look selected. */
-  const reading = ({ block, caret: at }: Extract<Screen, { ev: "read" }>) => [
-    ...(block
-      ? [
-          ui.box({ key: "rule", pin: { left: block[0] - 8, top: block[1] }, w: 2, h: block[3], radius: 1, fill: "accent" }),
-        ]
-      : []),
-    ...caret(at),
-  ]
-
   const listed = ([left, top, w, h]: Area) =>
     ui.box({ key: "row", pin: { left, top }, w, h, radius: 6, fill: "accent", opacity: 0.25 })
 
@@ -648,7 +638,7 @@ export default plugin.defineWindow((ctx) => {
             if (!ctrl && !meta && !alt) press(shift && key.length === 1 ? (SHIFTED[key] ?? key.toUpperCase()) : key)
           }),
         }),
-        ...(now.ev === "read" ? reading(now) : []),
+        ...(now.ev === "read" ? caret(now.caret) : []),
         ...(now.ev === "list" ? [listed(now.row)] : []),
         ...(now.ev === "hints" ? [...chips(now), bar(WHAT[pick])] : []),
         ...(now.ev === "select" ? marks(now) : []),

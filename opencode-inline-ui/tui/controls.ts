@@ -23,6 +23,7 @@ import { arr, clamp, num, rec, sf, sfOr, str, type Rec, type UIBlock } from "../
 import { callbackMessage, type FormReply } from "../gui/reply.ts"
 import type { TuiAnswers } from "./answers.ts"
 import { linkHandlers } from "./links.ts"
+import { clearChildren, makePanel, mix, round } from "./panel.ts"
 import {
   barString,
   bold,
@@ -65,13 +66,6 @@ export interface TuiRenderEnv {
 
 // ── Shared Interactive Primitives ──────────────────────────────────
 
-export function clearChildren(parent: BoxRenderable): void {
-  for (const child of [...parent.getChildren()]) {
-    parent.remove(child)
-    child.destroyRecursively()
-  }
-}
-
 export function isActivateKey(key: KeyEvent): boolean {
   return key.name === "return" || key.name === "enter" || key.name === "space"
 }
@@ -112,35 +106,21 @@ export function makeCardBox(
   opts?: {
     title?: string
     titleColor?: RGBA
-    borderColor?: RGBA
-    backgroundColor?: RGBA
-    border?: boolean | ("top" | "right" | "bottom" | "left")[]
-    borderStyle?: "single" | "double" | "rounded" | "heavy"
-    paddingX?: number
-    paddingY?: number
+    /** Colours the panel a little, as for a warning. */
+    tint?: RGBA
     gap?: number
-    flexDirection?: "row" | "column"
-    flexWrap?: "no-wrap" | "wrap"
-    width?: number | "auto" | `${number}%`
   },
 ): BoxRenderable {
-  return new BoxRenderable(env.ctx.renderer, {
-    border: opts?.border ?? true,
-    borderStyle: opts?.borderStyle ?? "rounded",
-    borderColor: opts?.borderColor ?? env.palette.border,
-    backgroundColor: opts?.backgroundColor,
-    title: opts?.title ? ` ${opts.title} ` : undefined,
-    titleColor: opts?.titleColor ?? env.palette.text,
-    paddingX: opts?.paddingX ?? 1,
-    paddingY: opts?.paddingY ?? 0,
+  const { palette } = env
+  return makePanel(env.ctx.renderer, palette, {
+    title: opts?.title,
+    titleColor: opts?.titleColor,
     gap: opts?.gap ?? 0,
-    flexDirection: opts?.flexDirection ?? "column",
-    flexWrap: opts?.flexWrap,
-    width: opts?.width ?? "100%",
+    ...(opts?.tint && { backgroundColor: mix(palette.raised, opts.tint, 0.1) }),
   })
 }
 
-/** Interactive button with mouse click, hover highlight, and keyboard Enter/Space activation. */
+/** A one-row button: mouse click, hover and focus highlight, and Enter/Space. A border would take two more rows. */
 export function makeButton(
   env: TuiRenderEnv,
   label: string,
@@ -150,72 +130,59 @@ export function makeButton(
 ): BoxRenderable {
   const { palette } = env
   const v = variant.trim().toLowerCase()
-  const bordered = v !== "ghost"
+  const solid = v === "primary" && !disabled
   const fg = disabled
     ? palette.faint
-    : v === "danger"
-      ? palette.error
-      : v === "primary"
-        ? palette.accent
+    : solid
+      ? palette.bg
+      : v === "danger"
+        ? palette.error
         : v === "ghost"
           ? palette.muted
           : palette.text
   const bg = disabled
     ? palette.raised
-    : v === "danger"
-      ? palette.errorBg
-      : v === "primary"
-        ? palette.infoBg
-        : v === "ghost"
-          ? undefined
-          : palette.raisedHigh
-  const baseBorder = disabled ? palette.border : fg
+    : solid
+      ? palette.accent
+      : v === "ghost"
+        ? undefined
+        : mix(palette.raisedHigh, palette.text, 0.1)
 
-  // NOTE: OpenTUI's BoxRenderable enables borders whenever borderStyle/borderColor is passed,
-  // so ghost buttons must omit all border props to stay 1-row borderless.
-  const btn = new BoxRenderable(env.ctx.renderer, {
-    ...(bordered
-      ? {
-          border: true,
-          borderStyle: "rounded" as const,
-          borderColor: baseBorder,
-          focusedBorderColor: palette.accent,
-        }
-      : {}),
+  let hovered = false
+  const shade = (): void => {
+    btn.backgroundColor = !hovered && !btn.focused ? bg : solid ? palette.text : mix(palette.raisedHigh, palette.text, 0.25)
+    btn.requestRender()
+  }
+  const btn: BoxRenderable = new BoxRenderable(env.ctx.renderer, {
     backgroundColor: bg,
-    paddingX: 1,
-    paddingY: 0,
+    paddingX: v === "ghost" ? 1 : 2,
+    flexShrink: 0,
     focusable: !disabled,
-    onMouseOver: disabled
-      ? undefined
-      : () => {
-          btn.backgroundColor = palette.raisedHigh
-          if (bordered) btn.borderColor = palette.accent
-          btn.requestRender()
-        },
-    onMouseOut: disabled
-      ? undefined
-      : () => {
-          btn.backgroundColor = bg
-          if (bordered) btn.borderColor = baseBorder
-          btn.requestRender()
-        },
-    onMouseUp: disabled
-      ? undefined
-      : (ev) => {
-          ev.stopPropagation()
+    ...(!disabled && {
+      onMouseOver: () => {
+        hovered = true
+        shade()
+      },
+      onMouseOut: () => {
+        hovered = false
+        shade()
+      },
+      onMouseUp: (ev) => {
+        ev.stopPropagation()
+        onClick()
+      },
+      onKeyDown: (key) => {
+        if (isActivateKey(key)) {
+          key.preventDefault()
+          key.stopPropagation()
           onClick()
-        },
-    onKeyDown: disabled
-      ? undefined
-      : (key) => {
-          if (isActivateKey(key)) {
-            key.preventDefault()
-            key.stopPropagation()
-            onClick()
-          }
-        },
+        }
+      },
+    }),
   })
+  if (v !== "ghost") round(btn, palette)
+  btn.on("focused", shade)
+  btn.on("blurred", shade)
   btn.add(makeText(env, [v === "ghost" ? chunk(label, { fg }) : bold(label, fg)], { fg, wrapMode: "none" }))
   return btn
 }
@@ -230,13 +197,13 @@ export function makeActionChip(
   const { palette } = env
   const active = opts?.active === true
   const fg = opts?.fg ?? (active ? palette.accent : palette.muted)
-  const baseBg = active ? palette.raisedHigh : undefined
-  const chip = new BoxRenderable(env.ctx.renderer, {
+  const baseBg = active ? mix(palette.raisedHigh, palette.accent, 0.15) : undefined
+  const chip: BoxRenderable = new BoxRenderable(env.ctx.renderer, {
     paddingX: 1,
     backgroundColor: baseBg,
     focusable: true,
     onMouseOver: () => {
-      chip.backgroundColor = palette.raisedHigh
+      chip.backgroundColor = mix(palette.raisedHigh, palette.text, 0.1)
       chip.requestRender()
     },
     onMouseOut: () => {
@@ -255,6 +222,7 @@ export function makeActionChip(
       }
     },
   })
+  round(chip, palette)
   chip.add(makeText(env, [active ? bold(label, fg) : chunk(label, { fg })], { fg, wrapMode: "none" }))
   return chip
 }
@@ -295,8 +263,6 @@ export function makeCompactSearchBar(
   const input = new InputRenderable(env.ctx.renderer, {
     value: lastVal,
     placeholder: opts.placeholder ?? "Filter…",
-    backgroundColor: palette.raised,
-    focusedBackgroundColor: palette.raisedHigh,
     textColor: palette.text,
     focusedTextColor: palette.text,
     placeholderColor: palette.faint,
@@ -327,9 +293,6 @@ export function makeCompactSearchBar(
     flexDirection: "row",
     alignItems: "center",
     gap: 1,
-    paddingX: 1,
-    backgroundColor: palette.raised,
-    width: "100%",
     onMouseDown: (ev) => {
       ev.stopPropagation()
       input.focus()
@@ -373,11 +336,7 @@ export function makeInlineInput(
       }
     },
   })
-  const box = new BoxRenderable(env.ctx.renderer, {
-    border: true,
-    borderStyle: "rounded",
-    borderColor: palette.border,
-    focusedBorderColor: palette.accent,
+  const box = makePanel(env.ctx.renderer, palette, {
     backgroundColor: palette.bg,
     paddingX: 1,
     width: opts.width ?? "100%",
@@ -694,7 +653,7 @@ export function sparklineBlock(env: TuiRenderEnv, d: Rec): Renderable {
     chunks.push(chunk(` ${tText}`, { fg: levelColors(palette, tr.level).fg }))
   }
 
-  const box = makeCardBox(env, { border: true, paddingX: 1 })
+  const box = makeCardBox(env)
   box.add(makeText(env, chunks))
   if (desc) box.add(makeRichText(env, desc, palette.muted))
   return box
@@ -931,10 +890,8 @@ export function comparisonBlock(env: TuiRenderEnv, d: Rec, path: string): Render
     box.add(
       new TextTableRenderable(env.ctx.renderer, {
         content: rows,
-        border: true,
-        borderStyle: "rounded",
-        borderColor: palette.border,
-        cellPaddingX: 1,
+        border: false,
+        columnGap: 2,
         wrapMode: "word",
         columnWidthMode: "full",
       }),
@@ -1064,26 +1021,18 @@ export function kanbanBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable
     }
 
     cols.forEach((col, ci) => {
-      const colBox = new BoxRenderable(env.ctx.renderer, {
-        border: true,
-        borderStyle: "rounded",
-        borderColor: palette.border,
-        title: ` ${col.title} (${col.cards.length}) `,
+      const colBox = makePanel(env.ctx.renderer, palette, {
+        backgroundColor: palette.raisedHigh,
+        title: `${col.title} (${col.cards.length})`,
         titleColor: palette.accent,
         paddingX: 1,
         gap: 1,
-        flexDirection: "column",
+        width: "auto",
         flexGrow: 1,
         minWidth: 22,
       })
       for (const card of col.cards) {
-        const cardBox = new BoxRenderable(env.ctx.renderer, {
-          border: ["left"],
-          borderColor: palette.accent,
-          backgroundColor: palette.raised,
-          paddingX: 1,
-          flexDirection: "column",
-        })
+        const cardBox = makePanel(env.ctx.renderer, palette, { backgroundColor: palette.raised, paddingX: 1 })
         cardBox.add(makeText(env, [bold(card.title, palette.text)]))
         if (card.description) cardBox.add(makeRichText(env, card.description, palette.muted))
         if (card.tags.length > 0) {
@@ -1120,7 +1069,7 @@ export function countdownBlock(env: TuiRenderEnv, d: Rec, path: string): Rendera
   if (!env.state.has(startKey)) env.state.set(startKey, Date.now())
   const startedAt = Number(env.state.get(startKey) ?? Date.now())
 
-  const box = makeCardBox(env, { border: true, paddingX: 1 })
+  const box = makeCardBox(env)
   let destroyed = false
   let timer: ReturnType<typeof setInterval> | null = null
 
@@ -1180,7 +1129,7 @@ export function commandBlock(env: TuiRenderEnv, d: Rec, path: string): Renderabl
   const callbackId = sf(d, "callback_id")
   const aKey = answerKey(env, path)
 
-  const box = makeCardBox(env, { title: label, backgroundColor: palette.raised, gap: 0 })
+  const box = makeCardBox(env, { title: label })
   const draw = (): void => {
     clearChildren(box)
     const ran = Boolean(env.answers.get(aKey))
@@ -1274,15 +1223,12 @@ export function toggleBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable
     env.state.set(stateKey, saved ? saved === "true" : Boolean(d.checked ?? d.value ?? false))
   }
 
-  const container = new BoxRenderable(env.ctx.renderer, {
-    border: true,
-    borderStyle: "rounded",
-    borderColor: palette.border,
-    focusedBorderColor: palette.accent,
-    paddingX: 1,
-    flexDirection: "column",
-    focusable: true,
-  })
+  const container = makePanel(env.ctx.renderer, palette, { focusable: true })
+  const fill = container.backgroundColor
+  const shade = (on: boolean) => (): void => {
+    container.backgroundColor = on ? mix(palette.raisedHigh, palette.text, 0.1) : fill
+    container.requestRender()
+  }
 
   const flip = (): void => {
     const saved = env.answers.get(aKey)
@@ -1304,14 +1250,10 @@ export function toggleBlock(env: TuiRenderEnv, d: Rec, path: string): Renderable
       flip()
     }
   }
-  container.onMouseOver = () => {
-    container.borderColor = palette.accent
-    container.requestRender()
-  }
-  container.onMouseOut = () => {
-    container.borderColor = palette.border
-    container.requestRender()
-  }
+  container.onMouseOver = shade(true)
+  container.onMouseOut = shade(false)
+  container.on("focused", shade(true))
+  container.on("blurred", shade(false))
 
   const draw = (): void => {
     clearChildren(container)
@@ -1381,13 +1323,9 @@ export function tagGroupBlock(env: TuiRenderEnv, d: Rec, path: string): Renderab
         draw()
         row.requestRender()
       }
-      const pill = new BoxRenderable(env.ctx.renderer, {
-        border: true,
-        borderStyle: "rounded",
-        borderColor: isOn ? lc.fg : palette.border,
-        focusedBorderColor: palette.accent,
-        backgroundColor: isOn ? lc.bg : palette.raised,
-        paddingX: 1,
+      const pill = makePanel(env.ctx.renderer, palette, {
+        backgroundColor: isOn ? mix(palette.raisedHigh, lc.fg, 0.25) : palette.raisedHigh,
+        width: "auto",
         focusable: true,
         onMouseUp: (ev) => {
           ev.stopPropagation()
@@ -1836,13 +1774,9 @@ function buildInlineFieldControl(
         updateErr()
       },
     })
-    const taBox = new BoxRenderable(env.ctx.renderer, {
-      border: true,
-      borderStyle: "rounded",
-      borderColor: palette.border,
-      focusedBorderColor: palette.accent,
+    const taBox = makePanel(env.ctx.renderer, palette, {
+      backgroundColor: palette.raisedHigh,
       paddingX: 1,
-      width: "100%",
       onMouseDown: (ev) => {
         ev.stopPropagation()
         ta.focus()
@@ -2048,7 +1982,7 @@ export function linkBlock(env: TuiRenderEnv, d: Rec): Renderable {
   const label = sfOr(d, "label", "text", "title") || url
   const desc = sf(d, "description")
   const web = isWebUrl(url)
-  const box = makeCardBox(env, { border: true, backgroundColor: palette.raised, gap: 0 })
+  const box = makeCardBox(env)
   const row = new BoxRenderable(env.ctx.renderer, {
     flexDirection: "row",
     gap: 1,
@@ -2121,7 +2055,7 @@ export function mediaCardBlock(env: TuiRenderEnv, d: Rec, kind: "PDF" | "Video" 
   const url = sfOr(d, "url", "src")
   const title = sfOr(d, "title", "caption", "label") || kind
   const icon = kind === "PDF" ? "📄" : kind === "Video" ? "🎬" : "🔊"
-  const box = makeCardBox(env, { title: `${icon} ${title}`, borderColor: palette.border, gap: 0 })
+  const box = makeCardBox(env, { title: `${icon} ${title}` })
   box.add(
     makeText(env, [
       chunk(`${kind}: `, { fg: palette.muted }),

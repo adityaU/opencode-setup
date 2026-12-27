@@ -6,7 +6,8 @@ import { BoxRenderable, RenderableEvents, type Renderable } from "@opentui/core"
 import { bindWidgetData } from "../gui/livebind.ts"
 import { rec, str, type Rec, type UIBlock } from "../gui/parse.ts"
 import { bold, chunk, dim } from "./theme.ts"
-import { clearChildren, makeActionChip, makeButton, makeCardBox, makeText, type TuiRenderEnv } from "./widgets.ts"
+import { clearChildren } from "./panel.ts"
+import { makeActionChip, makeButton, makeCardBox, makeText, type TuiRenderEnv } from "./controls.ts"
 
 const PROXY_URL = "http://127.0.0.1:4096/_inline-ui/source/fetch"
 const MIN_REFRESH_S = 5
@@ -124,19 +125,14 @@ export function renderLiveBlock(
     if (body) {
       container.add(body)
     } else if (slot.error || bindError) {
-      const errBox = makeCardBox(env, {
-        border: ["left"],
-        borderColor: palette.error,
-        backgroundColor: palette.errorBg,
-        gap: 0,
-      })
+      const errBox = makeCardBox(env, { tint: palette.error })
       errBox.add(makeText(env, [bold("✕ Live data error: ", palette.error), chunk(slot.error || bindError, { fg: palette.text })]))
       const row = new BoxRenderable(env.ctx.renderer, { flexDirection: "row", marginTop: 1 })
       row.add(makeButton(env, "↻ Try again", "neutral", () => void load(true)))
       errBox.add(row)
       container.add(errBox)
     } else {
-      const loadBox = makeCardBox(env, { borderColor: palette.border, backgroundColor: palette.raised })
+      const loadBox = makeCardBox(env)
       loadBox.add(makeText(env, [dim(`◌ Loading ${req.connection}/${req.operation}…`, palette.muted)]))
       container.add(loadBox)
     }

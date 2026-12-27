@@ -3,8 +3,9 @@
 
 import { BoxRenderable, MarkdownRenderable, ScrollBoxRenderable, type Renderable, type TextChunk } from "@opentui/core"
 import { chunk, dim } from "../../opencode-inline-ui/tui/theme.ts"
+import { clearChildren, highlight } from "../../opencode-inline-ui/tui/panel.ts"
 import type { CompactionRecord } from "./native.ts"
-import { clearChildren, isActivateKey, isExpanded, makeAction, makeHairline, makePaneBar, makeText, renderRichMarkdown, toggleExpanded, type ToolTuiEnv } from "./render.ts"
+import { isActivateKey, isExpanded, makeAction, makeCard, makePaneBar, makeDetail, makeText, renderRichMarkdown, toggleExpanded, type ToolTuiEnv } from "./render.ts"
 
 const ICON_COMPACT = "\uDB81\uDE16" // nf-md-unfold_less_horizontal
 const TITLES: Record<CompactionRecord["status"], string> = {
@@ -23,13 +24,7 @@ export function renderCompaction(env: ToolTuiEnv, record: CompactionRecord): Ren
   const { palette } = env
   const { status, text, tokens } = record
   const accent = status === "failed" ? palette.error : status === "running" ? palette.accent : palette.muted
-  const card = new BoxRenderable(env.ctx.renderer, {
-    border: true,
-    borderStyle: "rounded",
-    borderColor: palette.border,
-    flexDirection: "column",
-    width: "100%",
-  })
+  const card = makeCard(env)
   const draw = (): void => {
     clearChildren(card)
     const open = text.length > 0 && isExpanded(env, env.scope, false)
@@ -39,10 +34,6 @@ export function renderCompaction(env: ToolTuiEnv, record: CompactionRecord): Ren
       draw()
       card.requestRender()
     }
-    const shade = (on: boolean) => (): void => {
-      header.backgroundColor = on ? palette.raised : undefined
-      header.requestRender()
-    }
     const header: BoxRenderable = new BoxRenderable(env.ctx.renderer, {
       flexDirection: "row",
       gap: 1,
@@ -50,8 +41,6 @@ export function renderCompaction(env: ToolTuiEnv, record: CompactionRecord): Ren
       width: "100%",
       ...(text.length > 0 && {
         focusable: true,
-        onMouseOver: shade(true),
-        onMouseOut: shade(false),
         onMouseUp: (ev) => {
           ev.stopPropagation()
           toggle()
@@ -64,6 +53,7 @@ export function renderCompaction(env: ToolTuiEnv, record: CompactionRecord): Ren
         },
       }),
     })
+    if (text.length > 0) highlight(header, palette.raisedHigh)
     const title = [chunk(status === "running" ? "◌ " : `${ICON_COMPACT} `, { fg: accent }), chunk(TITLES[status], { fg: status === "failed" ? palette.error : palette.text })]
     header.add(makeText(env, title, { wrapMode: "none", truncate: true, flexShrink: 1, minWidth: 0 }))
     header.add(new BoxRenderable(env.ctx.renderer, { flexGrow: 1, minWidth: 1 }))
@@ -74,8 +64,7 @@ export function renderCompaction(env: ToolTuiEnv, record: CompactionRecord): Ren
     card.add(header)
     if (!open) return
 
-    card.add(makeHairline(env))
-    const body = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", paddingX: 1, width: "100%" })
+    const body = makeDetail(env, status === "failed" ? palette.error : undefined)
     if (status === "failed") body.add(makeText(env, text, { fg: palette.error }))
     else {
       const label = makeText(env, [dim("What the model still remembers", palette.faint)])

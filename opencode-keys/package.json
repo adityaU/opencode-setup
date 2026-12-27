@@ -1,16 +1,18 @@
 {
   "name": "opencode-keys",
   "version": "0.1.0",
-  "description": "Vim-style keys for OpenCode Desktop: a cursor on the conversation, copying and clicking without the mouse, and moving between columns.",
+  "description": "Vim-style keys for OpenCode Desktop and the terminal: a cursor on the conversation, copying and clicking without the mouse, and moving between columns.",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./tui": "./tui/index.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
-  "files": ["src", "gui", "page"],
+  "files": ["src", "gui", "tui", "page"],
   "scripts": {
-    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit",
+    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p tui --noEmit",
+    "test": "node --test test/*.test.ts",
     "build:helper": "cd helper && cargo build --release"
   }
 }
