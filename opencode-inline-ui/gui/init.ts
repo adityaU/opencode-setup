@@ -21,10 +21,18 @@ const SPARE_EDITORS = 48
 /** Embedded web views (PDFs) kept at once; the least recently drawn closes first. */
 const MAX_EMBEDS = 6
 
+/** Seconds an image may take before it is asked for again (twice as long each time), and how often that happens. */
+const IMAGE_PATIENCE = 2
+const IMAGE_RETRIES = 3
+
 interface ImageEntry {
-  readonly loaders: (() => ImageId | null)[]
+  /** Ways to load it, in order. `again` counts the retries: the same source is the same image to the app, stuck or not. */
+  readonly loaders: ((again: number) => ImageId | null)[]
   index: number
   id: ImageId | null
+  retries: number
+  /** When it was last asked for. */
+  asked: number
 }
 
 /** The file a widget URL names on this machine: an absolute path or a `file://` URL. */
@@ -303,7 +311,7 @@ export default plugin.defineWindow((ctx) => {
 
   function loadImage(url: string): ImageEntry {
     const u = url.trim()
-    const loaders: (() => ImageId | null)[] = []
+    const loaders: ((again: number) => ImageId | null)[] = []
     const local = localPath(u)
     if (/^(https?:|data:image\/)/i.test(u)) {
       loaders.push(() => Images.Load(u, { maxSize: 2048 }))
@@ -315,24 +323,45 @@ export default plugin.defineWindow((ctx) => {
         dir = ""
       }
       if (dir && local.startsWith(dir.replace(/\/$/, "") + "/")) loaders.push(() => Images.LoadWorkspace(local, { maxSize: 2048 }))
-      loaders.push(() => Images.Load(serverFileRoute(local), { maxSize: 2048 }))
+      loaders.push((again) => Images.Load(serverFileRoute(local) + (again ? `&again=${again}` : ""), { maxSize: 2048 }))
     } else if (u.startsWith("/api/")) {
       loaders.push(() => Images.Load(u, { maxSize: 2048 }))
     }
-    const entry: ImageEntry = { loaders, index: -1, id: null }
+    const entry: ImageEntry = { loaders, index: -1, id: null, retries: 0, asked: 0 }
     advance(entry)
     return entry
   }
 
   function advance(entry: ImageEntry): void {
+    const asked = (entry.asked = Date.now())
+    task.delay(IMAGE_PATIENCE * 2 ** entry.retries, () => {
+      if (entry.asked !== asked || !entry.id || entry.retries >= IMAGE_RETRIES || stateOf(entry.id)?.status !== "loading") return
+      entry.retries++
+      reload(entry)
+      changed.Fire()
+    })
     while (entry.index + 1 < entry.loaders.length) {
       entry.index++
       try {
-        entry.id = entry.loaders[entry.index]() || null
+        entry.id = entry.loaders[entry.index](entry.retries) || null
       } catch {
         entry.id = null
       }
       if (entry.id) return
+    }
+  }
+
+  function reload(entry: ImageEntry): void {
+    entry.index = -1
+    entry.id = null
+    advance(entry)
+  }
+
+  function stateOf(id: ImageId): ImageState | null {
+    try {
+      return Images.State(id)
+    } catch {
+      return null
     }
   }
 
@@ -344,11 +373,11 @@ export default plugin.defineWindow((ctx) => {
     }
     for (;;) {
       if (!entry.id) return { id: null, state: null }
-      let st: ImageState | null = null
-      try {
-        st = Images.State(entry.id)
-      } catch {
-        st = null
+      const st = stateOf(entry.id)
+      // The app lets go of images that haven't been on screen for a few seconds, and then doesn't know their id
+      if ((!st || st.error === "no such image") && Date.now() - entry.asked > 500) {
+        reload(entry)
+        continue
       }
       // A workspace read that fails falls back to the server's file route.
       if (st && st.status === "failed" && entry.index + 1 < entry.loaders.length) {

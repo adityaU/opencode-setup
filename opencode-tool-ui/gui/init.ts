@@ -547,7 +547,17 @@ export default plugin.defineWindow((ctx) => {
         }
         if (!entry.id) return { id: null, state: null }
         try {
-          return { id: entry.id, state: Images.State(entry.id) }
+          let state = Images.State(entry.id)
+          // The app lets go of images that haven't been on screen for a few seconds, and then doesn't know their id
+          if (state.error === "no such image") {
+            const id = Images.Load(src, { maxSize: 2048 })
+            if (id !== entry.id) {
+              entry = { id }
+              imageCache.set(src, entry)
+              state = Images.State(id)
+            }
+          }
+          return { id: entry.id, state }
         } catch {
           return { id: entry.id, state: null }
         }
