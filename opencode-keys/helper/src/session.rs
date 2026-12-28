@@ -7,6 +7,7 @@ use crate::fold::{Around, Awaited, Progress};
 use crate::geometry::Rect;
 use crate::labels::labels;
 use crate::list::{List, Place};
+use crate::outside;
 use crate::protocol::{Event, Field, Hint, Pick, Request, Toward};
 use crate::reading::{Frame, Outcome, Reading, Start};
 use crate::scan::{self, Click, Pane, Region, Scan, Text, Want};
@@ -66,6 +67,7 @@ pub struct Session<E: FnMut(&Event)> {
     pid: i32,
     escape: Watch,
     space: space::Watch,
+    outside: outside::Watch,
     emit: E,
     /// Another app came in front.
     left: bool,
@@ -92,7 +94,7 @@ pub struct Session<E: FnMut(&Event)> {
 }
 
 impl<E: FnMut(&Event)> Session<E> {
-    pub fn new(app: AXUIElement, pid: i32, escape: Watch, space: space::Watch, emit: E) -> Self {
+    pub fn new(app: AXUIElement, pid: i32, escape: Watch, space: space::Watch, outside: outside::Watch, emit: E) -> Self {
         // The app starts building its tree on the first look, so the first real one is quick.
         let _ = scan::scan(&app, Want::Regions);
         Self {
@@ -100,6 +102,7 @@ impl<E: FnMut(&Event)> Session<E> {
             pid,
             escape,
             space,
+            outside,
             emit,
             left: false,
             shown: None,
@@ -134,6 +137,7 @@ impl<E: FnMut(&Event)> Session<E> {
             Request::Insert { asked } => {
                 self.escape.set(true);
                 self.space.set(false);
+                self.outside.set(true);
                 if let Mode::Read(Some(on)) = std::mem::replace(&mut self.mode, Mode::Off) {
                     self.parked = Some(on);
                 }
@@ -156,6 +160,7 @@ impl<E: FnMut(&Event)> Session<E> {
             Request::Normal { width } => {
                 self.escape.set(false);
                 self.space.set(true);
+                self.outside.set(false);
                 self.width = width;
                 if matches!(self.mode, Mode::Off) {
                     self.enter(Pane::Main);

@@ -1,4 +1,4 @@
-//! The last click of the mouse: when it was, and where the pointer is since.
+//! The last click of the mouse, and where the pointer is.
 
 use crate::geometry::Rect;
 use core_graphics::event::CGEvent;
@@ -13,9 +13,10 @@ pub fn is_fresh() -> bool {
 }
 
 pub fn was_in(area: Rect) -> bool {
-    let event = Source::new(State::CombinedSessionState).and_then(CGEvent::new);
-    event.is_ok_and(|event| {
-        let at = event.location();
-        area.contains((at.x, at.y))
-    })
+    pointer().is_some_and(|at| area.contains(at))
+}
+
+pub fn pointer() -> Option<(f64, f64)> {
+    let at = Source::new(State::CombinedSessionState).and_then(CGEvent::new).ok()?.location();
+    Some((at.x, at.y))
 }

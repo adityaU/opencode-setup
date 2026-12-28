@@ -1222,6 +1222,38 @@
     }
     window.addEventListener("keydown", overhear, true)
 
+    // A click or a scroll beside the message box leaves the keyboard in it, so the plugin hears of those too
+    /** Null on the message box itself; else whether it was right above, where that lists commands and files. */
+    const place = ({ clientX: x, clientY: y }) => {
+      const all = mode === "insert" && document.querySelector("#composer")
+      if (!all) return null
+      const on = box(all)
+      const at = { x, y, w: 1, h: 1 }
+      return meet(on, at) ? null : { ev: "outside", above: meet({ ...on, y: on.y - LIST, h: LIST }, at) !== null }
+    }
+    /** How high such a list gets. */
+    const LIST = 320
+    /** What was clicked may take the keyboard first. */
+    const TAKES = 60
+    /** A trackpad goes on scrolling by itself. After such a pause it is a new scroll. */
+    const PAUSE = 250
+    let pressed = null
+    let turned = -Infinity
+    const down = (ev) => (pressed = ev.isTrusted && ev.button === 0 ? place(ev) : null)
+    const up = () => {
+      const from = pressed
+      pressed = null
+      if (from) setTimeout(() => mode === "insert" && emit(from), TAKES)
+    }
+    const turn = (ev) => {
+      const before = turned
+      turned = performance.now()
+      const at = turned - before > PAUSE && !ev.ctrlKey && place(ev)
+      if (at) emit(at)
+    }
+    const beside = { pointerdown: down, pointerup: up, pointercancel: up, wheel: turn }
+    for (const [type, heard] of Object.entries(beside)) window.addEventListener(type, heard, { capture: true, passive: true })
+
     return {
       hear(line) {
         let request
@@ -1235,6 +1267,7 @@
       },
       stop() {
         window.removeEventListener("keydown", overhear, true)
+        for (const [type, heard] of Object.entries(beside)) window.removeEventListener(type, heard, true)
         document.removeEventListener("visibilitychange", cover)
         reader.stop()
       },

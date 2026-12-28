@@ -31,6 +31,8 @@ type HelperEvent =
   | { ev: "resize"; pane: "sidebar" | "main" | "side"; wider: boolean }
   | { ev: "copy"; text: string }
   | { ev: "escape" }
+  /** A click or a scroll beside the message box while it had the keyboard. `above`: where it lists commands and files. */
+  | { ev: "outside"; above: boolean }
   /** The message box got the keyboard and nobody asked for it, or its window came back from another app. */
   | { ev: "focus"; clicked: boolean }
   | { ev: "held"; keys: Modifier[] }
@@ -59,6 +61,8 @@ const PAGE = "browser-surface"
 const HELPER = 'exec "${OC_KEYS:-$HOME/.local/bin/oc-keys}"'
 /** The page's own script answers this address on Web; nothing leaves the browser. */
 const PAGE_HELPER = "https://opencode-keys.invalid/"
+/** For such a text the message box lists commands or files. */
+const LISTS = /(^|\s)[/@]\S*$/
 /** An Escape this soon after a picker closed was meant for the picker. */
 const PICKER_MS = 300
 /** Escape can arrive both as a key and from the helper; within this it is the same press. */
@@ -309,6 +313,11 @@ export default plugin.defineWindow((ctx) => {
     if (event.ev === "escape") {
       if (Composer.Focused()) leave()
       else if (System.Now() - escaped > ESCAPE_MS) cancel()
+      return
+    }
+    // What was clicked may have the keyboard now
+    if (event.ev === "outside") {
+      if (!event.above || !LISTS.test(Composer.Text())) leave()
       return
     }
     if (event.ev === "focus") return focused(event.clicked)

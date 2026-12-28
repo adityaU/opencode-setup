@@ -12,6 +12,8 @@ mod fold;
 mod grid;
 mod guess;
 mod labels;
+#[cfg(target_os = "macos")]
+mod outside;
 
 #[cfg(target_os = "macos")]
 mod escape;
@@ -88,9 +90,10 @@ fn main() -> ExitCode {
     };
     let escape = escape::Watch::start(app.clone(), || emit(&Event::Escape));
     let space = space::Watch::start(app.clone(), || emit(&Event::Space));
+    let outside = outside::Watch::start(app.clone(), |above| emit(&Event::Outside { above }));
     held::watch(app.clone(), |held| emit(&Event::Held { keys: held.iter().collect() }));
     let requests = requests();
-    let mut session = session::Session::new(app, pid, escape, space, emit);
+    let mut session = session::Session::new(app, pid, escape, space, outside, emit);
     loop {
         // While the cursor shows, it is kept on its text as the page moves; otherwise nothing runs.
         let request = match session.wait() {

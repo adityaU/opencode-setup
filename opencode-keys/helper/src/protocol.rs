@@ -227,6 +227,11 @@ pub enum Event {
     },
     /// Escape went down in the message box, or while there was a selection or letters.
     Escape,
+    /// A click or a scroll beside the message box while the keyboard was in it.
+    Outside {
+        /// Where the box lists commands and files.
+        above: bool,
+    },
     Note {
         message: String,
     },

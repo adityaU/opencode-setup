@@ -333,6 +333,10 @@ fn links(children: Vec<AXUIElement>) -> Vec<Link> {
     children.into_iter().filter_map(link).collect()
 }
 
+pub fn window_area(app: &AXUIElement) -> Option<Rect> {
+    window(app)?.rect_attribute("AXFrame").ok()?.map(rect)
+}
+
 /// The window the keyboard is in.
 fn window(app: &AXUIElement) -> Option<AXUIElement> {
     let one = |name| app.element_attribute(name).ok().flatten();

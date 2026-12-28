@@ -11,7 +11,7 @@ import {
   ScrollBoxRenderable,
   TextAttributes,
   TextRenderable,
-  type EditBufferRenderable,
+  EditBufferRenderable,
   type KeyEvent,
   type MouseEvent,
   type OptimizedBuffer,
@@ -78,6 +78,9 @@ const MAX_SETTLE = 150
 /** The same after a fold, which nothing has to load for. */
 const FOLD_STILL = 3
 const MAX_FOLD_SETTLE = 30
+
+/** A trackpad goes on scrolling by itself. After such a pause, in milliseconds, it is a new scroll. */
+const SCROLL_PAUSE = 250
 
 /** The terminal UI runs in Bun. */
 declare const Bun: { stringWidth(text: string): number }
@@ -247,6 +250,33 @@ export default Plugin.define({
       renderer.requestRender()
     }
 
+    /** The message box with all around it, up to where the chat is beside it. */
+    const composers = (): Renderable[] =>
+      [...badges].map((badge) => {
+        let box: Renderable = badge
+        while (box.parent && box.parent !== renderer.root && !box.parent.getChildren().some((child) => child instanceof ScrollBoxRenderable)) box = box.parent
+        return box
+      })
+    /** A field in the chat that has the keyboard, such as one of a form. */
+    const field = (): EditBufferRenderable | undefined => {
+      const focused = renderer.currentFocusedEditor
+      const box = findChat()
+      return focused && box && inside(box, focused) ? focused : undefined
+    }
+    const messageBox = (): EditBufferRenderable | undefined => {
+      for (const badge of badges)
+        for (let box = badge.parent; box; box = box.parent)
+          for (const node of visible(box)) if (node instanceof EditBufferRenderable && !(chat && inside(chat, node))) return node
+      return undefined
+    }
+    /** The message box that has the keyboard, with the lines that belong to it. */
+    const composer = (): Renderable | undefined => {
+      const focused = renderer.currentFocusedEditor
+      if (!focused || field()) return undefined
+      for (let box = focused.parent; box; box = box.parent) for (const badge of badges) if (inside(box, badge)) return box
+      return undefined
+    }
+
     /** Gives the message box its cursor and its own click back. */
     let release = (): void => {}
     const compose = (): void => {
@@ -258,6 +288,7 @@ export default Plugin.define({
     /** Takes the cursor and the click from the message box that has the keyboard now. */
     const hold = (): void => {
       release()
+      if (field()) messageBox()?.focus()
       const box = renderer.currentFocusedEditor ?? editor
       if (box && !box.isDestroyed) {
         const { down } = mouseHandlers(box)
@@ -621,6 +652,39 @@ export default Plugin.define({
       if (chosen.twice) ctx.keymap.dispatch(chosen.id)
     }
 
+    // ── The mouse beside the message box ────────────────────────────
+    let pressed: Spot | undefined
+    let turned = -Infinity
+    /** A click opened something in front of the chat, such as a message's actions: normal mode comes once that is closed. */
+    let quits = false
+    const isBeside = (at: Spot, box: Renderable | undefined): boolean => box !== undefined && !holds(box, at)
+    const quit = (at?: Spot): void => {
+      quits = screen.ev === "insert" && hasModes() && !ready()
+      if (!ready()) return
+      const typing = field()
+      if (typing && (!at || holds(typing, at))) return
+      if (screen.ev === "insert" && (typing ?? composer())) leave()
+      else if (typing) hold()
+    }
+    /** OpenCode keeps the keyboard in the message box for a click or a scroll, and passes neither on. */
+    const onMouse = (data: Buffer | string): void => {
+      for (const [, code, column, line, end] of data.toString().matchAll(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g)) {
+        const button = Number(code) & ~0b11100
+        const at = { x: Number(column) - 1, y: Number(line) - 1 }
+        if (button >= 64 && button < 68) {
+          const before = turned
+          turned = performance.now()
+          if (turned - before > SCROLL_PAUSE && screen.ev === "insert" && ready() && isBeside(at, composer())) quit()
+        } else if (button === 0 && end === "M") pressed = ready() && isBeside(at, field() ?? (screen.ev === "insert" ? composer() : undefined)) ? at : undefined
+        else if (button === 0 && pressed) {
+          const from = pressed
+          pressed = undefined
+          // What was clicked may take the keyboard first
+          setTimeout(() => quit(from), 0)
+        }
+      }
+    }
+
     // ── Keys ────────────────────────────────────────────────────────
     const press = (key: string): void => {
       const twice = first && key === "g"
@@ -693,6 +757,12 @@ export default Plugin.define({
         return ctx.keymap.dispatch("pane.focus.left")
       }
       if (!ready() || inRightPane(renderer.currentFocusedRenderable)) return
+      const typing = screen.ev === "insert" ? undefined : field()
+      if (typing) {
+        if (event.name !== "escape") return
+        take()
+        return hold()
+      }
       const out = event.name === "escape" || (event.ctrl && event.name === "[")
       if (screen.ev === "insert") {
         // Escape also ends shell mode, and the message box can lose the keyboard to something else
@@ -724,11 +794,7 @@ export default Plugin.define({
       const roots: Renderable[] = []
       if (ctx.keymap.mode.current() !== "base") roots.push(renderer.root)
       else {
-        for (const badge of badges) {
-          let box: Renderable = badge
-          while (box.parent && box.parent !== renderer.root && !box.parent.getChildren().some((child) => child instanceof ScrollBoxRenderable)) box = box.parent
-          roots.push(box)
-        }
+        roots.push(...composers())
       }
       while (roots.length) {
         const node = roots.pop()
@@ -748,9 +814,10 @@ export default Plugin.define({
     const paint = (buffer: OptimizedBuffer): void => {
       showKeys()
       if (card && card.visible !== ready()) card.visible = ready()
+      if (quits && ready()) setTimeout(quit, 0)
       if (screen.ev === "insert" || !ready()) return
       // Another session or the start page has a message box of its own
-      if (renderer.currentFocusedEditor && renderer.currentFocusedEditor !== editor) {
+      if (renderer.currentFocusedEditor && renderer.currentFocusedEditor !== editor && !field()) {
         hold()
         renderer.requestRender()
       }
@@ -804,6 +871,7 @@ export default Plugin.define({
     renderer.addPostProcessFn(paint)
     renderer.keyInput.prependListener("keypress", onKey)
     renderer.on("resize", openCard)
+    renderer.stdin.on("data", onMouse)
 
     ctx.keymap.layer(() => ({
       mode: "global",
@@ -840,6 +908,7 @@ export default Plugin.define({
       renderer.removePostProcessFn(paint)
       renderer.keyInput.off("keypress", onKey)
       renderer.off("resize", openCard)
+      renderer.stdin.off("data", onMouse)
       card?.destroyRecursively()
       if (screen.ev !== "insert") compose()
     }
