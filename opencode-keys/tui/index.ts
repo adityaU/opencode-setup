@@ -6,8 +6,8 @@
 
 import { Plugin } from "@opencode/plugin/tui"
 import {
+  BoxRenderable,
   MarkdownRenderable,
-  type RGBA,
   ScrollBoxRenderable,
   TextAttributes,
   TextRenderable,
@@ -18,7 +18,10 @@ import {
   type Renderable,
 } from "@opentui/core"
 import { copyToClipboard } from "../../opencode-inline-ui/tui/files.ts"
-import { bold, resolvePalette, styled, type TuiPalette } from "../../opencode-inline-ui/tui/theme.ts"
+import { bold, chunk, resolvePalette, styled, type TuiPalette } from "../../opencode-inline-ui/tui/theme.ts"
+import { INSET, makePanel } from "../../opencode-inline-ui/tui/panel.ts"
+import { relabel } from "./labels.ts"
+import { choices, choose, columns, isGroup, LEADER, shortcuts, type Entry, type Group } from "./leader.ts"
 import { isMotion, isText, labels, lineStart, move, nearestText, typed, type Motion, type Row, type Spot } from "./motions.ts"
 
 type Pick = "press" | "copy" | "cursor"
@@ -32,6 +35,8 @@ type Screen =
   | { readonly ev: "read" }
   | { readonly ev: "help" }
   | { readonly ev: "hints"; readonly pick: Pick; readonly typed: string; readonly hints: readonly Hint[] }
+  /** After Space: what can follow, of everything or of one group. */
+  | { readonly ev: "leader"; readonly all: readonly Entry[]; readonly group?: Group }
   /** The other end of the selection, by the text it is in, as that moves when the chat scrolls. */
   | { readonly ev: "select"; readonly lines: boolean; readonly node: Renderable; readonly from: Spot }
 
@@ -55,6 +60,8 @@ const HELP: readonly (readonly [keys: string, what: string])[] = [
   ["f", "Click anything by its letters"],
   ["s", "Put the cursor anywhere by its letters"],
   ["Y", "Copy any text by its letters"],
+  [":", "Open the command palette"],
+  ["Space", "Show all shortcuts, by group"],
 ]
 /** Rows kept between the cursor and the edge while there is more to scroll to. */
 const MARGIN = 2
@@ -118,14 +125,84 @@ export default Plugin.define({
 
     const palette = (): TuiPalette => resolvePalette(ctx.theme, ctx.themeMode)
     const inSession = (): boolean => ctx.ui.router.current().type === "session"
+    /** The start page has no text to move on, but its message box has the same modes. */
+    const hasModes = (): boolean => prefs.on !== false && (inSession() || ctx.ui.router.current().type === "home")
     /** Nothing in front of the chat has the keyboard, such as a dialog or a question. */
-    const ready = (): boolean => prefs.on !== false && inSession() && ctx.keymap.mode.current() === "base"
+    const ready = (): boolean => hasModes() && ctx.keymap.mode.current() === "base"
     const toast = (message: string): void => ctx.ui.toast.show({ message, duration: 2000 })
+
+    // ── The list of keys and the help ───────────────────────────────
+    /** A panel as in the chat, in front of everything, so that it is drawn and rounded like all others. */
+    let card: BoxRenderable | undefined
+    const line = (...chunks: Parameters<typeof styled>[0]): TextRenderable =>
+      new TextRenderable(renderer, { content: styled(chunks), wrapMode: "none", truncate: true, flexShrink: 0, selectable: false })
+
+    const makeCard = (title: string, note: string, width: number, content: readonly Renderable[]): BoxRenderable => {
+      const colors = palette()
+      const around = new BoxRenderable(renderer, { position: "absolute", zIndex: 1000, width, paddingX: 1, paddingY: 1, backgroundColor: colors.bg })
+      const panel = makePanel(renderer, colors, { flexShrink: 0 })
+      const heading = new BoxRenderable(renderer, { flexDirection: "row", justifyContent: "space-between", flexShrink: 0, marginBottom: 1 })
+      heading.add(line(bold(title, colors.accent)))
+      if (title.length + note.length + 2 < width - 2 - 2 * INSET) heading.add(line(chunk(note, { fg: colors.muted })))
+      panel.add(heading)
+      for (const part of content) panel.add(part)
+      around.add(panel)
+      return around
+    }
+
+    /** These two are OpenCode's own keybinds, so they can change. */
+    const paneKeys = (): (readonly [string, string])[] =>
+      ([["pane.focus.left", "left"], ["pane.focus.right", "right"]] as const).flatMap(([id, side]) => {
+        const key = ctx.keymap.shortcuts(id)[0]
+        return key ? [[key, `Go to the ${side} pane, in any mode`] as const] : []
+      })
+
+    const helpCard = (): BoxRenderable => {
+      const { text } = palette()
+      const width = Math.min(74, renderer.width)
+      const made = makeCard("Keyboard navigation", "/vim turns these keys off · Any key closes", width, [
+        ...[["Esc", "Leave the message box"] as const, ...HELP, ...paneKeys()].map(([keys, what]) => line(bold(keys.padEnd(9) + " ", text), chunk(what, { fg: text }))),
+      ])
+      made.left = Math.floor((renderer.width - width) / 2)
+      made.top = Math.max(0, Math.floor((renderer.height - HELP.length - 7) / 2))
+      return made
+    }
+
+    /** The keys that can follow, at the bottom of the window. */
+    const leaderCard = (all: readonly Entry[], group: Group | undefined): BoxRenderable => {
+      const { text, accent, cyan } = palette()
+      const entries = (group?.items ?? all).map((entry) => ({
+        key: entry.key === "space" ? "␣" : entry.key,
+        name: isGroup(entry) ? `+${entry.name}` : (entry.name ?? ""),
+        color: isGroup(entry) ? cyan : text,
+      }))
+      const wide = Math.max(...entries.map(({ key }) => key.length)) + 2
+      const fit = columns(entries.length, wide + 3 + Math.max(...entries.map(({ name }) => name.length)), renderer.width - 2 - 2 * INSET)
+      const lines = Array.from({ length: fit.rows }, (_, row) =>
+        line(
+          ...entries.flatMap(({ key, name, color }, i) =>
+            i % fit.rows === row
+              ? [bold(key.padEnd(wide), accent), chunk(name.slice(0, Math.max(0, fit.width - wide - 1)).padEnd(fit.width - wide), { fg: color })]
+              : [],
+          ),
+        ),
+      )
+      const made = makeCard(group ? `Space ${group.key}  ${group.name}` : "Space", group ? "Backspace goes back · Esc closes" : "Esc closes", renderer.width, lines)
+      made.left = 0
+      made.bottom = 0
+      return made
+    }
+
+    const openCard = (): void => {
+      card?.destroyRecursively()
+      card = screen.ev === "help" ? helpCard() : screen.ev === "leader" ? leaderCard(screen.all, screen.group) : undefined
+      if (card) renderer.root.add(card)
+    }
 
     // ── The mode label ──────────────────────────────────────────────
     const badges = new Set<TextRenderable>()
     const label = () => {
-      if (prefs.on === false || !inSession()) return styled([])
+      if (!hasModes()) return styled([])
       const { success, accent, warning } = palette()
       const [name, color] =
         screen.ev === "insert" ? ["INSERT", success] : screen.ev === "select" ? [screen.lines ? "V-LINE" : "VISUAL", warning] : ["NORMAL", accent]
@@ -151,6 +228,7 @@ export default Plugin.define({
     const show = (to: Screen): void => {
       if (screen.ev === "select" && to.ev !== "select") renderer.clearSelection()
       screen = to
+      openCard()
       for (const badge of badges) badge.content = label()
       renderer.requestRender()
     }
@@ -163,7 +241,8 @@ export default Plugin.define({
       show({ ev: "insert" })
     }
 
-    const leave = (): void => {
+    /** Takes the cursor and the click from the message box that has the keyboard now. */
+    const hold = (): void => {
       release()
       const box = renderer.currentFocusedEditor ?? editor
       if (box && !box.isDestroyed) {
@@ -181,6 +260,10 @@ export default Plugin.define({
         }
       }
       editor = box
+    }
+
+    const leave = (): void => {
+      hold()
       if (chat?.isDestroyed) cursor = undefined
       show({ ev: "read" })
     }
@@ -418,6 +501,36 @@ export default Plugin.define({
       left[0].run()
     }
 
+    // ── Shortcuts after Space ───────────────────────────────────────
+    const run = (id: string, types: boolean): void => {
+      if (types) compose()
+      else show({ ev: "read" })
+      ctx.keymap.dispatch(id)
+    }
+    /** The commands that can run now. */
+    const titles = (): Map<string, string> => {
+      const found = new Map<string, string>()
+      for (const { id, title, enabled } of ctx.keymap.commands()) {
+        if (id && (typeof enabled === "function" ? enabled() : enabled !== false)) found.set(id, title ?? id)
+      }
+      return found
+    }
+    const canRun = (id: string): boolean => titles().has(id)
+    const startLeader = (): void => {
+      show({ ev: "leader", all: choices(LEADER, titles()) })
+    }
+    const follow = (key: string): void => {
+      if (screen.ev !== "leader") return
+      const { all, group } = screen
+      if (key === "backspace") return show(group ? { ev: "leader", all } : { ev: "read" })
+      const chosen = choose(group?.items ?? all, key)
+      // Another key leaves the list open to look again
+      if (!chosen) return
+      if ("items" in chosen) return show({ ev: "leader", all, group: chosen })
+      run(chosen.id, chosen.types)
+      if (chosen.twice) ctx.keymap.dispatch(chosen.id)
+    }
+
     // ── Keys ────────────────────────────────────────────────────────
     const press = (key: string): void => {
       const twice = first && key === "g"
@@ -425,6 +538,9 @@ export default Plugin.define({
       if (screen.ev === "help") return show({ ev: "read" })
       if (key === "escape") return show({ ev: "read" })
       if (screen.ev === "hints") return chooseHint(key)
+      if (screen.ev === "leader") return follow(key)
+      if (key === "space") return startLeader()
+      if (!inSession() && !/^[ia:?]$/.test(key)) return
       if (isMotion(key)) return go(key)
       switch (key) {
         case "left":
@@ -462,6 +578,8 @@ export default Plugin.define({
           return hint("cursor")
         case "Y":
           return hint("copy")
+        case ":":
+          return run("command.palette.show", false)
         case "?":
           return show({ ev: "help" })
         case "i":
@@ -472,12 +590,18 @@ export default Plugin.define({
 
     const KEEP = new Set(["escape", "left", "down", "up", "right", "return", "backspace", "delete", "space"])
     const onKey = (event: KeyEvent): void => {
-      if (event.defaultPrevented || event.eventType === "release" || !ready()) return
-      const out = event.name === "escape" || (event.ctrl && event.name === "[")
+      if (event.defaultPrevented || event.eventType === "release") return
       const take = (): void => {
         event.preventDefault()
         event.stopPropagation()
       }
+      // A terminal pane keeps every key but the leader from OpenCode, and there is no leader any more
+      if (event.ctrl && !event.shift && !event.meta && !renderer.currentFocusedEditor && ctx.keymap.shortcuts("pane.focus.left").includes(`ctrl+${event.name}`) && canRun("pane.focus.left")) {
+        take()
+        return ctx.keymap.dispatch("pane.focus.left")
+      }
+      if (!ready()) return
+      const out = event.name === "escape" || (event.ctrl && event.name === "[")
       if (screen.ev === "insert") {
         // Escape also ends shell mode, and the message box can lose the keyboard to something else
         if (!out || shell || !renderer.currentFocusedEditor) return
@@ -503,24 +627,45 @@ export default Plugin.define({
     }
 
     // ── Drawing ─────────────────────────────────────────────────────
-    const paintHelp = (buffer: OptimizedBuffer, { raisedHigh, text, muted, accent }: TuiPalette): void => {
-      const width = Math.min(66, buffer.width - 2)
-      const left = Math.floor((buffer.width - width) / 2)
-      const top = Math.max(0, Math.floor((buffer.height - HELP.length - 4) / 2))
-      const line = (y: number, keys: string, what: string, fg: RGBA): void => {
-        buffer.fillRect(left, y, width, 1, raisedHigh)
-        buffer.drawText(keys, left + 2, y, fg, raisedHigh, TextAttributes.BOLD)
-        buffer.drawText(what.slice(0, width - 14), left + 12, y, text, raisedHigh)
+    /** Everything on screen but the chat, or only what is around the message box while nothing is in front of it. */
+    function* aroundChat(): Generator<Renderable> {
+      const roots: Renderable[] = []
+      if (ctx.keymap.mode.current() !== "base") roots.push(renderer.root)
+      else {
+        for (const badge of badges) {
+          let box: Renderable = badge
+          while (box.parent && box.parent !== renderer.root && !box.parent.getChildren().some((child) => child instanceof ScrollBoxRenderable)) box = box.parent
+          roots.push(box)
+        }
       }
-      line(top, "", "", text)
-      buffer.drawText("Keyboard navigation", left + 2, top, accent, raisedHigh, TextAttributes.BOLD)
-      ;[["Esc", "Leave the message box"] as const, ...HELP].forEach(([keys, what], i) => line(top + 1 + i, keys, what, text))
-      line(top + HELP.length + 2, "", "", muted)
-      buffer.drawText("Any key closes this. /vim turns these keys off", left + 2, top + HELP.length + 2, muted, raisedHigh)
+      while (roots.length) {
+        const node = roots.pop()
+        if (!node?.visible || node === chat) continue
+        yield node
+        for (const child of node.getChildren()) roots.push(child as Renderable)
+      }
+    }
+    const showKeys = (): void => {
+      let changed = false
+      for (const node of aroundChat()) {
+        if (node instanceof TextRenderable && relabel(node, (id) => ctx.keymap.shortcuts(id)[0])) changed = true
+      }
+      if (changed) renderer.requestRender()
     }
 
     const paint = (buffer: OptimizedBuffer): void => {
+      showKeys()
+      if (card && card.visible !== ready()) card.visible = ready()
       if (screen.ev === "insert" || !ready()) return
+      // Another session or the start page has a message box of its own
+      if (renderer.currentFocusedEditor && renderer.currentFocusedEditor !== editor) {
+        hold()
+        renderer.requestRender()
+      }
+      if (inSession()) paintChat(buffer)
+    }
+
+    const paintChat = (buffer: OptimizedBuffer): void => {
       const box = findChat()
       const area = bounds()
       if (!box || !area) return
@@ -531,7 +676,7 @@ export default Plugin.define({
       if (!cursor) {
         cursor = nearestText(rows, { x: 0, y: area.bottom })
         column = cursor?.x ?? 0
-      } else if (next.length === 0 && (cursor.y < area.top || cursor.y > area.bottom || lineStart(rows[cursor.y]) === undefined)) {
+      } else if (!card && next.length === 0 && (cursor.y < area.top || cursor.y > area.bottom || lineStart(rows[cursor.y]) === undefined)) {
         cursor = nearestText(rows, { x: column, y: Math.min(Math.max(cursor.y, area.top), area.bottom) })
       }
       const waiting = next
@@ -539,8 +684,7 @@ export default Plugin.define({
       for (const run of waiting) run()
       if (next.length) renderer.requestRender()
 
-      const colors = palette()
-      const { accent, bg, warning, text, raisedHigh } = colors
+      const { accent, bg, warning, text, raisedHigh } = palette()
       if (screen.ev === "hints") {
         for (const { label, at } of screen.hints) {
           if (!label.startsWith(screen.typed)) continue
@@ -553,13 +697,13 @@ export default Plugin.define({
         buffer.drawText(what, Math.max(0, Math.floor((buffer.width - what.length) / 2)), area.top, text, raisedHigh)
         return
       }
-      if (screen.ev === "help") return paintHelp(buffer, colors)
-      if (!cursor || cursor.y < area.top || cursor.y > area.bottom) return
+      if (!cursor || (card && holds(card, cursor)) || cursor.y < area.top || cursor.y > area.bottom) return
       buffer.drawText(rows[cursor.y]?.[cursor.x] || " ", cursor.x, cursor.y, bg, accent)
     }
 
     renderer.addPostProcessFn(paint)
     renderer.keyInput.prependListener("keypress", onKey)
+    renderer.on("resize", openCard)
 
     ctx.keymap.layer(() => ({
       mode: "global",
@@ -584,10 +728,19 @@ export default Plugin.define({
       ],
     }))
 
+    // Only so that the command palette shows these shortcuts: the mode never comes on, `follow` runs them.
+    // They need the command's own keybind in cli.json to be "none".
+    ctx.keymap.layer(() => ({
+      mode: "opencode-keys.shown",
+      commands: prefs.on === false ? [] : shortcuts().map((shortcut) => ({ ...shortcut, run: () => false as const })),
+    }))
+
     return () => {
       loaded[LOADED] = false
       renderer.removePostProcessFn(paint)
       renderer.keyInput.off("keypress", onKey)
+      renderer.off("resize", openCard)
+      card?.destroyRecursively()
       if (screen.ev !== "insert") compose()
     }
   },

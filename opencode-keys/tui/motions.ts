@@ -122,7 +122,7 @@ export function labels(count: number): string[] {
 }
 
 /** What Shift types on a US keyboard, for key events that only name the key. */
-const SHIFTED: Readonly<Record<string, string>> = { "4": "$", "[": "{", "]": "}", "/": "?" }
+const SHIFTED: Readonly<Record<string, string>> = { "4": "$", "[": "{", "]": "}", "/": "?", ";": ":" }
 
 /** The character a key types, as vim names it. */
 export function typed(key: { readonly name: string; readonly shift: boolean }): string {

@@ -48,6 +48,7 @@ test("the nearest text, labels and shifted keys", () => {
   assert.ok(many.every((label) => label.length === 2))
   assert.deepEqual(labels(2), ["a", "s"])
   assert.equal(typed({ name: "4", shift: true }), "$")
+  assert.equal(typed({ name: ";", shift: true }), ":")
   assert.equal(typed({ name: "g", shift: true }), "G")
   assert.equal(typed({ name: "escape", shift: true }), "escape")
 })

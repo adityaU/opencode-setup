@@ -48,6 +48,9 @@ interface Shape {
   slim?: RGBA
   /** What the boxes around it let show. */
   readonly clip: Rect
+  /** How far to the front it is, and whether it hides what is behind. */
+  readonly layer: number
+  readonly solid: boolean
   /** The filled box it is in. */
   readonly around: Rect | undefined
   /** The columns beside it that hold a bar made of text. */
@@ -70,8 +73,10 @@ function shapeOf(box: BoxRenderable, screen: Rect): Shape | undefined {
   if (box.getChildren().some((child) => child instanceof ImageRenderable)) return undefined
   let clip = screen
   let around: Rect | undefined
+  let layer = box.zIndex
   for (let node = box.parent; node; node = node.parent) {
     if (!node.visible) return undefined
+    layer = Math.max(layer, node.zIndex)
     if (!around && node instanceof BoxRenderable && node.backgroundColor.a > 0 && !(node.x === box.x && node.y === box.y && node.width === box.width && node.height === box.height)) around = rect(node)
     if (node.overflow === "visible") continue
     const { left, right, top, bottom } = rect(node)
@@ -79,7 +84,7 @@ function shapeOf(box: BoxRenderable, screen: Rect): Shape | undefined {
   }
   if (own.bottom < clip.top || own.top > clip.bottom) return undefined
   const bars = box.parent?.getChildren().filter(isBar).map((bar) => bar.x) ?? []
-  return { ...own, clip, around, bars }
+  return { ...own, clip, layer, solid: box.backgroundColor.a === 1, around, bars }
 }
 
 /** Tells of each box with a fill or a line: OpenCode sets theirs after making them, so by the property, and `round` of ours. */
@@ -330,9 +335,9 @@ function slimEnds(screen: Screen, { left, right, top, bottom, clip }: Shape, fil
 }
 
 /** Adds the corners of a box to `cuts`; they are drawn last, as a corner here would look like an edge to the next box. */
-function corners(screen: Screen, shape: Shape, page: RGBA, cuts: (() => void)[]): void {
+function corners(screen: Screen, shape: Shape, page: RGBA, over: readonly Shape[], cuts: (() => void)[]): void {
   const { left, right, top, bottom, clip, around } = shape
-  const free = (x: number, y: number): boolean => holds(clip, x, y) && screen.char(x, y) === SPACE
+  const free = (x: number, y: number): boolean => holds(clip, x, y) && screen.char(x, y) === SPACE && !over.some((box) => holds(box, x, y))
   /** What is above or below, when it isn't more of the box. */
   const beyond = (x: number, y: number, by: number): RGBA | undefined => {
     if (!screen.has(x, y + by)) return undefined
@@ -503,10 +508,12 @@ export function roundScreen(renderer: CliRenderer, palette: () => TuiPalette): (
     for (const shape of shapes) join(screen, shape)
     const cuts: (() => void)[] = []
     const slim = shapes.filter((shape) => shape.slim)
+    // Such as a dialog
+    const front = shapes.filter((shape) => shape.solid && shape.layer > 0)
     for (const shape of shapes) {
       if (shape.slim) slimEnds(screen, shape, shape.slim, page, cuts)
       // What reaches the end of such a box has its corners
-      else if (!slim.some((box) => holds(box, shape.left, shape.top) && holds(box, shape.right, shape.bottom) && (shape.top === box.top || shape.bottom === box.bottom))) corners(screen, shape, page, cuts)
+      else if (!slim.some((box) => holds(box, shape.left, shape.top) && holds(box, shape.right, shape.bottom) && (shape.top === box.top || shape.bottom === box.bottom))) corners(screen, shape, page, front.filter((box) => box.layer > shape.layer), cuts)
     }
     for (const image of shown) {
       fitThumb(image, height)

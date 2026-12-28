@@ -99,7 +99,7 @@ export function isRexAvailable(): boolean {
   return Boolean(findRexBin() && (process.env.REX_BLOCK || process.env.REX_CLIENT || process.env.REX_SERVER))
 }
 
-function findNvimBin(): string {
+export function findNvimBin(): string {
   const envBin = process.env.NVIM_BIN?.trim()
   if (envBin && existsSync(envBin)) return envBin
   const home = os.homedir()
@@ -314,12 +314,10 @@ async function findExistingRexNvim(rex: string, selfBlock: string): Promise<{ re
   const selfEntry = blocks.find((b) => b.block_id === selfBlock)
   const selfWin = selfEntry?.window_id
 
+  // Only in this tab: one in another tab belongs to the OpenCode there
   const candidates = blocks
-    .filter((b) => b.block_id !== selfBlock && (!b.flavor || b.flavor.includes("terminal")))
+    .filter((b) => b.block_id !== selfBlock && selfWin && b.window_id === selfWin && (!b.flavor || b.flavor.includes("terminal")))
     .sort((a, b) => {
-      const aSameWin = selfWin && a.window_id === selfWin ? 0 : 1
-      const bSameWin = selfWin && b.window_id === selfWin ? 0 : 1
-      if (aSameWin !== bSameWin) return aSameWin - bSameWin
       const aNvimLbl = (a.label ?? "").toLowerCase().includes("nvim") ? 0 : 1
       const bNvimLbl = (b.label ?? "").toLowerCase().includes("nvim") ? 0 : 1
       return aNvimLbl - bNvimLbl
@@ -357,7 +355,7 @@ async function openInExistingNvimRpc(nvimBin: string, sock: string, fullPath: st
 
 /**
  * Opens a text/code file in Neovim inside Rex:
- * - Reuses an already-open Neovim pane in this Rex session (preferring the same window) and focuses it.
+ * - Reuses an already-open Neovim pane in this Rex tab and focuses it.
  * - Otherwise spawns a new Rex split beside the current pane running Neovim with `--listen`.
  */
 export async function openTextFileInRexNeovim(

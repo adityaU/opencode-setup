@@ -192,3 +192,16 @@ test("a picture goes beside a short message and above a long one", async () => {
   expect(await message("many words ".repeat(40))).toMatchObject({ beside: false })
   expect(await message("too small now", 40)).toMatchObject({ beside: false })
 })
+
+test("a box behind a dialog doesn't show through it", async () => {
+  const frame = await draw((box, text) => [
+    text(""),
+    box({ backgroundColor: FILL, width: 8 }, [text("  under")]),
+    box({ position: "absolute", zIndex: 10, left: 0, top: 0, width: 12, height: 3, backgroundColor: "#151515" }, [
+      box({ backgroundColor: FILL, height: 1, marginTop: 0 }),
+      box({ height: 1 }),
+      box({ backgroundColor: FILL, height: 1 }),
+    ]),
+  ])
+  expect(frame[1]).toBe("")
+})
