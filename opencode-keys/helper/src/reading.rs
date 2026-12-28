@@ -727,12 +727,12 @@ impl Reading {
 
     /// Scrolls so that the cursor is in view with two lines to spare, where there are any.
     fn reveal(&mut self, onward: bool) {
-        if let (Some(within), Some(row)) = (self.boxed(), self.row()) {
-            // A box in the page first shows the line itself
+        let around = self.row().and_then(|row| Some((row.boxed, self.regions.get(row.boxed?)?.frame)));
+        if let Some((boxed, within)) = around {
+            // A box in the page first shows the line itself. Where the page cuts the box off, the page scrolls.
             let past = |start: f64, end: f64, from: f64, to: f64| (start - from).min(0.0) + (end - to).max(0.0);
             let down = past(self.seen.y, self.seen.bottom(), within.y, within.bottom());
             let right = past(self.seen.x, self.seen.right(), within.x, within.right());
-            let boxed = row.boxed;
             if let Some(area) = within.intersect(self.clip) {
                 if down.abs() >= SLACK {
                     wheel::turn(area, &[], Way::Down(down));
