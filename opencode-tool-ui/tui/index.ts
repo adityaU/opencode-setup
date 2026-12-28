@@ -18,7 +18,7 @@ import {
 } from "./mcp-apps.ts"
 import { makePanel, outdent } from "../../opencode-inline-ui/tui/panel.ts"
 import { renderCompaction } from "./compaction.ts"
-import { createDetails } from "./details.ts"
+import { canOpenPane, createDetails } from "./details.ts"
 import { FOLDS, type TerminalFolds } from "./fold-contract.ts"
 import { foldStep } from "./folds.ts"
 import { installNativeCards, parseNativeRef, readRecords, settleAll } from "./native.ts"
@@ -111,6 +111,7 @@ export default Plugin.define({
       if (key === "detailsPane" && !next.detailsPane) details.close()
       await updatePrefs((draft) => void Object.assign(draft, { [key]: next[key] }))
     }
+    const usesPane = (): boolean => prefs.detailsPane === true && canOpenPane()
     const details = createDetails(ctx, { steps: sessionTools, openTarget, copyText })
 
     // Seed already-completed MCP Apps so we only notify/auto-popout newly completed ones.
@@ -178,7 +179,7 @@ export default Plugin.define({
         openTarget,
         openMcpApp,
         copyText,
-        ...(prefs.detailsPane === true && { pane: details }),
+        ...(usesPane() && { pane: details }),
       })
 
       const compaction = ref && native.compaction(ref)
@@ -199,7 +200,7 @@ export default Plugin.define({
         return box
       }
 
-      if (prefs.detailsPane === true) details.offer(parsed.tools.values(), { syntaxStyle: nodeCtx.syntaxStyle, treeSitterClient: nodeCtx.treeSitterClient })
+      if (usesPane()) details.offer(parsed.tools.values(), nodeCtx.syntaxStyle)
       trimExpanded(expanded, MAX_EXPANDED)
       const { groupMode }: { groupMode: GroupMode } = settings()
       const grouped = groupToolAndReasoningParts(parsed.refs, parsed.tools, parsed.reasonings, prefs.showThoughts !== false, groupMode)
@@ -336,13 +337,13 @@ export default Plugin.define({
         {
           id: "tool-ui.toggle-details",
           title: "Tool UI: Turn the details pane on or off",
-          description: "Input and output of a step in a pane on the right, instead of under it",
+          description: "Input and output of a step in a Rex pane on the right, instead of under it",
           group: "Tool UI",
           palette: true,
           slash: { name: "tools-pane" },
           async run() {
             await change("detailsPane")
-            ctx.ui.toast.show({ message: settings().detailsPane ? "Details pane on: choose a step to see it on the right" : "Details pane off: steps open in the chat", variant: "info", duration: 2500 })
+            ctx.ui.toast.show({ message: settings().detailsPane ? (canOpenPane() ? "Details pane on: choose a step to see it on the right" : "Details pane on, but it only opens in Rex") : "Details pane off: steps open in the chat", variant: "info", duration: 2500 })
           },
         },
         {
@@ -405,7 +406,7 @@ export default Plugin.define({
               if (action !== "raw") return
             }
 
-            if (settings().detailsPane) return details.open(chosen)
+            if (usesPane()) return details.open(chosen)
             const file = classifyTool(chosen).file || filePathFromInput(chosen.input)
             if (file) {
               await openLinkOrFile(ctx, file, currentDirectory(ctx))

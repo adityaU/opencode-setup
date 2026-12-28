@@ -36,7 +36,7 @@ interface Setting {
   readonly idle?: (prefs: Readonly<Preferences>) => boolean
 }
 const SETTINGS: readonly Setting[] = [
-  { key: "detailsPane", title: "Details pane", description: "Input and output of a step in a pane on the right" },
+  { key: "detailsPane", title: "Details pane", description: "Input and output of a step in a Rex pane on the right" },
   { key: "nativeCards", title: "Cards for every model", description: "Off: only for Antigravity" },
   { key: "groupMode", title: "Grouping", description: "Which steps in a row become one line" },
   { key: "showThoughts", title: "Thoughts", description: "Show them among the steps" },

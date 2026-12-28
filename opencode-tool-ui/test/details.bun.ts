@@ -1,11 +1,13 @@
 // The details pane: what it shows of each step, and how the rows in the chat drive it. Needs Bun: npm run test:tui
 // @ts-nocheck
+import net from "node:net"
 import { expect, test } from "bun:test"
 import { SyntaxStyle } from "@opentui/core"
 import { createTestRenderer } from "../../opencode-inline-ui/node_modules/@opentui/core/testing"
 import { createRoot, createSignal } from "solid-js"
 import { resolvePalette } from "../../opencode-inline-ui/tui/theme.ts"
 import { createDetails, stepKey } from "../tui/details.ts"
+import { runPane } from "../tui/pane/pane.ts"
 import { settleAll } from "../tui/native.ts"
 import { renderGroupedToolCards } from "../tui/render.ts"
 import { colorLine, printedFile, sectionsOf, splitDiff } from "../tui/sections.ts"
@@ -83,76 +85,67 @@ test("settings change one at a time", () => {
   expect(changed({ ...INITIAL, groupMode: "none" }, "groupMode").groupMode).toBe("all")
 })
 
-/** The pane with what OpenCode does around it: it opens the slot, gives the keys and takes the pane away. */
-export async function openPane(records, { width = 90, height = 40, shell = undefined } = {}) {
-  const { renderer, renderOnce, captureCharFrame, captureSpans } = await createTestRenderer({ width, height })
-  const [pane, setPane] = createSignal()
-  const layers = []
-  const slots = []
+/** Both ends: the plugin's, and the pane's program on a test screen instead of in Rex. */
+export async function openPane(records, { width = 90, height = 40, shell = undefined, start = undefined } = {}) {
+  const { renderer, renderOnce, captureCharFrame, captureSpans, mockInput } = await createTestRenderer({ width, height })
   const opened = []
   const copied = []
-  let disposePane = () => {}
-  const close = () => (setPane(undefined), disposePane(), layers.splice(0))
+  const toasts = []
+  const panes = { started: 0, open: 0 }
   const ctx = {
     renderer,
     themeMode: "dark",
     location: { directory: "/w" },
     data: { shell: { get: () => shell } },
     client: { shell: { output: async ({ cursor }) => ({ data: { output: "printed\n".slice(cursor), cursor: 8 } }) } },
-    keymap: { layer: (make) => layers.push(make), shortcuts: () => ["ctrl+l"], dispatch() {} },
-    ui: {
-      router: { current: () => ({ type: "session", sessionID: "s" }) },
-      toast: { show() {} },
-      slot: (claim) => (slots.push(claim), () => {}),
-      panel: {
-        current: pane,
-        close,
-        open(name) {
-          createRoot((dispose) => {
-            setPane({ name, sessionID: "s" })
-            const node = slots[0].render({ name, sessionID: "s", width, presentation: "panel", focused: true, focus() {}, close, toggleFullscreen() {} })
-            renderer.root.add(node)
-            disposePane = dispose
-          })
-          return true
-        },
-      },
-    },
+    ui: { router: { current: () => ({ type: "session", sessionID: "s" }) }, toast: { show: ({ message }) => toasts.push(message) } },
   }
   const palette = resolvePalette(undefined, "dark")
   const syntaxStyle = SyntaxStyle.create(renderer.nativeScene)
-  const details = createDetails(ctx, { steps: () => records, openTarget: (target) => opened.push(target), copyText: (text) => copied.push(text) })
-  details.offer(records, { syntaxStyle })
+  const details = createDetails(ctx, {
+    steps: () => records,
+    openTarget: (target) => opened.push(target),
+    copyText: (text) => copied.push(text),
+    start: start ?? (async (socket) => {
+      panes.started++
+      panes.open++
+      runPane(renderer, net.connect(socket), { zoom() {}, quit: () => (panes.open = 0) })
+      return true
+    }),
+  })
+  details.offer(records, syntaxStyle)
   const draw = async () => {
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 8; i++) {
       await renderOnce()
       await Bun.sleep(10)
     }
     return captureCharFrame()
   }
-  const press = (key) => layers.flatMap((make) => make().commands).find(({ bind }) => bind.split(",").includes(key)).run()
-  return { ctx, details, draw, press, palette, syntaxStyle, pane, opened, copied, renderer, captureSpans }
+  const press = async (key, modifiers) => {
+    mockInput.pressKey(key, modifiers)
+    return draw()
+  }
+  return { ctx, details, draw, press, palette, syntaxStyle, panes, opened, copied, toasts, renderer, captureSpans }
 }
 
 const long = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`).join("\n")
 
 test("the pane has the input above the output, which scrolls by itself", async () => {
   const steps = [step("a", "shell", { command: "npm test" }, long), step("b", "shell", { command: "ls" }, "file")]
-  const { details, draw, press, copied, pane } = await openPane(steps)
+  const { details, draw, press, copied, panes } = await openPane(steps)
   details.toggle(steps[0])
   const first = await draw()
   expect(first.indexOf("Command")).toBeLessThan(first.indexOf("Output"))
   expect(first).toContain("line 1 ")
-  press("G".toLowerCase() === "g" ? "shift+g" : "")
-  const end = await draw()
+  const end = await press("G", { shift: true })
   expect(end).toContain("line 200")
   expect(end).toContain("npm test")
-  press("y")
+  await press("y")
   expect(copied).toEqual([long])
-  press("n")
-  expect(await draw()).toContain("file")
-  press("q")
-  expect(pane()).toBe(undefined)
+  expect(await press("n")).toContain("file")
+  expect(details.isShown("b")).toBe(true)
+  await press("q")
+  expect([panes.open, details.isShown("b")]).toEqual([0, false])
 })
 
 test("a long input leaves room for the output, and Tab goes to it", async () => {
@@ -162,9 +155,8 @@ test("a long input leaves room for the output, and Tab goes to it", async () => 
   const first = await draw()
   expect(first).toContain('"a": 1')
   expect(first).toContain("line 5")
-  press("tab")
-  press("shift+g")
-  const end = await draw()
+  await press("\t")
+  const end = await press("G", { shift: true })
   expect(end).toContain("line 200")
   expect(end).toContain('"a": 1')
 })
@@ -174,9 +166,9 @@ test("a running step grows in the pane, at its end", async () => {
   const { details, draw, syntaxStyle } = await openPane([running("line 1")])
   details.toggle(running("line 1"))
   await draw()
-  details.offer([running(long)], { syntaxStyle })
+  details.offer([running(long)], syntaxStyle)
   expect(await draw()).toContain("line 200")
-  details.offer([step("a", "shell", { command: "make" }, `${long}\nthe end`)], { syntaxStyle })
+  details.offer([step("a", "shell", { command: "make" }, `${long}\nthe end`)], syntaxStyle)
   expect(await draw()).toContain("Output")
 })
 
@@ -194,23 +186,36 @@ test("a running command shows what it printed so far, also one in the background
 
 test("a click on a step shows it, marks it, and a second click closes the pane", async () => {
   const steps = [step("a", "shell", { command: "ls" }, "file")]
-  const { ctx, details, palette, syntaxStyle, pane } = await openPane(steps)
+  const { ctx, details, draw, palette, syntaxStyle, panes } = await openPane(steps)
   const env = { ctx, palette, syntaxStyle, expanded: new Map(), uiState: new Map(), scope: "s", openTarget() {}, copyText() {}, pane: details }
   const card = renderGroupedToolCards(env, [{ kind: "tool", item: steps[0] }])
   const row = () => card.getChildren()[0].getChildren()
   const click = () => row()[0].processMouseEvent?.({ type: "up", stopPropagation() {}, propagationStopped: false })
   expect(row()).toHaveLength(1)
   details.toggle(steps[0])
-  expect(pane()?.name).toBe("step-details")
   expect(details.isShown("a")).toBe(true)
   // The same pane goes on to another step
   details.toggle(step("b", "shell", { command: "pwd" }, "/w"))
-  expect([details.isShown("a"), details.isShown("b"), pane()?.name]).toEqual([false, true, "step-details"])
+  expect([details.isShown("a"), details.isShown("b")]).toEqual([false, true])
+  await draw()
   details.open(steps[0])
+  await draw()
+  expect(panes).toEqual({ started: 1, open: 1 })
   // What it did isn't under the row too
   expect(row()).toHaveLength(1)
   expect(row()[0].backgroundColor.a).toBe(1)
   details.toggle(steps[0])
   expect(details.isShown("a")).toBe(false)
   expect(row()[0].backgroundColor.a).toBe(0)
+  await draw()
+  expect(panes.open).toBe(0)
+})
+
+test("a pane that can't start says so, and marks no step", async () => {
+  const steps = [step("a", "shell", { command: "ls" }, "file")]
+  const { details, draw, toasts } = await openPane(steps, { start: async () => false })
+  details.open(steps[0])
+  await draw()
+  expect(details.isShown("a")).toBe(false)
+  expect(toasts).toEqual(["The details pane didn't open"])
 })

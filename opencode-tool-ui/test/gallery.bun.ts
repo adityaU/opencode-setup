@@ -1,4 +1,4 @@
-// Tool cards, closed and open, on an HTML page: BUN_BE_BUN=1 opencode run --preload ./test/solid.bun.ts test/gallery.bun.ts OUT.html [WIDTH]
+// Tool cards, closed and open, on an HTML page: BUN_BE_BUN=1 opencode run --preload ./tui/pane/modules.ts test/gallery.bun.ts OUT.html [WIDTH]
 // @ts-nocheck
 import { writePage } from "../../opencode-inline-ui/test/page.bun.ts"
 import { renderCompaction } from "../tui/compaction.ts"
