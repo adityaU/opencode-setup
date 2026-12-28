@@ -26,9 +26,13 @@ type HelperEvent =
   | { ev: "edge"; toward: Toward }
   /** Ctrl+L on Web, where the app has a use of its own for it. */
   | { ev: "cross"; toward: Toward }
+  /** Space as the first key after a click, which the app keeps from plugins. */
+  | { ev: "space" }
   | { ev: "resize"; pane: "sidebar" | "main" | "side"; wider: boolean }
   | { ev: "copy"; text: string }
   | { ev: "escape" }
+  /** The message box got the keyboard and nobody asked for it, or its window came back from another app. */
+  | { ev: "focus"; clicked: boolean }
   | { ev: "held"; keys: Modifier[] }
   | { ev: "shortcuts"; chips: { at: Area; keys: string }[]; rows: Row[]; neovim: Row[]; pane: Area | null }
   | { ev: "note"; message: string }
@@ -55,6 +59,12 @@ const PAGE_HELPER = "https://opencode-keys.invalid/"
 const PICKER_MS = 300
 /** Escape can arrive both as a key and from the helper; within this it is the same press. */
 const ESCAPE_MS = 250
+/** Writing was asked for: what comes by then belongs to it, such as a new session. */
+const ASKED_MS = 1500
+/** The window and the message box lose and get the keyboard together, one a moment after the other. */
+const TOGETHER_MS = 300
+/** The app may insist on the message box; after this many times in a second it gets it. */
+const MOST_BOUNCES = 4
 /** What one key press adds to a pane. */
 const RESIZE_STEP = 40
 
@@ -86,7 +96,7 @@ const HELP: [keys: string, what: string][] = [
   ["s", "Put the cursor anywhere by its letters"],
   ["Y", "Copy any text by its letters"],
   [":", "Open the command palette"],
-  ["Space", "Show all shortcuts, by group"],
+  ["Space", "Show all shortcuts, by group. Backspace goes back"],
   ["Ctrl+H L", "Go to the left, right pane, in any mode"],
 ]
 const HELP_MAC: typeof HELP = [
@@ -195,8 +205,17 @@ export default plugin.defineWindow((ctx) => {
   let neovim: Row[] = []
   /** The last move between columns began in the message box. */
   let typed = false
-  /** A menu opened from normal mode goes back to it. */
-  let returns = false
+  /** When writing was last asked for, by a key or the mode label. */
+  let asked = -Infinity
+  /** When insert mode last ended by losing the keyboard, and what took it then: a menu, or another window. */
+  let stopped = -Infinity
+  let resumes: "menu" | "window" | undefined
+  let routed = Sessions.Routed()?.id
+  /** Since when none is open. */
+  let unrouted: number | undefined
+  let front = true
+  let returned = -Infinity
+  let bounces: number[] = []
 
   /** The label beside the model, and the hint in an empty message box. */
   const mode = (on: Screen): [name: string, fill: Color, hint: string] => {
@@ -239,8 +258,27 @@ export default plugin.defineWindow((ctx) => {
     if (!Composer.Focused() || Composer.Composing() || Composer.Picker()) return false
     if (System.Now() - pickerClosed < PICKER_MS) return false
     // Losing the keyboard tells the helper; see `FocusChanged`
+    asked = -Infinity
     Layout.Focus(SINK)
     return true
+  }
+
+  const isAsked = () => System.Now() - asked < ASKED_MS
+
+  /** The message box has the keyboard. Normal mode stays, unless that was for writing. */
+  const focused = (clicked: boolean) => {
+    if (!Composer.Focused() || Composer.Composing()) return
+    const menu = resumes === "menu" && (Composer.Picker() || System.Now() - pickerClosed < PICKER_MS)
+    const now = System.Now()
+    bounces = bounces.filter((at) => now - at < 1000)
+    if (clicked || menu || isAsked() || bounces.length >= MOST_BOUNCES) {
+      resumes = undefined
+      if (screen.ev !== "insert") show({ ev: "insert" })
+      return
+    }
+    bounces.push(now)
+    if (screen.ev === "insert") show({ ev: "idle" })
+    Layout.Focus(SINK)
   }
 
   const receive = (line: string) => {
@@ -260,11 +298,17 @@ export default plugin.defineWindow((ctx) => {
       else if (System.Now() - escaped > ESCAPE_MS) cancel()
       return
     }
+    if (event.ev === "focus") return focused(event.clicked)
     if (event.ev === "held") return hold(event.keys)
     if (event.ev === "shortcuts") {
       // It may answer after the keys are up again
       if (held.length) shortcuts = event
       return changed.Fire()
+    }
+    if (event.ev === "space") {
+      if (Composer.Focused() || catching(screen)) return
+      Layout.Focus(SINK)
+      return press("space")
     }
     if (event.ev === "cross") return void cross(event.toward)
     if (event.ev === "terminal") return enterTerminal(event.id)
@@ -413,7 +457,7 @@ export default plugin.defineWindow((ctx) => {
 
   /** Tells the helper which mode it is. In insert mode it also tells of Escape, which never reaches a plugin from the message box. */
   const follow = (typing: boolean) =>
-    helper?.send(`${JSON.stringify(typing ? { op: "insert" } : { op: "normal", width })}\n`)
+    helper?.send(`${JSON.stringify(typing ? { op: "insert", asked: isAsked() } : { op: "normal", width })}\n`)
 
   const hints = (kind: Pick) => {
     pick = kind
@@ -423,7 +467,9 @@ export default plugin.defineWindow((ctx) => {
 
   const compose = () => {
     // On a page without a message box the keyboard stays
-    if (Composer.Active()) Composer.Focus()
+    if (!Composer.Active()) return
+    asked = System.Now()
+    Composer.Focus()
   }
 
   /** To the column beside this one. Neovim moves between its own splits, and hands over at its edge. */
@@ -463,7 +509,6 @@ export default plugin.defineWindow((ctx) => {
   const run = (id: string, types = false) => {
     if (covers(screen)) uncover()
     if (types) compose()
-    else if (!Composer.Focused()) returns = true
     try {
       if (Commands.Run(id)) return
     } catch {
@@ -601,23 +646,42 @@ export default plugin.defineWindow((ctx) => {
 
   Composer.PickerChanged.Connect((open) => {
     if (!open) pickerClosed = System.Now()
+    // One opened while writing goes back to that
+    else resumes = screen.ev === "insert" || System.Now() - stopped < TOGETHER_MS ? "menu" : undefined
   })
   Composer.FocusChanged.Connect((on) => {
-    if (on && returns) {
-      returns = false
-      // The app gives the message box the keyboard as its menus close, and tells of the menu after that
-      task.spawn(async () => {
-        await task.wait(0.02)
-        if (System.Now() - pickerClosed < PICKER_MS) Layout.Focus(SINK)
-      })
-    }
     if (!on && broken) return
+    if (!on && screen.ev === "insert") stopped = System.Now()
+    // The window came back; whether from another app is told in a moment
+    const back = on && resumes === "window" && (!front || System.Now() - returned < TOGETHER_MS)
+    if (back) asked = System.Now()
     // A new helper is told the mode as it starts, and a move between columns tells it itself
     if (helper?.alive()) void ((!on && screen.ev === "wait") || follow(on))
     else if (!broken) start()
     windows = false
-    if (on) show({ ev: "insert" })
-    else if (screen.ev === "insert") show({ ev: "idle" })
+    if (on) {
+      // Else the helper tells whether it was a click
+      if (broken || !helper?.alive() || isAsked()) show({ ev: "insert" })
+      if (back) asked = -Infinity
+    } else if (screen.ev === "insert") show({ ev: "idle" })
+  })
+  Sessions.RoutedChanged.Connect((session) => {
+    if (!session) {
+      unrouted ??= System.Now()
+      return
+    }
+    // Between two sessions there can be none for a moment, and Desktop also says so as it draws. A new session has
+    // none until its first message, which must not end the writing.
+    const moved = routed !== session.id && (unrouted === undefined || System.Now() - unrouted < TOGETHER_MS)
+    routed = session.id
+    unrouted = undefined
+    if (moved && screen.ev === "insert" && !isAsked()) focused(false)
+  })
+  ctx.FocusChanged.Connect((on) => {
+    front = on
+    if (on) returned = System.Now()
+    else if (screen.ev === "insert" || System.Now() - stopped < TOGETHER_MS) resumes = "window"
+    if (helper?.alive()) send({ op: on ? "return" : "blur" })
   })
   start()
 
@@ -682,6 +746,10 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
+  /** Such a list in the middle of the window, above the message box. */
+  const more = (title: string, rows: Row[]) =>
+    ui.row({ key: "rows", pin: { left: 0, right: 0, bottom: 170 }, justify: "center" }, [listing(title, rows, width - 48)])
+
   const overlay = (height: number) => {
     if (!shortcuts) return []
     const { neovim, pane } = shortcuts
@@ -691,9 +759,7 @@ export default plugin.defineWindow((ctx) => {
     const [left, top, w, h] = pane ?? [0, 0, width, height]
     return [
       ...keycaps(height),
-      ...(rows.length
-        ? [ui.row({ key: "rows", pin: { left: 0, right: 0, bottom: 170 }, justify: "center" }, [listing(`More with ${with_}`, rows, width - 48)])]
-        : []),
+      ...(rows.length ? [more(`More with ${with_}`, rows)] : []),
       ...(neovim.length
         ? [
             ui.row({ key: "neovim", pin: { left, bottom: Math.max(0, height - top - h) + 12 }, w, justify: "center" }, [
@@ -704,31 +770,13 @@ export default plugin.defineWindow((ctx) => {
     ]
   }
 
-  /** The keys that can follow Space, at the bottom of the window. */
+  /** The keys that can follow Space, as the ones that can follow ⌘ or ⌃ while it is held. */
   const leader = (group: Group | undefined) => {
-    const list = entries(group)
-    const columns = Math.max(1, Math.min(4, Math.floor((width - 32) / 220)))
-    const length = Math.max(Math.ceil(list.length / columns), Math.min(list.length, 4))
-    return ui.row({ key: "leader", pin: { left: 16, right: 16, bottom: 16 } }, [
-      ui.col(CARD, { w: "full", label: "Shortcuts after Space" }, [
-        ui.row({ justify: "between", w: "full" }, [
-          ui.text(group ? `Space ${group.key}  ${group.name}` : "Space", { size: 14, weight: "semibold", color: "text-strong" }),
-          ui.text(group ? "Backspace goes back · Esc closes" : "Esc closes", { size: 12, color: "text-weak" }),
-        ]),
-        ui.row({ gap: 16, align: "start", w: "full" }, [
-          ...Array.from({ length: Math.ceil(list.length / length) }, (_, column) =>
-            ui.col({ key: `c-${column}`, gap: 6, grow: 1, w: 0 }, [
-              ...list.slice(column * length, (column + 1) * length).map((entry) =>
-                ui.row({ key: entry.key, gap: 10, align: "center", w: "full" }, [
-                  ui.text(entry.key === "space" ? "␣" : entry.key, { size: 13, mono: true, weight: "semibold", color: "accent", w: 26 }),
-                  ui.text(isGroup(entry) ? `+${entry.name}` : entry.name, { size: 13, color: isGroup(entry) ? "status-info" : "text-base", truncate: true, grow: 1 }),
-                ]),
-              ),
-            ]),
-          ),
-        ]),
-      ]),
-    ])
+    const rows = entries(group).map((entry) => ({
+      keys: entry.key === "space" ? "␣" : entry.key,
+      title: isGroup(entry) ? `${entry.name}…` : entry.name,
+    }))
+    return more(group ? `${group.name}: more with Space ${group.key}` : "More with Space", rows)
   }
 
   // OpenCode's own stop shortcut is Escape until the user moves it in Settings > Shortcuts

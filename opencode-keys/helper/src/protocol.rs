@@ -24,6 +24,10 @@ pub enum Toward {
     Right,
 }
 
+const fn yes() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Request {
@@ -44,8 +48,15 @@ pub enum Request {
     Normal {
         width: f64,
     },
-    /// The message box has the keyboard: shows nothing, and tells when Escape is pressed.
-    Insert,
+    /// The message box has the keyboard: shows nothing, and tells when Escape is pressed. Unless it was `asked`
+    /// for, also tells whether a click put it there.
+    Insert {
+        #[serde(default = "yes")]
+        asked: bool,
+    },
+    /// The window lost the keyboard, or has it again.
+    Blur,
+    Return,
     /// Goes to the column beside this one. The sidebar starts at `session`, the open one.
     Pane {
         toward: Toward,
@@ -169,6 +180,13 @@ pub enum Event {
     Copy {
         text: String,
     },
+    /// The message box got the keyboard by itself, or its window came back from another app.
+    Focus {
+        /// By a click in the box.
+        clicked: bool,
+    },
+    /// Space was the first key after a click, which the app keeps from plugins.
+    Space,
     /// ⌘ or ⌃ is held by itself, or no longer when empty.
     Held {
         keys: Vec<Modifier>,

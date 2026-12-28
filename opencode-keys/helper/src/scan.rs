@@ -290,6 +290,28 @@ pub fn focused_field(app: &AXUIElement) -> Option<Field> {
     })
 }
 
+/// Whether what has the keyboard does something of its own on Space, such as a button or a text field.
+pub fn uses_space(app: &AXUIElement) -> bool {
+    const ROLES: [&str; 8] =
+        ["AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuItem", "AXTextField", "AXTextArea", "AXSlider"];
+    let focused = app.element_attribute("AXFocusedUIElement").ok().flatten();
+    let role = focused.and_then(|element| element.string_attribute("AXRole").ok().flatten());
+    role.is_some_and(|role| ROLES.contains(&role.as_str()))
+}
+
+/// The message box, with its buttons, while the keyboard is in it.
+pub fn composer(app: &AXUIElement) -> Option<Rect> {
+    const LEVELS: usize = 12;
+    let mut element = app.element_attribute("AXFocusedUIElement").ok()??;
+    for _ in 0..LEVELS {
+        if element.string_attribute("AXIdentifier").ok().flatten().as_deref() == Some("composer") {
+            return element.rect_attribute("AXFrame").ok()?.map(rect);
+        }
+        element = element.element_attribute("AXParent").ok()??;
+    }
+    None
+}
+
 fn terminal_around(mut element: AXUIElement) -> Option<String> {
     const LEVELS: usize = 4;
     for _ in 0..LEVELS {

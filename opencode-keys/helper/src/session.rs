@@ -1,6 +1,7 @@
 //! Which mode the keys are in, and what each does.
 
 use crate::chord::Chord;
+use crate::clicks;
 use crate::escape::Watch;
 use crate::geometry::Rect;
 use crate::labels::labels;
@@ -9,6 +10,7 @@ use crate::protocol::{Event, Field, Hint, Pick, Request, Toward};
 use crate::reading::{Frame, Outcome, Reading, Start};
 use crate::scan::{self, Click, Pane, Region, Scan, Text, Want};
 use crate::shortcuts::Wanted;
+use crate::space;
 use crate::typing;
 use axuielement::AXUIElement;
 use std::time::{Duration, Instant};
@@ -62,7 +64,10 @@ pub struct Session<E: FnMut(&Event)> {
     app: AXUIElement,
     pid: i32,
     escape: Watch,
+    space: space::Watch,
     emit: E,
+    /// Another app came in front.
+    left: bool,
     /// What the plugin shows now.
     shown: Option<Event>,
     width: f64,
@@ -83,14 +88,16 @@ pub struct Session<E: FnMut(&Event)> {
 }
 
 impl<E: FnMut(&Event)> Session<E> {
-    pub fn new(app: AXUIElement, pid: i32, escape: Watch, emit: E) -> Self {
+    pub fn new(app: AXUIElement, pid: i32, escape: Watch, space: space::Watch, emit: E) -> Self {
         // The app starts building its tree on the first look, so the first real one is quick.
         let _ = scan::scan(&app, Want::Regions);
         Self {
             app,
             pid,
             escape,
+            space,
             emit,
+            left: false,
             shown: None,
             width: 0.0,
             mode: Mode::Off,
@@ -117,15 +124,31 @@ impl<E: FnMut(&Event)> Session<E> {
 
     pub fn handle(&mut self, request: Request) {
         match request {
-            Request::Insert => {
+            Request::Insert { asked } => {
                 self.escape.set(true);
+                self.space.set(false);
                 if let Mode::Read(Some(on)) = std::mem::replace(&mut self.mode, Mode::Off) {
                     self.parked = Some(on);
                 }
                 self.shown = None;
+                if !asked {
+                    self.tell_focus();
+                }
+            }
+            Request::Blur => {
+                /// By then another app is in front, if one will be. Panels such as a clipboard list don't take it.
+                const SWITCHED: Duration = Duration::from_millis(80);
+                std::thread::sleep(SWITCHED);
+                self.left = !self.in_front();
+            }
+            Request::Return => {
+                if std::mem::take(&mut self.left) {
+                    self.tell_focus();
+                }
             }
             Request::Normal { width } => {
                 self.escape.set(false);
+                self.space.set(true);
                 self.width = width;
                 if matches!(self.mode, Mode::Off) {
                     self.enter(Pane::Main);
@@ -162,6 +185,11 @@ impl<E: FnMut(&Event)> Session<E> {
 
     fn in_front(&self) -> bool {
         in_front(&self.app)
+    }
+
+    fn tell_focus(&mut self) {
+        let clicked = clicks::is_fresh() && scan::composer(&self.app).is_some_and(clicks::was_in);
+        (self.emit)(&Event::Focus { clicked });
     }
 
     /// Only once per change, so a resting cursor sends nothing.

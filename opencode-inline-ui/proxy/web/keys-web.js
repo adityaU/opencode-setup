@@ -921,6 +921,9 @@
   let mouse = null
   window.addEventListener("pointermove", (ev) => ev.isTrusted && (mouse = { x: ev.clientX, y: ev.clientY }), { capture: true, passive: true })
 
+  let click = null
+  window.addEventListener("pointerdown", (ev) => ev.isTrusted && (click = { x: ev.clientX, y: ev.clientY, at: performance.now(), fresh: true }), { capture: true, passive: true })
+
   function point(type, x, y) {
     const button = type === "pointermove" ? -1 : 0
     const buttons = type === "pointerdown" ? 1 : 0
@@ -1050,7 +1053,16 @@
         case "insert":
           mode = "insert"
           hints = null
-          return reader.leave()
+          reader.leave()
+          return request.asked === false && tellFocus()
+        case "blur":
+          left = performance.now()
+          return
+        case "return":
+          // Lists of the system, such as a clipboard's, take the keyboard only for a moment
+          if (hidden || performance.now() - left > AWAY) tellFocus()
+          hidden = false
+          return
         case "normal":
           mode = "normal"
           return reader.enter()
@@ -1079,12 +1091,39 @@
       }
     }
 
+    /** Another app had the keyboard for this long, in milliseconds. */
+    const AWAY = 5000
+    let left = 0
+    let hidden = false
+    const cover = () => document.hidden && (hidden = true)
+    document.addEventListener("visibilitychange", cover)
+
+    /** Whether a click in the message box gave it the keyboard. */
+    function tellFocus() {
+      const all = document.querySelector("#composer")
+      const clicked = Boolean(click && all && performance.now() - click.at < 600 && meet(box(all), { x: click.x, y: click.y, w: 1, h: 1 }))
+      emit({ ev: "focus", clicked })
+    }
+
+    const inPart = ({ x, y }) => ["main", "side"].some((pane) => {
+      const part = partOf(pane)
+      return part !== null && meet(box(part), { x, y, w: 1, h: 1 }) !== null
+    })
+
     /** The message box keeps Escape to itself, and the app Ctrl+L, so the plugin hears of them from here. */
     const overhear = (ev) => {
       if (ev.key === "l" && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.isTrusted && (mode === "insert" || (mode === "normal" && !elsewhere()))) {
         ev.preventDefault()
         ev.stopImmediatePropagation()
         return emit({ ev: "cross", toward: "right" })
+      }
+      // After a click in the chat the app has the keyboard, and it gives plugins no plain Space
+      const first = click?.fresh
+      if (click) click.fresh = false
+      if (first && ev.key === " " && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.isTrusted && mode === "normal" && !elsewhere() && inPart(click)) {
+        ev.preventDefault()
+        ev.stopImmediatePropagation()
+        return emit({ ev: "space" })
       }
       if (ev.key === "Escape" && ev.isTrusted && !ev.isComposing && (mode === "insert" || elsewhere())) emit({ ev: "escape" })
     }
@@ -1103,6 +1142,7 @@
       },
       stop() {
         window.removeEventListener("keydown", overhear, true)
+        document.removeEventListener("visibilitychange", cover)
         reader.stop()
       },
     }
