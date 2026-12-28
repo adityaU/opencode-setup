@@ -5,9 +5,12 @@
 //! ```
 
 mod api;
+mod complete;
 mod diff;
 mod ids;
+mod index;
 mod protocol;
+mod rex;
 mod serve;
 mod session;
 mod sse;

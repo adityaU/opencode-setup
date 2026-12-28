@@ -1,8 +1,11 @@
 //! JSON lines exchanged with the Neovim plugin over the job's stdio.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::complete::Ask;
 use crate::diff::Hunk;
 use crate::ids::{Activity, Direction, SessionId};
 
@@ -17,7 +20,7 @@ pub struct Envelope {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// Attach `path` (optionally a line range) to the session's Desktop message box.
+    /// Attach `path` (optionally a line range) to the session's message box.
     Mention {
         path: String,
         from: Option<u32>,
@@ -36,8 +39,16 @@ pub enum Request {
     Focus { file: Option<String>, line: Option<u32> },
     /// The answer to an agent tool request.
     Respond { request: String, result: Value },
+    /// Look again for the `OpenCode` in this Rex tab; Neovim got the keyboard.
+    Locate,
     /// Recent sessions for the picker.
     Sessions,
+    /// A suggestion for the code at the cursor.
+    Complete(Ask),
+    /// The user opened this file: get its project's index ready.
+    Warm { path: PathBuf },
+    /// The user saved this file.
+    Saved { path: PathBuf },
     /// Talk to another session from now on.
     Bind { session: SessionId },
 }
@@ -47,7 +58,8 @@ pub enum Request {
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event<'a> {
     Reply { id: u64, ok: bool, data: Value },
-    Connected { session: Option<&'a SessionId>, server: &'a str, instance: &'a str },
+    /// `tui` is the Rex block of the terminal app it is linked to, if that is how it is.
+    Connected { session: Option<&'a SessionId>, server: &'a str, instance: &'a str, tui: Option<&'a str> },
     Status { state: Activity },
     Edited { files: Vec<String> },
     Turn { hunks: Vec<Hunk> },

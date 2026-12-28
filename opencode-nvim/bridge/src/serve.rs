@@ -2,6 +2,8 @@
 //! stdin; the session's live events and the agent's `nvim_*` tool calls leave on stdout.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -10,13 +12,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdout};
 
 use crate::api::{Error, Server};
+use crate::complete::Completer;
 use crate::diff;
 use crate::ids::{Activity, Direction, SessionId};
 use crate::protocol::{Envelope, Event, Level, Request};
+use crate::rex::{self, Pane};
 use crate::session;
 use crate::sse::Frames;
 
 const HEARTBEAT: Duration = Duration::from_secs(20);
+/// How often the terminal apps in Rex are looked at, for one that opened, closed or changed its session.
+const FOLLOW: Duration = Duration::from_secs(1);
 
 const EDIT_TOOLS: [&str; 7] = ["edit", "write", "multiedit", "apply_patch", "patch", "acp_edit_file", "acp_write_file"];
 
@@ -25,11 +31,23 @@ pub struct Options {
     pub cwd: String,
 }
 
+/// Follows the terminal app in Neovim's own Rex tab. Off when Neovim runs in one of `OpenCode`'s
+/// terminals, or the user picked a session.
+struct Follow {
+    pane: Pane,
+    /// The block of the app it is linked to.
+    app: Option<String>,
+    /// What the apps' files said last.
+    known: u64,
+}
+
 struct Bridge {
-    server: Server,
+    server: Arc<Server>,
+    completer: Completer,
     session: Option<SessionId>,
     /// The pty id of the session's terminal tab this Neovim runs in.
     terminal: Option<String>,
+    follow: Option<Follow>,
     /// The session's workspace folder: which plugin instance answers its RPCs.
     directory: Option<String>,
     pid: u32,
@@ -43,13 +61,15 @@ struct Bridge {
 }
 
 pub async fn run(options: Options) -> Result<(), Error> {
-    let server = Server::discover().await?;
+    let server = Arc::new(Server::discover().await?);
     let found = session::discover(&server, options.pid).await;
     let (session, terminal) = found.map_or((None, None), |found| (Some(found.session), found.terminal));
     let mut bridge = Bridge {
+        completer: Completer::new(Arc::clone(&server)),
         server,
         session,
         terminal,
+        follow: None,
         pid: options.pid,
         directory: None,
         instance: options.pid.to_string(),
@@ -60,8 +80,11 @@ pub async fn run(options: Options) -> Result<(), Error> {
     };
     if let Some(session) = &bridge.session {
         bridge.directory = bridge.server.directory(session).await;
+    } else {
+        bridge.follow = Pane::of(options.pid).await.map(|pane| Follow { pane, app: None, known: 0 });
     }
     bridge.announce().await;
+    bridge.locate(true).await;
 
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut backoff = Duration::from_millis(500);
@@ -83,6 +106,8 @@ pub async fn run(options: Options) -> Result<(), Error> {
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
+        let mut following = tokio::time::interval(FOLLOW);
+        following.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 line = stdin.next_line() => if let Ok(Some(line)) = line {
@@ -105,7 +130,13 @@ pub async fn run(options: Options) -> Result<(), Error> {
                     _ => break,
                 },
                 () = &mut retry, if stream.is_none() => break,
-                _ = heartbeat.tick(), if stream.is_some() => bridge.attach().await,
+                _ = heartbeat.tick(), if stream.is_some() => {
+                    bridge.attach().await;
+                    // Panes also move between tabs
+                    bridge.locate(true).await;
+                },
+                done = bridge.completer.next() => bridge.reply(done.id, done.result).await,
+                _ = following.tick(), if bridge.follow.is_some() => bridge.locate(false).await,
             }
         }
         tokio::time::sleep(backoff).await;
@@ -130,6 +161,7 @@ impl Bridge {
             session: self.session.as_ref(),
             server: self.server.base(),
             instance: &self.instance,
+            tui: self.tui(),
         };
         let Ok(mut line) = serde_json::to_vec(&event) else {
             return;
@@ -140,6 +172,46 @@ impl Bridge {
         self.attach().await;
     }
 
+    /// The Rex block of the terminal app this Neovim is linked to.
+    fn tui(&self) -> Option<&str> {
+        self.follow.as_ref()?.app.as_deref()
+    }
+
+    /// Links to the session of the terminal app in this Rex tab. Rex is only asked when an app's file
+    /// changed, or with `force`.
+    async fn locate(&mut self, force: bool) {
+        let Some(follow) = &mut self.follow else {
+            return;
+        };
+        let apps = rex::apps().await;
+        let mut hasher = DefaultHasher::new();
+        apps.hash(&mut hasher);
+        let known = hasher.finish();
+        if known == follow.known && !force {
+            return;
+        }
+        follow.known = known;
+        let (app, session, directory) = match follow.pane.beside(apps).await {
+            Some(app) => (Some(app.block), app.session, app.directory),
+            None => (None, None, None),
+        };
+        if app == follow.app && session == self.session {
+            return;
+        }
+        self.detach().await;
+        if let Some(follow) = &mut self.follow {
+            follow.app = app;
+        }
+        self.directory = match &session {
+            Some(session) => self.server.directory(session).await.or(directory),
+            None => directory,
+        };
+        self.session = session;
+        self.calls.clear();
+        self.turn_hunks.clear();
+        self.announce().await;
+    }
+
     async fn call(&self, method: &str, input: &Value) -> Result<Value, Error> {
         self.server.rpc(method, self.directory.as_deref(), input).await
     }
@@ -148,12 +220,13 @@ impl Bridge {
         let Some(session) = &self.session else {
             return;
         };
-        if self.terminal.is_none() {
+        if self.terminal.is_none() && self.follow.is_none() {
             // OpenCode may list a new terminal only after Neovim has started in it
             self.terminal = session::terminal(&self.server, session, self.pid).await;
         }
         let input = json!({
             "sessionID": session, "instance": self.instance, "cwd": self.cwd, "terminal": self.terminal,
+            "tui": self.tui(), "block": self.follow.as_ref().map(|follow| &follow.pane.block),
         });
         if let Err(err) = self.call("attach", &input).await {
             let message = format!("attach failed: {err} (is the opencode-nvim server plugin enabled?)");
@@ -177,7 +250,20 @@ impl Bridge {
             }
         };
         let id = envelope.id;
-        let result = self.dispatch(envelope.request).await;
+        let result = match envelope.request {
+            // Answered when the model has: the bridge goes on meanwhile
+            Request::Complete(ask) => {
+                if let Some(given_up) = self.completer.start(id, ask) {
+                    self.reply(given_up, Err("superseded".to_owned())).await;
+                }
+                return;
+            }
+            request => self.dispatch(request).await,
+        };
+        self.reply(id, result).await;
+    }
+
+    async fn reply(&mut self, id: u64, result: Result<Value, String>) {
         let event = match result {
             Ok(data) => Event::Reply { id, ok: true, data },
             Err(message) => Event::Reply { id, ok: false, data: Value::String(message) },
@@ -198,6 +284,7 @@ impl Bridge {
             }
             Request::Bind { session } => {
                 self.detach().await;
+                self.follow = None;
                 self.terminal = session::terminal(&self.server, &session, self.pid).await;
                 self.directory = self.server.directory(&session).await;
                 self.session = Some(session);
@@ -205,9 +292,13 @@ impl Bridge {
                 Ok(Value::Null)
             }
             Request::Mention { path, from, to, preview } => {
-                let session = self.bound()?;
+                // A terminal app has a message box on its home screen too, before there is a session
+                let session = match (&self.session, self.tui()) {
+                    (None, Some(_)) => "",
+                    _ => self.bound()?.as_str(),
+                };
                 let input = json!({
-                    "sessionID": session, "instance": self.instance,
+                    "sessionID": session, "instance": self.instance, "tui": self.tui(),
                     "path": path, "from": from, "to": to, "preview": preview,
                 });
                 self.call("mention", &input).await.map_err(text)
@@ -226,6 +317,9 @@ impl Bridge {
                 self.call("navigate", &input).await.map_err(text)
             }
             Request::Resize { wider } => {
+                if let Some(follow) = &self.follow {
+                    return Ok(Value::Bool(follow.pane.resize(wider).await));
+                }
                 let session = self.bound()?;
                 let input = json!({ "sessionID": session, "instance": self.instance, "wider": wider });
                 self.call("resize", &input).await.map_err(text)
@@ -234,6 +328,19 @@ impl Bridge {
                 let session = self.bound()?;
                 let input = json!({ "sessionID": session, "instance": self.instance, "file": file, "line": line });
                 self.call("focus", &input).await.map_err(text)
+            }
+            Request::Warm { path } => {
+                self.completer.warm(&path);
+                Ok(Value::Null)
+            }
+            Request::Saved { path } => {
+                self.completer.saved(path);
+                Ok(Value::Null)
+            }
+            Request::Complete(_) => Err("completions are answered later".to_owned()),
+            Request::Locate => {
+                self.locate(true).await;
+                Ok(Value::Null)
             }
             Request::Respond { request, result } => {
                 let input = json!({ "request": request, "result": result });

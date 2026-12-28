@@ -17,7 +17,7 @@ pub struct Found {
 
 /// `OPENCODE_SESSION_ID`, else the session whose terminal tab is an ancestor of `pid`.
 pub async fn discover(server: &Server, pid: u32) -> Option<Found> {
-    let ancestors = ancestors(pid).await;
+    let ancestors = Processes::read().await.ancestors(pid);
     if let Some(session) = std::env::var("OPENCODE_SESSION_ID").ok().as_deref().and_then(SessionId::parse) {
         let terminal = terminal_of(&terminals(server, &session).await, &ancestors);
         return Some(Found { session, terminal });
@@ -35,7 +35,7 @@ pub async fn discover(server: &Server, pid: u32) -> Option<Found> {
 
 /// The pty id of `session`'s terminal tab that `pid` runs in.
 pub async fn terminal(server: &Server, session: &SessionId, pid: u32) -> Option<String> {
-    terminal_of(&terminals(server, session).await, &ancestors(pid).await)
+    terminal_of(&terminals(server, session).await, &Processes::read().await.ancestors(pid))
 }
 
 fn terminal_of(listed: &[(String, u32)], ancestors: &HashSet<u32>) -> Option<String> {
@@ -78,26 +78,34 @@ async fn terminals(server: &Server, session: &SessionId) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// `pid` and every parent above it.
-async fn ancestors(pid: u32) -> HashSet<u32> {
-    let Ok(output) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().await else {
-        return HashSet::new();
-    };
-    let table = String::from_utf8_lossy(&output.stdout);
-    let parents: HashMap<u32, u32> = table
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().map(str::parse::<u32>);
-            Some((fields.next()?.ok()?, fields.next()?.ok()?))
-        })
-        .collect();
-    let mut chain = HashSet::new();
-    let mut current = pid;
-    while current > 1 && chain.insert(current) {
-        match parents.get(&current) {
-            Some(&parent) => current = parent,
-            None => break,
-        }
+/// Every running process's parent.
+pub struct Processes(HashMap<u32, u32>);
+
+impl Processes {
+    pub async fn read() -> Self {
+        let Ok(output) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().await else {
+            return Self(HashMap::new());
+        };
+        let parents = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace().map(str::parse::<u32>);
+                Some((fields.next()?.ok()?, fields.next()?.ok()?))
+            })
+            .collect();
+        Self(parents)
     }
-    chain
+
+    /// `pid` and every parent above it; nothing when it isn't running.
+    pub fn ancestors(&self, pid: u32) -> HashSet<u32> {
+        let mut chain = HashSet::new();
+        let mut current = pid;
+        while let Some(&parent) = self.0.get(&current) {
+            if current <= 1 || !chain.insert(current) {
+                break;
+            }
+            current = parent;
+        }
+        chain
+    }
 }

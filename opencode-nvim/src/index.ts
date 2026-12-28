@@ -13,6 +13,9 @@ interface Instance {
   readonly instance: string
   cwd?: string
   terminal?: string
+  /** The Rex block of the terminal app it is linked to, and its own. */
+  tui?: string
+  block?: string
   /** Last attach or heartbeat; bridges re-attach every 20 s. */
   heard: number
   file?: string
@@ -56,18 +59,22 @@ export default Plugin.define({
         const instance = asString(input.instance)
         if (!sessionID || !instance) return {}
         const terminal = asString(input.terminal)
+        const tui = asString(input.tui)
+        const block = asString(input.block)
         // Bridges re-attach every 20 s; only a new one counts as the latest touched.
         const known = instances.get(key(sessionID, instance))
         if (known) {
-          const learned = terminal !== undefined && terminal !== known.terminal
+          const learned = (terminal !== undefined && terminal !== known.terminal) || tui !== known.tui
+          known.tui = tui
+          known.block = block
           known.terminal = terminal ?? known.terminal
           known.heard = Date.now()
           // `focus` can come first, and Neovim can start before its terminal is listed
-          if (learned) await registration.events.emit("location", { sessionID, instance, terminal, attached: true })
+          if (learned) await registration.events.emit("location", { sessionID, instance, terminal: known.terminal ?? null, tui: tui ?? null, block: block ?? null, attached: true })
           return {}
         }
-        instances.set(key(sessionID, instance), { sessionID, instance, cwd: asString(input.cwd), terminal, seen: Date.now(), heard: Date.now() })
-        await registration.events.emit("location", { sessionID, instance, terminal: terminal ?? null, attached: true })
+        instances.set(key(sessionID, instance), { sessionID, instance, cwd: asString(input.cwd), terminal, tui, block, seen: Date.now(), heard: Date.now() })
+        await registration.events.emit("location", { sessionID, instance, terminal: terminal ?? null, tui: tui ?? null, block: block ?? null, attached: true })
         return {}
       },
       detach: async (raw) => {
@@ -94,6 +101,8 @@ export default Plugin.define({
           sessionID,
           instance,
           terminal: entry.terminal ?? null,
+          tui: entry.tui ?? null,
+          block: entry.block ?? null,
           file: entry.file ?? null,
           line: entry.line ?? null,
           attached: true,
@@ -104,6 +113,11 @@ export default Plugin.define({
         const input = asRecord(raw)
         const sessionID = asString(input.sessionID)
         const path = asString(input.path)
+        const tui = asString(input.tui)
+        if (path && tui) {
+          await registration.events.emit("tuiMention", { sessionID: sessionID ?? "", tui, path, from: asInt(input.from) ?? null, to: asInt(input.to) ?? null })
+          return {}
+        }
         if (!sessionID || !path) return {}
         await registration.events.emit("mention", {
           sessionID,
@@ -154,9 +168,11 @@ export default Plugin.define({
         const list = [...instances.values()]
           .filter((entry) => entry.sessionID === sessionID)
           .sort((a, b) => b.seen - a.seen)
-          .map(({ instance, file, line, cwd, terminal }) => ({
+          .map(({ instance, file, line, cwd, terminal, tui, block }) => ({
             instance,
             terminal: terminal ?? null,
+            tui: tui ?? null,
+            block: block ?? null,
             file: file ?? null,
             line: line ?? null,
             cwd: cwd ?? null,
@@ -211,7 +227,7 @@ export default Plugin.define({
       if (terminal && !inTerminal) return { error: "No Neovim is attached in that terminal." }
       const target = inTerminal ?? latest(sessionID)
       if (!target) {
-        return { error: "No Neovim is attached to this session. Start Neovim in one of its terminal tabs." }
+        return { error: "No Neovim is attached to this session. Start Neovim in one of its terminal tabs, or beside OpenCode in the same Rex tab." }
       }
       const request = `r${++nextRequest}-${Date.now().toString(36)}`
       const answer = new Promise<unknown>((resolve) => {

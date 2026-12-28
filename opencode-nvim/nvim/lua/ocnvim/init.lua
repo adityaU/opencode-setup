@@ -10,9 +10,11 @@ local uv = vim.uv or vim.loop
 ---@field keymaps? boolean Set the default keymaps (`go`, `goo`, `<C-a>`, `<C-x>`, `<C-h/j/k/l>`).
 ---@field notify? boolean Show turn and permission notifications.
 ---@field quickfix? boolean Fill a quickfix list with each turn's changed hunks.
-M.opts = { keymaps = true, notify = true, quickfix = true }
+---@field complete? ocnvim.CompleteOpts|false Suggestions while typing.
+M.opts = { keymaps = true, notify = true, quickfix = true, complete = {} }
 
----@type { job: integer?, session: string?, instance: string?, server: string?, activity: string, next_id: integer, waiting: table<integer, fun(ok: boolean, data: any)>, partial: string }
+---`tui` is the Rex block of the OpenCode terminal app this Neovim is linked to, in the same tab.
+---@type { job: integer?, session: string?, tui: string?, instance: string?, server: string?, activity: string, next_id: integer, waiting: table<integer, fun(ok: boolean, data: any)>, partial: string }
 M.state = { job = nil, session = nil, instance = nil, server = nil, activity = "idle", next_id = 0, waiting = {}, partial = "" }
 
 local function root()
@@ -74,9 +76,12 @@ end
 
 function handlers.connected(event)
   M.state.session = event.session ~= vim.NIL and event.session or nil
+  M.state.tui = event.tui ~= vim.NIL and event.tui or nil
+  M.state.activity = "idle"
   M.state.instance = event.instance
   M.state.server = event.server
   vim.cmd.redrawstatus()
+  M.report_focus(true)
 end
 
 function handlers.status(event)
@@ -165,6 +170,7 @@ function M.start()
       if M.state.job == job then
         M.state.job = nil
         M.state.session = nil
+        M.state.tui = nil
         vim.cmd.redrawstatus()
       end
     end,
@@ -188,7 +194,7 @@ local function relative(path)
   return path:sub(1, #cwd) == cwd and path:sub(#cwd + 1) or path
 end
 
----Attaches `path` (optionally lines `from`-`to`) to the session's Desktop message box.
+---Attaches `path` (optionally lines `from`-`to`) to the session's message box.
 function M.mention(path, from, to)
   if path == "" then
     return
@@ -297,7 +303,11 @@ function M.pick_session()
 end
 
 local last_focus = ""
-local function report_focus()
+---Tells the session where the cursor is; `again` also when it was told before.
+function M.report_focus(again)
+  if again then
+    last_focus = ""
+  end
   local path = vim.api.nvim_buf_get_name(0)
   if vim.bo.buftype ~= "" or path == "" then
     return
@@ -313,7 +323,8 @@ end
 ---Statusline component: the session's activity, or nothing when not connected.
 function M.statusline()
   if not M.state.session then
-    return ""
+    -- OpenCode is on its home screen
+    return M.state.tui and "○ oc" or ""
   end
   local icons = { idle = "● oc", busy = "◐ oc working", waiting = "◆ oc waiting" }
   return icons[M.state.activity] or "● oc"
@@ -326,6 +337,9 @@ end
 
 ---Hands the keyboard to OpenCode's message box from any split.
 function M.navigate_out()
+  if M.state.tui then
+    return require("ocnvim.nav").rex_focus(M.state.tui)
+  end
   M.request({ op = "navigate", dir = "h" }, report)
 end
 
@@ -407,15 +421,27 @@ function M.setup(opts)
   end
 
   local group = vim.api.nvim_create_augroup("ocnvim", { clear = true })
-  vim.api.nvim_create_autocmd({ "BufEnter", "CursorHold", "FocusGained" }, { group = group, callback = report_focus })
+  vim.api.nvim_create_autocmd({ "BufEnter", "CursorHold", "FocusGained" }, {
+    group = group,
+    callback = function()
+      M.report_focus()
+    end,
+  })
   vim.api.nvim_create_autocmd("FocusGained", {
     group = group,
     callback = function()
-      last_focus = ""
-      report_focus()
+      -- Panes may have moved, or another OpenCode may be beside this one now
+      if vim.env.REX_BLOCK then
+        M.request({ op = "locate" })
+      end
+      M.report_focus(true)
     end,
   })
   vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = M.stop })
+
+  if M.opts.complete then
+    require("ocnvim.complete").setup(M.opts.complete)
+  end
 
   M.start()
 end

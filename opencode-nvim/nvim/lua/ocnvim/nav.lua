@@ -17,13 +17,13 @@ local function rex_bin()
   return nil
 end
 
-local function rex_navigate(dir)
+---Gives a Rex pane the keyboard.
+---@param target string A direction or a block
+function M.rex_focus(target)
   local bin = rex_bin()
-  if not vim.env.REX_BLOCK or not bin then
-    return false
+  if vim.env.REX_BLOCK and bin then
+    vim.system({ bin, "focus", target })
   end
-  vim.system({ bin, "focus", rex_direction[dir] })
-  return true
 end
 
 ---Moves one split in `dir`; from the edge split, OpenCode or Rex takes the keyboard.
@@ -40,13 +40,12 @@ function M.move(dir)
     return
   end
   local oc = require("ocnvim")
-  if oc.state.session then
+  -- One linked to the OpenCode in its Rex tab has Rex's panes around it
+  if oc.state.session and not oc.state.tui then
     oc.request({ op = "navigate", dir = dir })
     return
   end
-  if vim.env.REX_BLOCK then
-    rex_navigate(dir)
-  end
+  M.rex_focus(rex_direction[dir])
 end
 
 ---Ctrl-w < and > across Neovim splits and OpenCode's panes: with nothing beside this split, the pane
@@ -56,7 +55,7 @@ function M.resize(key)
   local count = vim.v.count1
   local alone = vim.fn.winnr("h") == vim.fn.winnr() and vim.fn.winnr("l") == vim.fn.winnr()
   local oc = require("ocnvim")
-  if not alone or not oc.state.session then
+  if not alone or not (oc.state.session or oc.state.tui) then
     vim.cmd(count .. "wincmd " .. key)
     return
   end

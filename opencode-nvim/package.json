@@ -1,16 +1,17 @@
 {
   "name": "opencode-nvim",
   "version": "0.1.0",
-  "description": "Neovim integration for OpenCode Desktop: mentions, ask, agent tools that read and drive your editor, reload, quickfix review, and Ctrl-h/j/k/l navigation with Vim-style keys in OpenCode.",
+  "description": "Neovim integration for OpenCode Desktop and the terminal app in Rex: mentions, ask, agent tools that read and drive your editor, reload, quickfix review, and Ctrl-h/j/k/l navigation with Vim-style keys in OpenCode.",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./tui": "./tui/index.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
-  "files": ["src", "gui"],
+  "files": ["src", "gui", "tui"],
   "scripts": {
-    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit",
+    "typecheck": "../opencode-inline-ui/node_modules/.bin/tsc -p tsconfig.json --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p gui --noEmit && ../opencode-inline-ui/node_modules/.bin/tsc -p tui --noEmit",
     "build:bridge": "cd bridge && cargo build --release"
   }
 }

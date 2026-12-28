@@ -7,13 +7,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::ids::SessionId;
+use crate::ids::{ModelRef, SessionId};
 
 #[derive(Debug)]
 pub enum Error {
     NoServer,
     Http(reqwest::Error),
     Status { path: String, status: u16 },
+    /// A model turned a request down.
+    Model(String),
+    /// The server doesn't know the model, or not yet: it loads its models again after a while without use.
+    UnknownModel(String),
 }
 
 impl fmt::Display for Error {
@@ -22,6 +26,7 @@ impl fmt::Display for Error {
             Self::NoServer => f.write_str("no OpenCode server found (set OCNVIM_SERVER or start `opencode service`)"),
             Self::Http(err) => write!(f, "{err}"),
             Self::Status { path, status } => write!(f, "{path} answered {status}"),
+            Self::Model(message) | Self::UnknownModel(message) => f.write_str(message),
         }
     }
 }
@@ -89,6 +94,34 @@ impl Server {
         let response = self.send(self.request(reqwest::Method::POST, path).json(body), path).await?;
         let bytes = response.bytes().await?;
         Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// One answer from a model, without a session.
+    pub async fn generate(&self, model: &ModelRef, prompt: &str) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Reply {
+            data: Text,
+        }
+        #[derive(Deserialize)]
+        struct Text {
+            text: String,
+        }
+        #[derive(Deserialize)]
+        struct Refusal {
+            message: String,
+        }
+        let path = "/api/experimental/generate/text";
+        let body = json!({ "prompt": prompt, "model": model.to_api() });
+        let response = self.request(reqwest::Method::POST, path).json(&body).send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.json::<Reply>().await?.data.text);
+        }
+        Err(match response.json::<Refusal>().await {
+            Ok(Refusal { message }) if message.starts_with("Model not found") => Error::UnknownModel(message),
+            Ok(Refusal { message }) => Error::Model(message),
+            Err(_) => Error::Status { path: path.to_owned(), status: status.as_u16() },
+        })
     }
 
     /// The live event stream.
