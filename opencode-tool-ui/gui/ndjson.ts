@@ -15,14 +15,70 @@ export interface ParsedToolCardsBlock {
   readonly reasonings: Map<string, ReasoningRecord>
 }
 
-// Parses kept: one per block (a streaming block's older revisions go), within a character budget,
-// since each holds its source text and the records made from it
-const MAX_CACHE = 64
+// Parses kept: one per block (a streaming block's older revisions go), within a character budget
+const MAX_CACHE = 200
 const MAX_CACHE_CHARS = 2_000_000
 const parseCache = new Map<string, ParsedToolCardsBlock>()
 const cacheChars = new Map<string, number>()
 const blockCacheKey = new Map<string, string>()
 let cachedChars = 0
+
+// A finished step's long output is kept apart from its record. Web draws every card on screen again
+// whenever one changes, and a closed card needs only its records: those stay, while outputs go past
+// a budget and are read again from the block's text when a step is open.
+const LONG_OUTPUT = 1000
+const MAX_OUTPUT_CHARS = 2_000_000
+const outputs = new Map<string, { readonly chars: number; readonly byTool: ReadonlyMap<string, string> }>()
+let outputChars = 0
+/** The block being drawn: where its outputs can be read again. */
+let source: { readonly blockKey: string; readonly code: string } | null = null
+
+function dropOutputs(blockKey: string): void {
+  outputChars -= outputs.get(blockKey)?.chars ?? 0
+  outputs.delete(blockKey)
+}
+
+function keepOutputs(blockKey: string, tools: ReadonlyMap<string, ToolRecord>): ReadonlyMap<string, string> {
+  const byTool = new Map<string, string>()
+  let chars = 0
+  tools.forEach((rec, id) => {
+    if (!hasOutputApart(rec)) return
+    const text = rec.textOutput
+    byTool.set(id, text)
+    chars += text.length
+  })
+  dropOutputs(blockKey)
+  if (byTool.size === 0) return byTool
+  outputs.set(blockKey, { chars, byTool })
+  outputChars += chars
+  while (outputs.size > 1 && outputChars > MAX_OUTPUT_CHARS) {
+    const first = outputs.keys().next()
+    if (first.done) break
+    dropOutputs(first.value)
+  }
+  return byTool
+}
+
+const hasOutputApart = (rec: ToolRecord): boolean =>
+  (rec.status === "completed" || rec.status === "error") && rec.textOutput.length > LONG_OUTPUT
+
+function outputOf(blockKey: string, id: string): string {
+  const kept = outputs.get(blockKey)?.byTool.get(id)
+  if (kept !== undefined) return kept
+  if (source?.blockKey !== blockKey) return ""
+  const read = readLines(source.code, "", undefined)
+  read.tools.forEach((rec, tid) => read.tools.set(tid, capTool(rec)))
+  return keepOutputs(blockKey, read.tools).get(id) ?? ""
+}
+
+function withOutputApart(rec: ToolRecord, blockKey: string): ToolRecord {
+  const { id } = rec
+  return Object.defineProperty({ ...rec, textOutput: "" }, "textOutput", {
+    enumerable: true,
+    configurable: true,
+    get: () => outputOf(blockKey, id),
+  })
+}
 
 /** Where reading stopped in the blocks that grew last: a running card only gets lines added, and
  * reading all of a long one again for each took longer than a render may. */
@@ -105,12 +161,66 @@ function parseFiles(raw: unknown): ToolFileItem[] {
 
 export function parseToolCardsNdjson(code: string, messageId?: string, blockIndex?: number): ParsedToolCardsBlock {
   const owner = messageId && blockIndex !== undefined ? JSON.stringify([messageId, blockIndex]) : ""
-  const cacheKey = owner ? `${owner}\0${code}` : code
+  const cacheKey = owner ? `${owner}\0${code}` : glanceId(code)
   const cached = parseCache.get(cacheKey)
-  if (cached) return cached
+  if (cached) {
+    if (!owner) source = { blockKey: cached.blockKey, code }
+    return cached
+  }
 
   const at = resumes.findIndex((r) => r.owner === owner && code.length > r.code.length && code.startsWith(r.code))
   const from = at < 0 ? undefined : resumes.splice(at, 1)[0]
+  if (from && !owner) source = { blockKey: from.result.blockKey, code }
+  const { refs, tools, reasonings, blockId, firstEvent, whole } = readLines(code, owner, messageId, from)
+
+  // Older fences have no marker. Their first complete event stays fixed while output streams.
+  const blockKey = blockId ? `block:${blockId}` : `legacy:${hashLine(firstEvent)}`
+  tools.forEach((rec, tid) => tools.set(tid, capTool(rec)))
+  reasonings.forEach((rec, rid) => reasonings.set(rid, capReasoning(rec)))
+  let held = cacheKey.length
+  if (!owner) {
+    source = { blockKey, code }
+    const apart = keepOutputs(blockKey, tools)
+    held = code.length
+    apart.forEach((text, tid) => {
+      const rec = tools.get(tid)
+      if (rec) tools.set(tid, withOutputApart(rec, blockKey))
+      held -= text.length
+    })
+    held = Math.max(held, 500)
+  }
+
+  const result: ParsedToolCardsBlock = { blockKey, revision: ++nextRevision, refs, tools, reasonings }
+
+  // Whole lines only: a line still arriving is read once it is complete
+  if (whole) {
+    resumes.push({ code, owner, result, blockId, firstEvent })
+    if (resumes.length > MAX_RESUMES) resumes.shift()
+  }
+
+  const blockOwner = `${owner}\0${result.blockKey}`
+  const older = blockCacheKey.get(blockOwner)
+  if (older !== undefined && older !== cacheKey) dropCached(older)
+  blockCacheKey.delete(blockOwner)
+  blockCacheKey.set(blockOwner, cacheKey)
+  parseCache.set(cacheKey, result)
+  cacheChars.set(cacheKey, held)
+  cachedChars += held
+  while (parseCache.size > 1 && (parseCache.size > MAX_CACHE || cachedChars > MAX_CACHE_CHARS)) {
+    const first = parseCache.keys().next()
+    if (first.done) break
+    dropCached(first.value)
+  }
+  while (blockCacheKey.size > MAX_CACHE * 4) {
+    const first = blockCacheKey.keys().next()
+    if (first.done) break
+    blockCacheKey.delete(first.value)
+  }
+  return result
+}
+
+/** The records in a block's lines, following on from `from` when the block only grew. */
+function readLines(code: string, owner: string, messageId: string | undefined, from?: Resume) {
   const refs: MessagePartRef[] = from ? [...from.result.refs] : []
   const seen = new Set<string>(refs.map((ref) => `${ref.kind === "tool" ? "t" : "r"}:${ref.id}`))
   const tools = new Map<string, ToolRecord>(from?.result.tools)
@@ -242,43 +352,7 @@ export function parseToolCardsNdjson(code: string, messageId?: string, blockInde
     }
   }
 
-  tools.forEach((rec, tid) => tools.set(tid, capTool(rec)))
-  reasonings.forEach((rec, rid) => reasonings.set(rid, capReasoning(rec)))
-
-  const result: ParsedToolCardsBlock = {
-    // Older fences have no marker. Their first complete event stays fixed while output streams.
-    blockKey: blockId ? `block:${blockId}` : `legacy:${hashLine(firstEvent)}`,
-    revision: ++nextRevision,
-    refs,
-    tools,
-    reasonings,
-  }
-
-  // Whole lines only: a line still arriving is read once it is complete
-  if (whole) {
-    resumes.push({ code, owner, result, blockId, firstEvent })
-    if (resumes.length > MAX_RESUMES) resumes.shift()
-  }
-
-  const blockOwner = `${owner}\0${result.blockKey}`
-  const older = blockCacheKey.get(blockOwner)
-  if (older !== undefined && older !== cacheKey) dropCached(older)
-  blockCacheKey.delete(blockOwner)
-  blockCacheKey.set(blockOwner, cacheKey)
-  parseCache.set(cacheKey, result)
-  cacheChars.set(cacheKey, cacheKey.length)
-  cachedChars += cacheKey.length
-  while (parseCache.size > 1 && (parseCache.size > MAX_CACHE || cachedChars > MAX_CACHE_CHARS)) {
-    const first = parseCache.keys().next()
-    if (first.done) break
-    dropCached(first.value)
-  }
-  while (blockCacheKey.size > MAX_CACHE * 4) {
-    const first = blockCacheKey.keys().next()
-    if (first.done) break
-    blockCacheKey.delete(first.value)
-  }
-  return result
+  return { refs, tools, reasonings, blockId, firstEvent, whole }
 }
 
 const FENCE_RE = /```tool-cards\n([\s\S]*?)(?:```|$)/g

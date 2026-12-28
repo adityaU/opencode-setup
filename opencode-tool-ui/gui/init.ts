@@ -92,6 +92,8 @@ export default plugin.defineWindow((ctx) => {
   const liveBarPref = Store.Value<boolean>("liveBar", true)
 
   const changed = ctx.CreateSignal()
+  /** Redraws every tool card in the chat: colours and settings, which all of them show. */
+  const allCards = ctx.CreateSignal()
 
   let themeV = 0
   let prefsV = 0
@@ -101,6 +103,7 @@ export default plugin.defineWindow((ctx) => {
   Theme.Changed.Connect(() => {
     setThemeResolver((c) => Theme.Resolve(c))
     themeV++
+    allCards.Fire()
     changed.Fire()
   })
 
@@ -116,8 +119,18 @@ export default plugin.defineWindow((ctx) => {
     return scopeVersions.get(scope) ?? 0
   }
 
+  // Each card listens to a signal of its own. With one for all, a change in one card had Web draw
+  // every card in the session again.
+  const cardSignals = new Map<string, ReturnType<typeof ctx.CreateSignal>>()
+  function cardSignal(key: string): ReturnType<typeof ctx.CreateSignal> {
+    let signal = cardSignals.get(key)
+    if (!signal) cardSignals.set(key, (signal = ctx.CreateSignal()))
+    return signal
+  }
+
   function bumpScope(scope: string): void {
     scopeVersions.set(scope, (scopeVersions.get(scope) ?? 0) + 1)
+    cardSignals.get(scope)?.Fire()
     changed.Fire()
   }
 
@@ -428,7 +441,10 @@ export default plugin.defineWindow((ctx) => {
   const previewScopes = new Set<string>()
   const tracedPreviews = new Set<string>()
   previews.onChange(() => {
-    for (const scope of previewScopes) scopeVersions.set(scope, (scopeVersions.get(scope) ?? 0) + 1)
+    for (const scope of previewScopes) {
+      scopeVersions.set(scope, (scopeVersions.get(scope) ?? 0) + 1)
+      cardSignals.get(scope)?.Fire()
+    }
     if (previewScopes.size > 0) changed.Fire()
   })
 
@@ -442,6 +458,9 @@ export default plugin.defineWindow((ctx) => {
     // keeps the tapped one. Only that one: holding every block's calls ran Web out of memory.
     readonly rec: ToolRecord
     readonly scope: string
+    /** The card it was opened from, and that card's record `rec` was copied from. */
+    readonly cardScope: string
+    readonly drawn?: ToolRecord
     readonly sessionId?: string
     readonly directory?: string
   }
@@ -568,8 +587,9 @@ export default plugin.defineWindow((ctx) => {
       narrow: isNarrow(),
       light: isNarrow() && lightCardsPref.Get(),
       openSheet(rec, scopeKey) {
-        sheet = { toolId: rec.id, rec, scope: scopeKey, sessionId, directory }
-        changed.Fire()
+        sheet = { toolId: rec.id, rec: { ...rec }, scope: scopeKey, cardScope: scope, sessionId, directory }
+        // The card hands over the step's whole record as it draws
+        bumpScope(scope)
       },
       filePreview(path) {
         const abs = absolutePath(path, directory)
@@ -622,6 +642,7 @@ export default plugin.defineWindow((ctx) => {
     changed,
     onChange() {
       prefsV++
+      allCards.Fire()
       changed.Fire()
     },
     makeHost: (view) => makeHost(view, "settings-preview"),
@@ -637,6 +658,7 @@ export default plugin.defineWindow((ctx) => {
       const next: InlineMode = cur === "auto" ? "always" : cur === "always" ? "off" : "auto"
       inlineModePref.Set(next)
       prefsV++
+      allCards.Fire()
       changed.Fire()
       const label = next === "auto" ? "Auto (non-card messages)" : next === "always" ? "Always" : "Off"
       Toast.Show({
@@ -655,6 +677,7 @@ export default plugin.defineWindow((ctx) => {
       const next: GroupMode = cur === "context" ? "all" : cur === "all" ? "none" : "context"
       groupModePref.Set(next)
       prefsV++
+      allCards.Fire()
       changed.Fire()
       const label = next === "context" ? "Context" : next === "all" ? "All steps" : "Ungrouped"
       Toast.Show({ title: `Tool grouping: ${label}`, duration: 1.6 })
@@ -758,24 +781,26 @@ export default plugin.defineWindow((ctx) => {
   let drawMs = 0
   let drawReset = false
   const waiting = new Set<string>()
-  let othersWait = false
   const overBudget = (): boolean => drawMs > DRAW_BUDGET_MS
   function timed<T>(work: () => T): T {
     const at = Date.now()
     try {
       return work()
     } finally {
-      drawMs += Date.now() - at
+      // Cards read before are cheap, and must not use up the turn of those still waiting
+      const took = Date.now() - at
+      if (took > 4) drawMs += took
       if (!drawReset) {
         drawReset = true
         task.delay(0.02, () => {
           drawReset = false
           drawMs = 0
-          const scopes = [...waiting]
+          const keys = [...waiting]
           waiting.clear()
-          for (const scope of scopes) scopeVersions.set(scope, (scopeVersions.get(scope) ?? 0) + 1)
-          if (scopes.length || othersWait) changed.Fire()
-          othersWait = false
+          for (const key of keys) {
+            scopeVersions.set(key, (scopeVersions.get(key) ?? 0) + 1)
+            cardSignal(key).Fire()
+          }
         })
       }
     }
@@ -787,10 +812,13 @@ export default plugin.defineWindow((ctx) => {
     id: "tool-cards",
     languages: ["tool-cards"],
     render(view, props) {
-      changed.Version()
+      allCards.Version()
       const code = props?.code ?? ""
       if (overBudget() && !isGlanced(code)) {
-        othersWait = true
+        // Its start tells it from other cards until it can be read
+        const key = `unread:${code.slice(0, 160)}`
+        cardSignal(key).Version()
+        waiting.add(key)
         return cardPlaceholder()
       }
       const glance = timed(() => glanceToolCards(code))
@@ -805,10 +833,14 @@ export default plugin.defineWindow((ctx) => {
 
       const sessionId = props?.sessionId || activeSessionId()
       const scope = `cb:${JSON.stringify([sessionId, glance.blockKey])}`
+      cardSignal(scope).Version()
       // A running call in the sheet follows its block's new parses
-      if (sheet && sheet.scope === scope) {
+      if (sheet && sheet.cardScope === scope) {
         const fresh = parseToolCardsNdjson(code).tools.get(sheet.toolId)
-        if (fresh && fresh !== sheet.rec) sheet = { ...sheet, rec: fresh }
+        if (fresh && fresh !== sheet.drawn) {
+          sheet = { ...sheet, drawn: fresh, rec: { ...fresh } }
+          task.delay(0, () => changed.Fire())
+        }
       }
       if (sessionId) {
         let running: ToolRecord | null = null

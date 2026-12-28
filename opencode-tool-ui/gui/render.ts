@@ -441,7 +441,7 @@ function renderShellView(host: RenderHost, rec: ToolRecord, stateKey: string): U
   const shellId = strVal(rec.metadata, "shellID")
   const live = rec.status === "running" || rec.status === "streaming"
   const streamed = shellId
-    ? host.store.ensureShellPolling(host.Server, shellId, host.directory, live, rec.messageId)
+    ? host.store.ensureShellPolling(host.Server, shellId, host.directory, live, rec.messageId, () => host.bump())
     : ""
   const output = live && streamed ? streamed : shell.text
 
@@ -690,7 +690,7 @@ function renderFilePreviewView(
     info.previewKind !== "audio" &&
     info.previewKind !== "pdf"
   ) {
-    const fetched = host.store.readFileText(host.Server, filePath, rec.messageId)
+    const fetched = host.store.readFileText(host.Server, filePath, rec.messageId, () => host.bump())
     if (fetched) {
       if (fetched.status === "loading") loading = true
       else if (fetched.status === "ready" && fetched.text) effectiveText = fetched.text
@@ -869,11 +869,13 @@ function renderSearchView(host: RenderHost, rec: ToolRecord, stateKey: string): 
     )
   }
 
+  // Read now: a card keeps a step's output only while it draws it
+  const output = rec.textOutput
   return ui.col(FULL_COL, [
     paneBar(
       [ui.text(countLabel, PANE_META_TEXT)],
       [
-        rec.textOutput ? paneAction(host, "Copy", () => host.copy(unwrapJsonString(rec.textOutput))) : null,
+        output ? paneAction(host, "Copy", () => host.copy(unwrapJsonString(output))) : null,
         paneAction(host, "Raw", () => host.toggleRaw(stateKey)),
       ],
     ),

@@ -607,6 +607,7 @@ export class ToolStore {
     directory: string | undefined,
     isRunning: boolean,
     messageId?: string,
+    redraw?: () => void,
   ): string {
     const existing = this.shellStreams.get(shellId)
     if (!isRunning) {
@@ -640,6 +641,7 @@ export class ToolStore {
               stagnant = 0
               this.bumpMessage(entry.messageId)
               this.onChange(entry.messageId)
+              redraw?.()
             } else {
               stagnant++
             }
@@ -662,6 +664,7 @@ export class ToolStore {
     Server: ServerService,
     absPath: string,
     messageId?: string,
+    redraw?: () => void,
   ): { status: "loading" | "ready" | "error"; text: string } | null {
     const clean = absPath.trim()
     if (!clean.startsWith("/")) return null
@@ -697,6 +700,7 @@ export class ToolStore {
       }
       this.bumpMessage(messageId)
       this.onChange(messageId)
+      redraw?.()
     })
 
     return entry
