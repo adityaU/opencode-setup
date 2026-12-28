@@ -6,7 +6,8 @@
 // part holding a small ```tool-cards reference, which this plugin's block renderer looks up. The TUI
 // lists a message's rows with `content.forEach` and looks a row's part up with `content.find`, so only
 // those two answer differently; anything else reading a message gets it as stored. A user's message only
-// differs in its files; see attachments.ts.
+// differs in its files; see attachments.ts. A command that ran in the background reports back in a message
+// of its own: its output goes on the step that started it, and the message shows nothing.
 
 import type { Plugin } from "@opencode/plugin/tui"
 import { createMemo, createRoot, createSignal, mapArray, untrack } from "solid-js"
@@ -32,14 +33,73 @@ const MAX_SESSIONS = 6
 const ROW_EVENTS = new Set(["session.tool.input.started", "session.reasoning.delta", "session.reasoning.ended"])
 const TEXT_EVENTS = new Set(["session.text.delta", "session.text.ended"])
 
+/** What a command that ran in the background left when it ended. */
+interface ShellResult {
+  readonly shell: string
+  readonly command: string
+  readonly output: string
+  readonly exit?: number
+  readonly failed: boolean
+  readonly at?: number
+}
+
+/** The shell a message or an event tells the end of. */
+function endedShell(source: unknown): string | undefined {
+  const { source: from, shellID } = rec(rec(source).metadata)
+  return from === "shell" && typeof shellID === "string" ? shellID : undefined
+}
+
+function readShellResult(message: unknown): ShellResult | undefined {
+  const shell = endedShell(message)
+  if (!shell) return undefined
+  const m = rec(message)
+  const { exit, state } = rec(m.metadata)
+  const said = text(m.text)
+  const from = said.indexOf("\n") + 1
+  const to = said.lastIndexOf("</background-result>")
+  const at = rec(m.time).created
+  return {
+    shell,
+    command: text(m.description),
+    output: from ? said.slice(from, to < from ? undefined : to).trimEnd() : "",
+    ...(typeof exit === "number" && { exit }),
+    failed: state !== "completed" || (typeof exit === "number" && exit !== 0),
+    ...(typeof at === "number" && { at }),
+  }
+}
+
+/** The step that started a command, with how it ended. One whose start isn't loaded is a step by itself. */
+function settle(start: unknown, { shell, command, output, exit, failed, at }: ShellResult): unknown {
+  const step = rec(start ?? { type: "tool", id: `bg:${shell}`, name: "shell", state: { input: { command } }, time: { created: at } })
+  const state = rec(step.state)
+  return {
+    ...step,
+    state: {
+      ...state,
+      status: failed ? "error" : "completed",
+      content: [{ type: "text", text: output }],
+      metadata: { ...rec(state.metadata), shellID: shell, output, ...(exit !== undefined && { exit }) },
+    },
+    time: { ...rec(step.time), ...(at !== undefined && { completed: at }) },
+  }
+}
+
+const shellOf = (part: unknown): string => {
+  const p = rec(part)
+  return p.type === "tool" ? text(rec(rec(p.state).metadata).shellID) : ""
+}
+
 /**
  * One letter per part of a message: `c` goes in a card, `x` shows as itself, `-` shows nothing and
- * `d` is left out. A final `|` means no card carries on past this message.
+ * `d` is left out. A final `|` means no card carries on past this message. The end of a background
+ * command is `h` when the step that started it has it, else `s`.
  */
 export type Shape = string
 
-export function messageShape(message: unknown, showThoughts: boolean, asking?: ReadonlySet<string>): Shape {
+export function messageShape(message: unknown, showThoughts: boolean, asking?: ReadonlySet<string>, started?: ReadonlySet<string>): Shape {
   const m = rec(message)
+  const ended = m.type === "synthetic" ? endedShell(m) : undefined
+  if (ended) return started?.has(ended) ? "h" : "s"
   if (m.type === "synthetic" && !text(m.description).trim()) return ""
   if (m.type !== "assistant") return "|"
   let shape = ""
@@ -57,6 +117,7 @@ export function messageShape(message: unknown, showThoughts: boolean, asking?: R
 
 export interface PartAt {
   readonly message: number
+  /** -1 for a message that is a step itself. */
   readonly part: number
 }
 /** What a part shows as: itself (null), nothing (""), or the card of the run with this key. */
@@ -65,13 +126,22 @@ export interface Plan {
   readonly runs: ReadonlyMap<string, readonly PartAt[]>
   /** Per message, a cell for each part; null when the message is unchanged. */
   readonly cells: readonly (readonly Cell[] | null)[]
+  /** The messages a card has, so the TUI shows nothing for them. */
+  readonly joined: ReadonlySet<number>
 }
 
 /** Runs carry on over messages, since these models start a new one for every step. */
 export function planRuns(messages: readonly { readonly id: string; readonly shape: Shape }[]): Plan {
   const runs = new Map<string, PartAt[]>()
+  const joined = new Set<number>()
   let run: PartAt[] | undefined
   const cells = messages.map(({ id, shape }, message) => {
+    if (shape === "h" || (shape === "s" && run)) {
+      joined.add(message)
+      if (shape === "s") run?.push({ message, part: -1 })
+      return null
+    }
+    if (shape === "s") return null
     const row: Cell[] = []
     for (const [part, kind] of [...shape].entries()) {
       if (kind === "x" || kind === "|") run = undefined
@@ -88,7 +158,7 @@ export function planRuns(messages: readonly { readonly id: string; readonly shap
     }
     return row.some((cell) => cell !== null) ? row : null
   })
-  return { runs, cells }
+  return { runs, cells, joined }
 }
 
 /** What a cell of a folded turn shows: its line, a text or what is left of one, or both. */
@@ -132,7 +202,7 @@ function planFolds(plan: Plan, messages: readonly unknown[], shapes: readonly Sh
     for (const rest of shown) if (!isFirst(rest)) put(rest, `rest:${text(rec(messages[rest.message]).id)}:${rest.part}`, { rest })
     for (const [message, row] of rows) cells[message] = row.some((cell) => cell !== null) ? row : null
   }
-  return { runs: plan.runs, cells, folds }
+  return { ...plan, cells, folds }
 }
 
 /** The TUI's own name for a part. */
@@ -193,6 +263,7 @@ export function parseNativeRef(code: string): NativeRef | null {
 }
 
 const COMPACTION = "compaction:"
+const JOINED = "joined"
 
 export interface CompactionRecord {
   readonly status: "running" | "completed" | "failed" | "cancelled"
@@ -248,6 +319,8 @@ interface WrappedSession {
   readonly message: (id: string) => unknown
   /** The key of the turn a message is in. */
   readonly turnOf: (id: string) => string | undefined
+  /** Whether a step has the end of this background command. */
+  readonly hasStart: (shell: string) => boolean
   /** Whether the running turn is folded, so nothing it does shows. */
   readonly isWorkingFolded: () => boolean
   readonly records: (run: string) => RunRecords | null
@@ -269,7 +342,11 @@ function wrapSession(
 
   return createRoot((dispose) => {
     // A memo per message, so text streaming into one leaves the others alone
-    const shapes = mapArray(original, (message) => createMemo(() => messageShape(message, showThoughts(), asking())))
+    const starts = mapArray(original, (message) => createMemo(() => (rec(message).type === "assistant" ? list(rec(message).content).map(shellOf).filter(Boolean).join() : "")))
+    const started = createMemo(() => starts().map((ids) => ids()).filter(Boolean).join())
+    const shells = createMemo(() => new Set(started().split(",")))
+    const results = createMemo(() => new Map(original().flatMap((message) => (rec(message).type === "synthetic" ? [[endedShell(message) ?? "", message] as const] : []))))
+    const shapes = mapArray(original, (message) => createMemo(() => messageShape(message, showThoughts(), asking(), shells())))
     const signature = createMemo(() => {
       const messages = original()
       return shapes().map((shape, i) => ({ id: text(rec(messages[i]).id), shape: shape() }))
@@ -287,7 +364,12 @@ function wrapSession(
 
     const partsOf = (run: string) => {
       const messages = original()
-      return (plan().runs.get(run) ?? []).map(({ message, part }) => ({ message: messages[message], part: list(rec(messages[message]).content)[part] }))
+      return (plan().runs.get(run) ?? []).map(({ message: at, part: index }) => {
+        const message = messages[at]
+        const part = index < 0 ? undefined : list(rec(message).content)[index]
+        const end = index < 0 ? message : results().get(shellOf(part) || "-")
+        return { message, part, end }
+      })
     }
     const foldText = ({ turn, rest }: FoldCell): string => {
       const messages = original()
@@ -303,7 +385,7 @@ function wrapSession(
           get text() {
             const fold = plan().folds.get(run)
             if (fold) return foldText(fold)
-            const version = hash(partsOf(run).map((at) => partVersion(at.part)).join())
+            const version = hash(partsOf(run).map(({ part, end }) => (end ? `e${text(rec(end).id)}` : partVersion(part))).join())
             return `\`\`\`tool-cards\n${JSON.stringify({ native: [sessionID, run], version })}\n\`\`\``
           },
         }
@@ -317,6 +399,14 @@ function wrapSession(
       return plan().cells.map((cells, i) => {
         const message = raw[i]
         if (!message || typeof message !== "object") return message
+        if (plan().joined.has(i)) {
+          // Without a description the TUI has no row for it
+          const before = shown.get(message)
+          if (before?.key === JOINED) return before.message
+          const hidden = new Proxy(message, { get: (target, prop) => (prop === "description" ? "" : Reflect.get(target, prop)) })
+          shown.set(message, { key: JOINED, message: hidden })
+          return hidden
+        }
         if (!cells) return attachments.wrap(message)
         const key = JSON.stringify(cells)
         const before = shown.get(message)
@@ -366,6 +456,7 @@ function wrapSession(
         const at = untrack(original).findIndex((message) => rec(message).id === id)
         return untrack(turns).find(({ from, to }) => at >= from && at < to)?.key
       },
+      hasStart: (shell) => shells().has(shell),
       isWorkingFolded: () => {
         const last = turns()[turns().length - 1]
         return last?.state === "working" && isClosed(folds(), last.key)
@@ -380,10 +471,12 @@ function wrapSession(
       records: (run) =>
         untrack(() => {
           const byMessage = new Map<unknown, unknown[]>()
-          for (const { message, part } of partsOf(run)) {
+          for (const { message, part, end } of partsOf(run)) {
             const parts = byMessage.get(message)
-            if (parts) parts.push(unwrap(part))
-            else byMessage.set(message, [unwrap(part)])
+            const result = readShellResult(unwrap(end))
+            const step = result ? settle(unwrap(part), result) : unwrap(part)
+            if (parts) parts.push(step)
+            else byMessage.set(message, [step])
           }
           if (byMessage.size === 0) return null
           return readRecords([...byMessage].map(([message, content]) => ({ id: rec(message).id, time: { ...rec(rec(message).time) }, content })))
@@ -441,10 +534,11 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
     (wrapped(sessionID)?.message(messageID) as ReturnType<typeof api.get>) ?? original.get.call(api, sessionID, messageID)
   const onCards: typeof data.on = (type, handler) =>
     original.on.call(data, type, (event) => {
-      const { sessionID, name } = rec(rec(event).data)
+      const data = rec(rec(event).data)
       const adds = ROW_EVENTS.has(type)
-      const session = adds || TEXT_EVENTS.has(type) ? untrack(() => wrapped(text(sessionID))) : undefined
-      const hidden = session && ((adds && !isTuiTool(name)) || untrack(session.isWorkingFolded))
+      const ended = type === "session.inbox.enqueued" ? endedShell(rec(data.item).payload) : type === "session.synthetic" ? endedShell(data) : undefined
+      const session = adds || ended || TEXT_EVENTS.has(type) ? untrack(() => wrapped(text(data.sessionID))) : undefined
+      const hidden = session && (ended ? untrack(() => session.hasStart(ended)) : (adds && !isTuiTool(data.name)) || untrack(session.isWorkingFolded))
       if (!hidden) (handler as (event: unknown) => void)(event)
     })
   api.list = listCards

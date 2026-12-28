@@ -625,6 +625,7 @@ struct ShellResult<'a> {
     output: &'a str,
     exit: Option<i64>,
     failed: bool,
+    ended: Option<i64>,
 }
 
 impl<'a> ShellResult<'a> {
@@ -649,6 +650,7 @@ impl<'a> ShellResult<'a> {
             output,
             exit,
             failed: !completed || exit.is_some_and(|code| code != 0),
+            ended: message_created(payload),
         })
     }
 
@@ -675,14 +677,18 @@ impl<'a> ShellResult<'a> {
         if let (Some(exit), Some(map)) = (self.exit, meta.as_object_mut()) {
             map.insert("exit".to_owned(), json!(exit));
         }
-        lines.push_str(&encode_card_line(&json!({
+        let mut end = json!({
             "k": "tr",
             "id": id,
             "st": if self.failed { "error" } else { "done" },
             "out": output,
             "err": self.failed,
             "meta": meta,
-        })));
+        });
+        if let (Some(ended), Some(map)) = (self.ended, end.as_object_mut()) {
+            map.insert("t1".to_owned(), json!(ended));
+        }
+        lines.push_str(&encode_card_line(&end));
         lines
     }
 }
@@ -768,6 +774,19 @@ fn shell_rows(body: &str) -> Vec<(String, String)> {
             Some((shell.to_owned(), id.to_owned()))
         })
         .collect()
+}
+
+/// The ones of [`shell_rows`] that haven't told how they ended.
+fn running_shells(body: &str) -> HashMap<String, String> {
+    let mut running: HashMap<String, String> = shell_rows(body).into_iter().collect();
+    for event in body.lines().filter(|line| line.contains("shellID")).filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
+        if event.pointer("/meta/exit").is_some()
+            && let Some(shell) = event.pointer("/meta/shellID").and_then(Value::as_str)
+        {
+            running.remove(shell);
+        }
+    }
+    running
 }
 
 /// Whether a message of this type ends the turn before it, and its card with it.
@@ -1052,6 +1071,8 @@ pub struct SseCardRewriter {
     client: Client,
     card_anchors: HashMap<String, String>,
     shell_rows: HashMap<String, ShellRow>,
+    /// The background command whose start was last looked for in history, so it is only done once.
+    sought_shell: Option<String>,
     /// Sessions whose running turn this stream has picked up from history.
     seeded: HashSet<String>,
     history_request: Option<HistoryRequest>,
@@ -1142,6 +1163,7 @@ impl SseCardRewriter {
         if !known {
             self.continue_cards(session_id, messages, said);
         }
+        self.adopt_shells(session_id, messages);
         let mut out = Vec::new();
         self.draw_folds(session_id, messages, TurnState::Working, None, &mut out);
         out
@@ -1356,6 +1378,44 @@ impl SseCardRewriter {
                 self.card_anchors.insert(session_id.to_owned(), msg_id.to_owned());
             }
         }
+    }
+
+    /// Tracks the cards in `messages` with a background command that still runs, also those of earlier turns.
+    fn adopt_shells(&mut self, session_id: &str, messages: &[Value]) {
+        for message in messages {
+            let (Some(msg_id), Some(parts)) =
+                (message.get("id").and_then(Value::as_str), message.get("content").and_then(Value::as_array))
+            else {
+                continue;
+            };
+            let texts = parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str));
+            for (ordinal, text) in (0u64..).zip(texts) {
+                for (shell, tool_id) in native_card_body(text).map(running_shells).unwrap_or_default() {
+                    if self.has_shell_row(&shell) {
+                        continue;
+                    }
+                    let state = self.state_for(session_id, msg_id);
+                    if state.open_card_ordinal != Some(ordinal) {
+                        state.closed_cards.insert(ordinal, text.to_owned());
+                    }
+                    self.remember_shell_row(&shell, ShellRow {
+                        session: session_id.to_owned(),
+                        message: msg_id.to_owned(),
+                        ordinal,
+                        tool_id,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the card with a background command's start is still tracked.
+    fn has_shell_row(&self, shell: &str) -> bool {
+        self.shell_rows.get(shell).is_some_and(|row| {
+            self.messages
+                .get(&(row.session.clone(), row.message.clone()))
+                .is_some_and(|state| state.open_card_ordinal == Some(row.ordinal) || state.closed_cards.contains_key(&row.ordinal))
+        })
     }
 
     /// Flushes any trailing incomplete buffer when upstream closes.
@@ -1665,9 +1725,10 @@ impl SseCardRewriter {
         if item.get("type").and_then(Value::as_str) != Some("synthetic") {
             return false;
         }
-        let Some(result) = item.get("payload").and_then(ShellResult::from_payload) else {
+        let Some(mut result) = item.get("payload").and_then(ShellResult::from_payload) else {
             return false;
         };
+        result.ended = result.ended.or(ctx.created);
         let Some(row) = self.shell_rows.remove(result.shell_id) else {
             return false;
         };
@@ -2092,6 +2153,19 @@ impl SseCardRewriter {
                 self.history_request = Some(HistoryRequest { session: session_id.to_owned(), last: TurnState::Working });
                 return Flow::NeedsHistory;
             }
+        }
+
+        // A background command may end long after its start, which this stream may not have seen
+        let ended = (self.client.rune() && evt_type == "session.inbox.enqueued")
+            .then(|| data_obj.get("item")?.get("payload").and_then(ShellResult::from_payload))
+            .flatten();
+        if let Some(ShellResult { shell_id, .. }) = ended
+            && !self.has_shell_row(shell_id)
+            && self.sought_shell.as_deref() != Some(shell_id)
+        {
+            self.sought_shell = Some(shell_id.to_owned());
+            self.history_request = Some(HistoryRequest { session: session_id.to_owned(), last: TurnState::Done });
+            return Flow::NeedsHistory;
         }
 
         let ctx = SseEventCtx {
@@ -2756,6 +2830,29 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert!(last.ends_with(FENCE_CLOSE) && last.contains(r#""out":"finished""#) && last.contains(r#""st":"error""#), "{last}");
+    }
+
+    #[test]
+    fn a_shell_started_before_the_client_connected_settles_its_row() {
+        let mut page = Some(json!({ "data": [
+            { "id": "m1", "type": "assistant", "time": { "created": 1 }, "content": [{ "type": "tool", "id": "bg", "name": "shell", "state": {
+                "status": "completed", "input": { "command": "sleep 1" }, "metadata": { "shellID": "sh_1" }, "content": [{ "type": "text", "text": "moved" }] } }] },
+            { "id": "m2", "type": "assistant", "time": { "created": 2 }, "content": [{ "type": "text", "text": "Waiting" }] },
+            { "id": "i", "type": "idle", "time": { "created": 3 }, "outcome": "succeeded" }
+        ] }));
+        let event = json!({"type":"session.inbox.enqueued","created":9,"data":{"sessionID":"s","inboxID":"i1","item":{"type":"synthetic","payload":{
+            "text":"<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\">\nfinished\n</background-result>",
+            "description":"sleep 1","metadata":{"source":"shell","shellID":"sh_1","state":"completed","exit":0}}}}});
+        let mut rewriter = SseCardRewriter::new(Client::Browser, Arc::default());
+        let mut out = rewriter.push_chunk(format!("data: {event}\n\n").as_bytes());
+        while let Some(HistoryRequest { session, .. }) = rewriter.take_history_request() {
+            out.extend(rewriter.seed(&session, page.take()));
+            out.extend(rewriter.push_chunk(&[]));
+        }
+        let events = sse_events(&out);
+        assert!(events.iter().all(|event| event.get("type").and_then(Value::as_str) == Some("session.text.ended")), "{events:?}");
+        let card = events.last().and_then(|event| event.pointer("/data/text")).and_then(Value::as_str).unwrap_or_default();
+        assert!(card.contains(r#""out":"finished""#) && card.contains(r#""t1":9"#), "{card}");
     }
 
     #[test]

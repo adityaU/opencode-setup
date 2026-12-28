@@ -214,6 +214,34 @@ test("cards written into the text fold too", () => {
   expect(text).not.toContain("Middle")
 })
 
+const shellEnd = (id, shell, output, exit = 0) => ({ id, type: "synthetic", description: `run ${shell}`, time: { created: 9 }, metadata: { source: "shell", shellID: shell, state: "completed", exit }, text: `<background-result kind="shell" id="${shell}">\n${output}\n\n</background-result>` })
+const start = (id, shell) => ({ ...tool(id), state: { ...tool(id).state, metadata: { shellID: shell } } })
+
+test("what a background command left is on the step that started it", () => {
+  const { show, set, api, native, data, emit } = setup([reply("a", [start("t1", "sh1")]), reply("b", [say("waiting")], "stop"), { id: "i", type: "idle" }])
+  const seen = []
+  data.on("session.inbox.enqueued", (event) => seen.push(event.data.inboxID))
+  const before = lookup(api.get("s", "a"), "t1").text
+  const end = shellEnd("e", "sh1", "all\ngood", 3)
+  emit("session.inbox.enqueued", { sessionID: "s", inboxID: "e", item: { type: "synthetic", payload: end } })
+  emit("session.inbox.enqueued", { sessionID: "s", inboxID: "other", item: { type: "synthetic", payload: shellEnd("o", "sh9", "") } })
+  expect(seen).toEqual(["other"])
+  set("messages", 3, end)
+  expect(lookup(api.get("s", "a"), "t1").text).not.toBe(before)
+  expect(show()).toEqual([["t1=all\ngood"], "waiting"])
+  expect(api.list("s")[3].description).toBe("")
+  expect(api.get("s", "e").description).toBe("")
+  const ref = parseNativeRef(lookup(api.get("s", "a"), "t1").text.split("\n")[1])
+  const [step] = [...native.records(ref).tools.values()]
+  expect([step.metadata.exit, step.completedAt]).toEqual([3, 9])
+})
+
+test("one whose start isn't loaded is a step of the card before it, or else the TUI's", () => {
+  const { show, api } = setup([shellEnd("e0", "sh0", "x"), reply("a", [tool("t1")]), shellEnd("e1", "sh1", "late"), reply("b", [tool("t2")])])
+  expect(show()).toEqual([["t1=out t1", "bg:sh1=late".split(":").at(-1), "t2=out t2"]])
+  expect(api.list("s").map((m) => m.description)).toEqual(["run sh0", undefined, "", undefined])
+})
+
 test("the line of a folded reply says how it stands", () => {
   const say = (line) => foldText(parseFoldLine(JSON.stringify({ id: "m", ...line })))
   expect(say({ st: "done", tools: 2, t0: 0, t1: 125_000 })).toBe("Worked for 2m 5s")
