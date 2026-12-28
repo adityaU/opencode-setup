@@ -14,6 +14,7 @@ import { makePanel, mix, outdent } from "./panel.ts"
 import { renderPayload, renderSingleBlock, renderStreaming } from "./blocks.ts"
 import { resolvePalette } from "./theme.ts"
 import type { TuiRenderEnv } from "./controls.ts"
+import { renderUserMarkdown } from "./user-markdown.ts"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"] as const
 const MAX_STATE_ENTRIES = 600
@@ -190,7 +191,9 @@ export default Plugin.define({
 
     const unregisters = LANGUAGES.map((lang) => ctx.markdown.registerCodeBlockRenderer(lang, renderCodeBlock))
     const square = roundScreen(ctx.renderer, () => resolvePalette(ctx.theme, ctx.themeMode))
+    const stopUserMarkdown = renderUserMarkdown(ctx, openTarget)
     return () => {
+      stopUserMarkdown()
       square()
       for (const unregister of unregisters) unregister()
       answers.dispose()
