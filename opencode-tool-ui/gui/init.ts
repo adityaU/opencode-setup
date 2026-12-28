@@ -11,7 +11,7 @@ import { createSheetDrag, renderSheet } from "./sheet"
 import { installFeatures } from "./features"
 import { hasExtension, sameExtensions, VIEWER_EXTENSIONS } from "./extensions"
 import { installSettings } from "./settings"
-import { createFilePreviews, webProxy } from "./previews"
+import { createFilePreviews, fileOpener, filesProxy, webProxy } from "./previews"
 import { HTML_TOOLS, installHtmlViews, isHtml } from "./html"
 import { isQuestion, type ToolRecord } from "./classify"
 import { eventData, groupToolAndReasoningParts, ToolStore, type GroupMode, type SessionSnapshot } from "./store"
@@ -232,8 +232,16 @@ export default plugin.defineWindow((ctx) => {
   /** An absolute path for `path`, resolved against the session folder. */
   function absolutePath(path: string, directory?: string): string {
     const clean = expandHomePath(path.trim(), directory).replace(/^\.\//, "")
-    if (clean.startsWith("/") || !directory) return clean
-    return `${directory.replace(/\/+$/, "")}/${clean}`
+    if (!clean.startsWith("/") && !directory) return clean
+    const whole = clean.startsWith("/") ? clean : `${(directory ?? "").replace(/\/+$/, "")}/${clean}`
+    if (!/\/\.\.?(\/|$)/.test(whole)) return whole
+    // `../other/file` names a file beside the folder
+    const parts: string[] = []
+    for (const part of whole.split("/")) {
+      if (part === "..") parts.pop()
+      else if (part && part !== ".") parts.push(part)
+    }
+    return `/${parts.join("/")}`
   }
 
   /** Opens a tool card's file link where the "Open files in" setting says. */
@@ -350,7 +358,8 @@ export default plugin.defineWindow((ctx) => {
     if (!raw) return
     const sid = activeSessionId(sessionId)
     const dir = directory || sessionDirectory(sid)
-    const clean = expandHomePath(raw, dir).replace(/^\.\//, "")
+    const home = expandHomePath(raw, dir).replace(/^\.\//, "")
+    const clean = home.includes("..") ? absolutePath(home, dir) : home
     const opts: OpenFileOptions = { preview: false }
     if (typeof line === "number" && line >= 1) {
       opts.startLine = line
@@ -367,8 +376,8 @@ export default plugin.defineWindow((ctx) => {
         } catch {
           // Fall through
         }
-      } else if (clean.startsWith("/") && !isPreviewFile(clean)) {
-        // A text file outside the session's folder: the plugin's own read-only tab.
+      } else if (clean.startsWith("/")) {
+        // Outside the session's folder, where the app shows nothing: the plugin's own read-only tab.
         diag(`side panel: outside tab ${clean}`)
         return openOutsideFile(sid, clean, line)
       }
@@ -436,8 +445,11 @@ export default plugin.defineWindow((ctx) => {
     // No Open button: the card's file name already opens the file (side panel or Neovim).
     open: null,
     tint,
-    proxy: webProxy(ctx),
+    proxy: filesProxy(ctx),
+    openTab: web ? (url) => System.OpenExternal(url) : null,
   })
+  /** Whether a file has a preview, rather than its text. */
+  const showsPreview = (abs: string): boolean => previews.previewable(abs) || PROXY_IMAGE_EXTENSIONS.has(extOf(abs))
   const previewScopes = new Set<string>()
   const tracedPreviews = new Set<string>()
   previews.onChange(() => {
@@ -593,7 +605,7 @@ export default plugin.defineWindow((ctx) => {
       },
       filePreview(path) {
         const abs = absolutePath(path, directory)
-        if (!isPreviewFile(abs) || !(previews.previewable(abs) || PROXY_IMAGE_EXTENSIONS.has(extOf(abs)))) return null
+        if (!showsPreview(abs)) return null
         previewScopes.add(scope)
         if (!tracedPreviews.has(abs)) {
           tracedPreviews.add(abs)
@@ -715,12 +727,16 @@ export default plugin.defineWindow((ctx) => {
     outsideChanged.Fire()
   }
 
+  const openElsewhere = fileOpener(ctx)
+
   function openOutsideFile(sessionId: string, abs: string, line?: number): void {
+    // Web has no web view for a plugin's tab; a browser tab shows a PDF
+    if (web && extOf(abs) === "pdf") return openElsewhere(abs)
     if (typeof line === "number" && line >= 1) outsideLines.set(abs, line)
     else outsideLines.delete(abs)
     // Read it again on every open, so an edited file shows its new text.
     outsideFiles.delete(abs)
-    void loadOutside(abs)
+    if (!showsPreview(abs) && !isPreviewFile(abs)) void loadOutside(abs)
     Layout.OpenPanel("file", { sessionId, instance: encodeURIComponent(abs) })
   }
 
@@ -741,6 +757,22 @@ export default plugin.defineWindow((ctx) => {
       if (!props.instance) return null
       const abs = decodeURIComponent(props.instance)
       const version = outsideChanged.Version()
+      const header = (line?: number): UiNode =>
+        ui.row({ w: "full", px: 14, py: 6, gap: 8, align: "center" }, [
+          ui.text(abs.replace(/^\/Users\/[^/]+/, "~"), { size: 11.5, mono: true, color: "text-weak", truncate: true, shrink: true, grow: 1 }),
+          line ? ui.text(`line ${line}`, { size: 11.5, mono: true, color: "text-weaker", noWrap: true }) : null,
+          ui.iconButton({ icon: "copy", label: "Copy path", help: "Copy path", size: "small", variant: "ghost-muted", onPress: view.Handler(() => System.CopyText(abs)) }),
+          ui.iconButton({
+            icon: "arrow-up-right", label: "Open", help: web ? "Open in a browser tab" : "Open in its own app", size: "small", variant: "ghost-muted",
+            onPress: view.Handler(() => openElsewhere(abs)),
+          }),
+        ])
+      if (showsPreview(abs) || isPreviewFile(abs)) {
+        const body = showsPreview(abs)
+          ? previews.render(view, { path: abs, sessionId: props.sessionId, directory: "" })
+          : ui.col({ w: "full", h: "full", center: true, pad: 24 }, [ui.text("There's no preview for this kind of file.", { size: 12.5, color: "text-weak", wrap: true })])
+        return ui.col({ w: "full", h: "full", gap: 0 }, [header(), ui.box({ w: "full", grow: 1, minH: 0, clip: true }, [body])])
+      }
       const file = outsideFiles.get(abs)
       // A tab restored after a restart has nothing loaded yet.
       if (!file) void loadOutside(abs)
@@ -749,10 +781,6 @@ export default plugin.defineWindow((ctx) => {
       const dot = name.lastIndexOf(".")
       const language = dot > 0 ? name.slice(dot + 1).toLowerCase() : "text"
       return view.Memo(`file:${abs}`, `${version}:${line ?? 0}:${props.height}`, () => {
-        const header = ui.row({ w: "full", px: 14, py: 8, gap: 8, align: "center" }, [
-          ui.text(abs.replace(/^\/Users\/[^/]+/, "~"), { size: 11.5, mono: true, color: "text-weak", truncate: true, shrink: true }),
-          ...(line ? [ui.text(`line ${line}`, { size: 11.5, mono: true, color: "text-weaker", noWrap: true })] : []),
-        ])
         const body =
           file?.text !== undefined
             ? ui.code({
@@ -765,8 +793,50 @@ export default plugin.defineWindow((ctx) => {
             : ui.box({ w: "full", px: 14, py: 10 }, [
                 ui.text(file?.error ? `Couldn't read the file: ${file.error}` : "Loading…", { size: 12, color: "text-weak", wrap: true }),
               ])
-        return ui.col({ w: "full", h: "full", gap: 0 }, [header, body])
+        return ui.col({ w: "full", h: "full", gap: 0 }, [header(line), body])
       })
+    },
+  })
+
+  /** The file a link names when it is outside its session's folder, and the line, if it says one. */
+  function outsideLink(link: Link): { sid: string; path: string; line?: number } | null {
+    const sid = activeSessionId(link.sessionId)
+    const dir = sessionDirectory(sid)
+    if (!sid || !dir) return null
+    const target = /^(?:file:\/\/(?:localhost)?)?((?:\/(?!\/)|~\/|\.\.\/).*?)(?::(\d+)(?::\d+)?)?$/.exec(link.href.trim())
+    if (!target || target[1].startsWith("/api/")) return null
+    let named = target[1]
+    if (link.href.trim().startsWith("file://")) {
+      try {
+        named = decodeURIComponent(named)
+      } catch {
+        return null
+      }
+    }
+    const path = absolutePath(named, dir)
+    // A name without an ending may be a folder, which stays with the app
+    if (!path.startsWith("/") || !extOf(path) || Workspace.Relative(path, dir) !== null) return null
+    return { sid, path, line: target[2] ? Number(target[2]) : undefined }
+  }
+
+  // The app takes a link to such a file and shows nothing
+  ctx.AddLinkHandler({
+    id: "outside-file",
+    priority: 10,
+    match: (link) => outsideLink(link) !== null,
+    open(link) {
+      const file = outsideLink(link)
+      if (file) openFileLink(file.path, file.sid, sessionDirectory(file.sid), file.line)
+    },
+  })
+
+  // Inline UI opens a widget's file here too: plugins can't open each other's panels
+  ctx.GetService("Contracts").Provide("opencode-tool-ui.files", {
+    open(path: string): boolean {
+      const sid = activeSessionId()
+      if (!sid) return false
+      openOutsideFile(sid, path)
+      return true
     },
   })
 

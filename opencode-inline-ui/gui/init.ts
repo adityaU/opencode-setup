@@ -5,12 +5,14 @@ import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { hashText, looksLikeJson, parseSource, scanPartial, type Parsed } from "./parse"
 import { callbackMessage } from "./reply"
-import { type BlockState, type EmbedView, type Env, type Host, type ImageRef, errorRow, plain, setThemeResolver, tint } from "./kit"
+import { type BlockState, type EmbedView, type Env, type FileSource, type Host, type ImageRef, errorRow, plain, setThemeResolver, tint } from "./kit"
 import { renderPayload, renderStreaming } from "./render"
 import { DEMO_PAYLOAD } from "./demo"
 import { createLiveStore, proxyFetcher } from "./live"
 import { createAnswers } from "./answers"
-import { createFilePreviews, registerFileViewers, webProxy, type FilePreviews, type FileServices, type ProxyAccess } from "./files"
+import {
+  createFilePreviews, fileOpener, filesProxy, fileUrl, registerFileViewers, webProxy, type FilePreviews, type FileServices, type ProxyAccess,
+} from "./files"
 import { registerPanelViewers } from "./panel"
 
 const LANGUAGES = ["ui", "opman-ui", "a2ui"]
@@ -414,24 +416,14 @@ export default plugin.defineWindow((ctx) => {
     return Boolean(dir) && Workspace.Relative(path, dir) !== null
   }
 
-  /** Opens a file outside the session's folder, which the app itself won't: in its own app on this
-   *  Mac, or in a browser tab from the server it is on. */
-  async function openOutside(path: string): Promise<void> {
-    let why = "The file is on another machine."
-    if (!web && (Servers.Endpoint()?.sameMachine ?? true)) {
-      const res = await Http.FetchAsync({ url: `${LOCAL_PROXY}/_inline-ui/open-file?path=${encodeURIComponent(path)}`, method: "POST", timeout: 12 })
-      if (res.ok) return
-      why = res.status === 404 && /not found/i.test(res.text ?? "") ? "The file isn't there any more." : (res.text ?? "").trim() || `The proxy answered ${res.status}.`
-    } else if (VIDEO.test(path) || AUDIO.test(path)) {
-      const from = await mediaAccess()
-      if (from) {
-        const url = AUDIO.test(path) ? audioUrl(from, path) : videoUrl(from, path)
-        const there = await Http.FetchAsync({ url, headers: { range: "bytes=0-0" }, timeout: 12 })
-        if (there.ok) return System.OpenExternal(url)
-        why = there.status === 404 ? "The file isn't there any more." : `The server answered ${there.status}.`
-      }
-    }
-    Toast.Show({ title: "Couldn't open the file", description: `${why}\n${path}`, variant: "error" })
+  const openElsewhere = fileOpener(ctx)
+  // Tool Output UI has a side panel tab for files the app won't open
+  const filePanel = Contracts.Use<{ open(path: string): boolean }>("opencode-tool-ui.files")
+
+  /** Opens a file outside the session's folder, which the app itself won't. */
+  function openOutside(path: string): void {
+    const panel = filePanel.State() === "active" ? filePanel.Get() : null
+    if (!panel?.open(path)) openElsewhere(path)
   }
 
   function open(href: string): void {
@@ -442,11 +434,9 @@ export default plugin.defineWindow((ctx) => {
     }
     const path = filePath(u)
     // The app says it opened a file outside the session's folder, and then shows nothing
-    // Web's app plays no audio at all, so a clip gets a tab, which does
-    if (path && (!inSessionFolder(path) || (web && AUDIO.test(path)))) {
-      void openOutside(path).catch((err: unknown) => Toast.Show({ title: "Couldn't open the file", description: String(err), variant: "error" }))
-      return
-    }
+    // Web's app plays no audio and shows a plugin no web view, so a clip or a PDF gets a tab, which does
+    if (path && web && (AUDIO.test(path) || (/\.pdf$/i.test(path) && !inSessionFolder(path)))) return openElsewhere(path)
+    if (path && !inSessionFolder(path)) return openOutside(path)
     try {
       if (Links.Open({ href: path || u })) return
     } catch {
@@ -463,57 +453,38 @@ export default plugin.defineWindow((ctx) => {
   // ── Videos and audio in cards ──
   const AUDIO = /\.(mp3|mp2|wav|wave|aiff?|aifc|caf|m4[abr]|aac|adts|flac|og[ga]|opus|amr|au|snd|ac3)$/i
   const VIDEO = /\.(mp4|m4v|mov|webm)$/i
-  let mediaFrom: ProxyAccess | null = null
-  let mediaAsk: Promise<ProxyAccess | null> | null = null
-  let mediaAt = 0
+  /** The address each file loads from, kept so asking again doesn't restart a player. A link lasts a
+   *  day; one that couldn't be had is asked for again after a while. */
+  const fileSources = new Map<string, FileSource & { at: number }>()
+  const fileAsks = new Set<string>()
+  const LINK_KEPT = 20 * 3600_000
+  const FAILURE_KEPT = 30_000
 
-  /** The session's server, with a token for it: a player takes only an address. Asked again well
-   *  before the token's day is over. */
-  function mediaAccess(): Promise<ProxyAccess | null> {
-    if (mediaAsk && Date.now() - mediaAt < 12 * 3600_000) return mediaAsk
-    mediaAt = Date.now()
-    mediaAsk = (async () => {
-      const url = Servers.Endpoint()?.url.replace(/\/+$/, "")
-      const res = url ? await Server.RequestAsync<{ token?: string }>("GET", "/_inline-ui/preview-token").catch(() => null) : null
-      const token = res?.ok ? res.json?.token : undefined
-      // Connected to OpenCode without the proxy: this Mac's own one has the same files
-      return url && token ? { url, token } : web ? null : { url: LOCAL_PROXY, token: null }
-    })().catch(() => null).then((from) => {
-      mediaFrom = from
-      if (!from) mediaAsk = null
-      return from
-    })
-    return mediaAsk
-  }
-
-  function videoUrl(from: ProxyAccess, path: string): string {
-    const name = encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))
-    return `${from.url}/_inline-ui/media/${name}?path=${encodeURIComponent(path)}${from.token ? `&t=${from.token}` : ""}`
-  }
-
-  /** The address each file plays from, kept so a new token doesn't restart a player. */
-  const videoUrls = new Map<string, string>()
-
-  function audioUrl(from: ProxyAccess, path: string): string {
-    const format = /\.(mp3|m4a|m4b|aac|wav|flac)$/i.test(path) ? "" : "&format=wav"
-    return `${from.url}/_inline-ui/audio/stream?path=${encodeURIComponent(path)}${format}${from.token ? `&t=${from.token}` : ""}`
+  function fileSource(url: string, st: BlockState): FileSource | null {
+    const path = filePath(url)
+    if (!path) return { url: "", error: "The file's whole path is needed to show it." }
+    const known = fileSources.get(path)
+    if (known && Date.now() - known.at < (known.url ? LINK_KEPT : FAILURE_KEPT)) return known
+    if (!fileAsks.has(path)) {
+      fileAsks.add(path)
+      void fileUrl(path)
+        .then((from) => ({ url: from, error: "" }), (err: unknown) => ({ url: "", error: err instanceof Error ? err.message : String(err) }))
+        .then((source) => {
+          fileAsks.delete(path)
+          fileSources.set(path, { ...source, at: Date.now() })
+          trimMap(fileSources, 100)
+          host.bump(st)
+        })
+    }
+    return null
   }
 
   function videoSource(url: string, st: BlockState): string | null {
     if (/^https?:/i.test(url.trim())) return url.trim()
     const path = filePath(url)
     if (!path || !VIDEO.test(path)) return null
-    const known = videoUrls.get(path)
-    if (known) return known
-    if (mediaFrom) {
-      const src = videoUrl(mediaFrom, path)
-      videoUrls.set(path, src)
-      trimMap(videoUrls, 60)
-      return src
-    }
-    if (mediaAt && !mediaAsk) return null
-    void mediaAccess().then(() => host.bump(st))
-    return ""
+    const source = fileSource(url, st)
+    return source ? source.url || null : ""
   }
 
   const videoFailed = (src: string): boolean => {
@@ -716,6 +687,7 @@ export default plugin.defineWindow((ctx) => {
         st.videos.push(src)
         return videoFailed(src) ? null : src
       },
+      file: fileSource,
       audio: audioPlayer,
       diff(patch) {
         const k = hashText(patch)
@@ -848,7 +820,7 @@ export default plugin.defineWindow((ctx) => {
     Audio = null
   }
   const fileServices: FileServices = {
-    Http, Images, Theme, Workspace, Embeds, open, Audio, tint, proxy: webProxy(ctx),
+    Http, Images, Theme, Workspace, Embeds, open, Audio, tint, proxy: filesProxy(ctx), openTab: web ? (url) => System.OpenExternal(url) : null,
     async serverText(path) {
       const res = await Server.RequestAsync("GET", serverFileRoute(path))
       if (!res.ok || typeof res.text !== "string") throw new Error(res.status === 404 ? "File not found" : `The file couldn't be read (${res.status}).`)

@@ -5,7 +5,7 @@ import ui from "@opencode/ui"
 import { arr, childBlocks, clamp, num, rec, sf, sfOr, str, type Rec, type StreamShape, type UIBlock, type UIPayload } from "./parse"
 import {
   type Child, type Env, BODY, CARD, LABEL, MONO, STACK, WEAK, WEAKER, actionButton, avatarColor, card, colorOf, copyButton, errorRow,
-  getS, handler, iconNode, inFrame, level, muted, plain, px, rich, setS, stripAnsi, title, titled, WRAP,
+  getS, handler, iconNode, inFrame, level, muted, plain, px, rich, setS, stripAnsi, title, titled, WRAP, type FileSource,
 } from "./kit"
 import { chartBlock, gaugeBlock, ganttBlock, heatmapBlock, sankeyBlock, sparklineBlock, trendBadge } from "./charts"
 import {
@@ -15,7 +15,6 @@ import {
 import { comparisonBlock, countdownBlock, jsonBlock, kanbanBlock, logBlock } from "./structured"
 import { liveRequest, renderLive } from "./live"
 import { diffBlock } from "./diff"
-import { previewUrl } from "./files"
 
 const MAX_DEPTH = 12
 
@@ -1303,7 +1302,7 @@ function imageBlock(env: Env, d: Rec): UiNode | null {
   let body: UiNode
   if (!ref.id || (ref.state && ref.state.status === "failed")) {
     // A failed or unsupported image keeps its words: name, alt text, the reason, and a way to the original.
-    const why = !ref.id ? "Unsupported image source" : ref.state && ref.state.error ? ref.state.error : ""
+    const why = !ref.id ? "Unsupported image source" : ref.state && ref.state.error ? (/status:? 404/.test(ref.state.error) ? "The file isn't there." : ref.state.error) : ""
     body = ui.row({ w: "full", gap: 10, px: 12, py: 10, radius: 8, fill: "surface-2", border: "border-weak", align: "center", role: "img", label }, [
       ui.icon("outline-photo", { size: 18, color: "icon-weak" }),
       ui.col({ grow: 1, shrink: true, gap: 2 }, [
@@ -1359,21 +1358,12 @@ function audioBlock(env: Env, d: Rec): UiNode | null {
 }
 
 /** Where an embedded web view can read a PDF: https and loopback directly, files on the session's machine through
- *  its web proxy's preview route. Empty when the web view's URL policy would refuse it. */
-function embeddableUrl(url: string): string {
+ *  its web proxy. Null while the proxy is being asked. */
+function embeddableUrl(env: Env, url: string): FileSource | null {
   const u = url.trim()
-  if (/^https:\/\//i.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(u)) return u
-  let path = ""
-  if (u.startsWith("file://")) {
-    try {
-      path = decodeURIComponent(u.slice(7).replace(/^localhost/, ""))
-    } catch {
-      path = ""
-    }
-  } else if (u.startsWith("/") && !u.startsWith("//")) {
-    path = u
-  }
-  return path ? previewUrl(path) : ""
+  if (/^https:\/\//i.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(u)) return { url: u, error: "" }
+  if (/^(file:\/\/|\/(?!\/)|~\/)/.test(u)) return env.host.file(u, env.st)
+  return { url: "", error: "This address can't be shown inline (only https, this machine, and local files can)." }
 }
 
 function pdfBlock(env: Env, d: Rec): UiNode | null {
@@ -1381,7 +1371,8 @@ function pdfBlock(env: Env, d: Rec): UiNode | null {
   if (!url) return null
   const name = sfOr(d, "title", "label", "caption") || decodeURIComponent(url.split(/[\\/]/).pop() || "") || "PDF"
   const height = clamp(px(d.height) || 480, 200, 1200)
-  const target = embeddableUrl(url)
+  const source = embeddableUrl(env, url)
+  const target = source?.url
   const view = target ? env.host.embed(target, height, env.st) : null
   const side = target || url
   let body: UiNode
@@ -1394,15 +1385,15 @@ function pdfBlock(env: Env, d: Rec): UiNode | null {
           ])
         : null,
     ])
-  } else if (view && (view.status === "creating" || view.status === "loading")) {
+  } else if (!source || (view && (view.status === "creating" || view.status === "loading"))) {
     body = ui.col({ w: "full", h: Math.min(height, 200), radius: 8, fill: "surface-2", center: true, gap: 8 }, [
       ui.loader({ size: 16 }), ui.shimmer("Opening the PDF…", WEAK),
     ])
   } else {
     const why = !target
-      ? "This address can't be shown inline (only https, this machine, and local files can)."
+      ? source.error
       : view && view.status === "unavailable"
-        ? "This build has no embedded web view."
+        ? "PDFs can't show in the chat here. Open shows it in a browser tab."
         : `The PDF didn't load${view && view.error ? `: ${view.error}` : "."}`
     body = ui.row({ w: "full", gap: 8, px: 10, py: 8, radius: 8, fill: "surface-2", align: "center" }, [
       ui.icon("info", { size: 13, color: "icon-weak" }),

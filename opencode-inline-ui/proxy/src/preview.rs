@@ -247,17 +247,25 @@ pub fn parse_query_params(query: &str) -> (Option<String>, Option<String>) {
     (path_param, dir_param)
 }
 
-fn is_allowed_canonical_path(canonical: &Path) -> bool {
-    let Some(s) = canonical.to_str() else {
-        return false;
-    };
-    s.starts_with("/Users/")
-        || s.starts_with("/home/")
-        || s.starts_with("/tmp/")
-        || s.starts_with("/private/tmp/")
-        // This user's temporary folders, where generated pictures and videos land
-        || s.starts_with("/private/var/folders/")
-        || s.starts_with("/Volumes/")
+/// Folders that hold keys and passwords. Nothing in them has a preview worth the risk.
+const PRIVATE_FOLDERS: [&str; 8] =
+    [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".password-store", "Keychains", "1Password"];
+const PRIVATE_FILES: [&str; 3] = [".netrc", ".pgpass", ".git-credentials"];
+/// Not files on a disk: reading one can block, or drive a device.
+const SYSTEM_FOLDERS: [&str; 3] = ["/dev", "/proc", "/sys"];
+
+/// Any file may be previewed, in the session's folder or not: who asks was checked before, and
+/// their link is for this file only. Left out are keys and passwords, and what isn't a file.
+fn check_canonical_path(canonical: &Path) -> Result<(), PreviewError> {
+    if SYSTEM_FOLDERS.iter().any(|folder| canonical.starts_with(folder)) {
+        return Err(PreviewError::Forbidden("This is part of the system, not a file"));
+    }
+    let named = |name: &std::ffi::OsStr, list: &[&str]| list.iter().any(|entry| name.eq_ignore_ascii_case(entry));
+    let in_private_folder = canonical.iter().any(|part| named(part, &PRIVATE_FOLDERS));
+    if in_private_folder || canonical.file_name().is_some_and(|name| named(name, &PRIVATE_FILES)) {
+        return Err(PreviewError::Forbidden("This file holds keys or passwords, so it isn't previewed"));
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_and_validate(
@@ -278,8 +286,11 @@ pub(crate) fn resolve_and_validate(
     };
 
     let canonical = std::fs::canonicalize(&candidate).map_err(|_| PreviewError::NotFound)?;
-    if !is_allowed_canonical_path(&canonical) {
-        return Err(PreviewError::Forbidden("path outside allowed roots"));
+    check_canonical_path(&canonical)?;
+    // Folders are left in: some documents (`.pages`, `.rtfd`) are one. A pipe or socket would never end
+    let kind = std::fs::metadata(&canonical).map_err(|_| PreviewError::NotFound)?.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(PreviewError::Forbidden("This isn't a file that can be shown"));
     }
     Ok(canonical)
 }
@@ -826,4 +837,20 @@ pub async fn generate_preview(
         guard.insert(cache_key, Arc::clone(&arc));
     }
     Ok(arc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_file_but_keys_and_devices() {
+        let refused = |path: &str| matches!(check_canonical_path(Path::new(path)), Err(PreviewError::Forbidden(_)));
+        for path in ["/Users/a/.ssh/id_ed25519", "/home/a/.aws/credentials", "/Users/a/Library/Keychains/login.keychain-db", "/Users/a/.netrc", "/dev/disk0", "/proc/1/environ"] {
+            assert!(refused(path), "{path}");
+        }
+        for path in ["/opt/app/logo.svg", "/private/var/folders/x/T/clip.mp4", "/srv/media/a.pdf", "/Users/a/ssh/notes.pdf", "/developer/a.png"] {
+            assert!(!refused(path), "{path}");
+        }
+    }
 }

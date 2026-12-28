@@ -12,7 +12,7 @@ use hyper::header::{
     AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderName, HeaderValue,
     IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN, PRAGMA, RANGE, TRANSFER_ENCODING,
-    UPGRADE, VARY, WWW_AUTHENTICATE,
+    UPGRADE, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
@@ -28,7 +28,7 @@ use crate::outline::{OutlineError, SessionId};
 use crate::file_view::{self, FileRoute};
 use crate::pdf_view::{self, PdfRoute};
 use crate::preview::{self, PreviewError, PreviewKind};
-use crate::preview_token;
+use crate::preview_token::{self, NamedFile, NamedFileError, TokenScope};
 use crate::push::PushError;
 use crate::render3d;
 use crate::upstream::UpstreamError;
@@ -92,6 +92,8 @@ const PREVIEW_META_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-
 const PREVIEW_WIDTH_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-width");
 const PREVIEW_HEIGHT_HEADER: HeaderName = HeaderName::from_static("x-ocui-preview-height");
 const FRAME_MS_HEADER: HeaderName = HeaderName::from_static("x-ocui-frame-ms");
+/// For a file's own page: it shows itself, runs nothing and loads nothing.
+const DOCUMENT_POLICY: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:";
 const AUDIO_SOURCE_HEADER: HeaderName = HeaderName::from_static("x-ocui-audio-source");
 
 /// True for `localhost`, `127.0.0.1` or `[::1]`, with or without a port.
@@ -127,7 +129,15 @@ fn is_trusted_local_request(req: &Request<Incoming>) -> bool {
         .headers()
         .get(ORIGIN)
         .is_none_or(|o| o.to_str().is_ok_and(is_local_cors_origin));
-    host_ok && origin_ok
+    // A picture, video or frame on another website carries no `Origin`, but browsers name it here
+    let site_ok = req.headers().get("sec-fetch-site").is_none_or(|site| site != "cross-site");
+    host_ok && origin_ok && site_ok
+}
+
+/// The routes that serve a file from this machine's disk, which `path=` names.
+fn is_file_route(path: &str) -> bool {
+    matches!(path, "/_inline-ui/preview" | "/_inline-ui/mesh/frame" | "/_inline-ui/audio/info" | "/_inline-ui/audio/stream")
+        || path.starts_with(media::STREAM_PREFIX)
 }
 
 /// A preview request's `Origin` when the preview routes may answer it across origins: a local
@@ -136,12 +146,22 @@ fn is_trusted_local_request(req: &Request<Incoming>) -> bool {
 #[derive(Clone, Copy)]
 struct CorsOrigin<'a>(Option<&'a HeaderValue>);
 
-/// The preview token in the request's URL, when it is one this proxy issued and still honours.
+/// Whether the request's URL carries a token this proxy issued for what it asks: the very file, on
+/// a route that serves files.
 fn has_preview_token(req: &Request<Incoming>, config: &ProxyConfig) -> bool {
-    req.uri()
-        .query()
-        .and_then(preview_token::query_token)
-        .is_some_and(|token| config.preview_tokens.is_valid(token))
+    let query = req.uri().query().unwrap_or("");
+    let Some(token) = preview_token::query_token(query) else {
+        return false;
+    };
+    let wanted = if is_file_route(req.uri().path()) {
+        match NamedFile::from_query(query) {
+            Ok(file) => TokenScope::File(file),
+            Err(_) => return false,
+        }
+    } else {
+        TokenScope::App
+    };
+    config.preview_tokens.opens(token, &wanted)
 }
 
 fn cors_origin<'a>(req: &'a Request<Incoming>, config: &ProxyConfig) -> CorsOrigin<'a> {
@@ -151,7 +171,8 @@ fn cors_origin<'a>(req: &'a Request<Incoming>, config: &ProxyConfig) -> CorsOrig
 }
 
 /// `/_inline-ui/preview-token`: a preview token for a client the upstream server accepts, as
-/// `{"token", "expiresIn"}`. Any page may ask, since another server's Web page asks this one, but
+/// `{"token", "expiresIn"}`. With `path=` (and `dir=`) it opens that file only, and is refused when
+/// the file is. Any page may ask, since another server's Web page asks this one, but
 /// only with credentials it sends itself: the answer never allows cookies across origins, so a
 /// foreign page can't use the browser's own session to read a token.
 async fn handle_preview_token_request(
@@ -192,7 +213,14 @@ async fn handle_preview_token_request(
     if !trusted && !verify_upstream_auth(req, config).await {
         return respond(StatusCode::UNAUTHORIZED, r#"{"error":"Unauthorized"}"#.to_owned());
     }
-    match config.preview_tokens.issue() {
+    let scope = match token_scope(req.uri().query().unwrap_or("")).await {
+        Ok(scope) => scope,
+        Err(err) => {
+            let (status, why) = preview_error_text(err);
+            return respond(status, serde_json::json!({ "error": why.trim() }).to_string());
+        }
+    };
+    match config.preview_tokens.issue(scope) {
         Ok(token) => respond(
             StatusCode::OK,
             serde_json::json!({ "token": token.to_hex(), "expiresIn": preview_token::TOKEN_TTL.as_secs() }).to_string(),
@@ -202,6 +230,20 @@ async fn handle_preview_token_request(
             serde_json::json!({ "error": format!("No token: {err}") }).to_string(),
         ),
     }
+}
+
+/// What a token asked for with this query opens.
+async fn token_scope(query: &str) -> Result<TokenScope, PreviewError> {
+    let file = match NamedFile::from_query(query) {
+        Ok(file) => file,
+        Err(NamedFileError::Missing) if !query.contains("path=") => return Ok(TokenScope::App),
+        Err(NamedFileError::Missing) => return Err(PreviewError::BadRequest("path must be absolute, or come with its folder")),
+        Err(NamedFileError::Ambiguous) => return Err(PreviewError::BadRequest("only one file at a time")),
+    };
+    let checked = tokio::task::spawn_blocking(move || {
+        preview::resolve_and_validate(file.as_str(), None).map(|_| file)
+    });
+    checked.await.map_err(|_| PreviewError::NotFound)?.map(TokenScope::File)
 }
 
 /// Whether a preview route may serve this request: a trusted loopback request, a valid preview
@@ -315,6 +357,11 @@ async fn handle_preview_request(
             if let Ok(meta_val) = HeaderValue::from_str(&out.meta_json) {
                 headers.insert(PREVIEW_META_HEADER, meta_val);
             }
+            headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            // A page or drawing from anywhere on disk mustn't run on this address, which opens other files
+            if !matches!(out.kind, PreviewKind::Pdf | PreviewKind::Mesh) {
+                headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(DOCUMENT_POLICY));
+            }
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=30"));
             if let Ok(len_val) = HeaderValue::from_str(&out.body.len().to_string()) {
                 headers.insert(CONTENT_LENGTH, len_val);
@@ -326,8 +373,8 @@ async fn handle_preview_request(
     }
 }
 
-fn preview_error_response(err: PreviewError, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
-    let (status, msg): (StatusCode, String) = match err {
+fn preview_error_text(err: PreviewError) -> (StatusCode, String) {
+    match err {
         PreviewError::BadRequest(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")),
         PreviewError::Forbidden(m) => (StatusCode::FORBIDDEN, format!("{m}\n")),
         PreviewError::NotFound => (StatusCode::NOT_FOUND, "File not found\n".to_owned()),
@@ -336,7 +383,11 @@ fn preview_error_response(err: PreviewError, origin: CorsOrigin<'_>) -> Response
             "File exceeds 256 MB preview limit\n".to_owned(),
         ),
         PreviewError::Unsupported(m) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{m}\n")),
-    };
+    }
+}
+
+fn preview_error_response(err: PreviewError, origin: CorsOrigin<'_>) -> Response<ProxyBody> {
+    let (status, msg) = preview_error_text(err);
     let mut res = Response::new(full_body(Bytes::from(msg.into_bytes())));
     *res.status_mut() = status;
     res.headers_mut().insert(

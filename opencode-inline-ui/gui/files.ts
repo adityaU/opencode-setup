@@ -25,6 +25,8 @@ export const MAX_SOURCE = 600_000
 const MAX_EMBEDS = 4
 
 const MESH_EXTS = ["stl", "3mf", "obj", "ply", "glb", "gltf", "step", "stp"]
+/** Videos the app's player takes. */
+const VIDEO_EXTS = ["mp4", "m4v", "mov", "webm"]
 const AUDIO_EXTS = [
   "mp3", "mp2", "wav", "wave", "aif", "aiff", "aifc", "caf", "m4a", "m4b", "m4r", "aac", "adts", "flac", "ogg", "oga",
   "opus", "amr", "au", "snd", "ac3",
@@ -58,9 +60,10 @@ export interface FileServices {
   readonly Audio: AudioService | null
   /** Theme colour with alpha, from the plugin's own palette helper. */
   readonly tint: (c: Color, alpha: number) => Color
-  /** Where the preview routes are, on Web: the session's server, with a token for them. Null on
-   * Desktop, which uses this machine's proxy. Asked again once a token stops working. */
-  readonly proxy: (() => Promise<ProxyAccess | null>) | null
+  /** Where the preview routes are. */
+  readonly proxy: FileProxy
+  /** Opens an address in a browser tab, where audio plays: Web's app plays none. Null on Desktop. */
+  readonly openTab: ((url: string) => void) | null
   /** A file's text through the window's server, for one outside the workspace. */
   readonly serverText?: (path: string) => Promise<string>
 }
@@ -73,41 +76,74 @@ export interface ProxyAccess {
 
 const LOCAL_PROXY: ProxyAccess = { url: PROXY, token: null }
 
-// The proxy previews load from: this machine's until `webProxy` has answered
-let proxyAsk: (() => Promise<ProxyAccess | null>) | null = null
-let access: ProxyAccess = LOCAL_PROXY
-let accessAsk: Promise<ProxyAccess> | null = null
-let accessAt = 0
-/** The proxy to load previews from, asking for it first (or again, when `fresh` or old). Shared by
- * the plugin's previews, so a PDF widget's file finds the same proxy. */
-function ensureAccess(fresh = false): Promise<ProxyAccess> {
-  const ask = proxyAsk
-  if (!ask) return Promise.resolve(LOCAL_PROXY)
-  if (!accessAsk || fresh || Date.now() - accessAt > ACCESS_TTL_MS) {
-    accessAt = Date.now()
-    accessAsk = ask().then(
-      (a) => (access = a ?? LOCAL_PROXY),
-      () => (access = LOCAL_PROXY),
-    )
-  }
-  return accessAsk
+/** Which proxy has the session's files, and its leave to show one of them. */
+export interface FileProxy {
+  /** The proxy's address, or empty for this machine's own. */
+  where(): string
+  /** `file` is the query naming it (`path=…&dir=…`); empty for the routes that aren't about a file. */
+  ask(file: string): Promise<ProxyAccess>
 }
-/** A proxy route's URL, once the proxy to use is known. */
+
+// A link opens one file only, so each file is asked for by itself. Shared by the plugin's previews,
+// so a PDF widget's file finds the same proxy.
+interface Grant {
+  readonly at: number
+  readonly ask: Promise<ProxyAccess>
+  access: ProxyAccess | null
+}
+const MAX_GRANTS = 200
+const grants = new Map<string, Grant>()
+let fileProxy: FileProxy = { where: () => "", ask: () => Promise.resolve(LOCAL_PROXY) }
+
+const grantKey = (q: string): string => `${fileProxy.where()}|${q.split("&").filter((part) => /^(path|dir)=/.test(part)).join("&")}`
+
+/** The proxy to load a file from, asking for it first (or again, when `fresh` or old). */
+function ensureAccess(q: string, fresh = false): Promise<ProxyAccess> {
+  const key = grantKey(q)
+  const known = grants.get(key)
+  if (known && !fresh && Date.now() - known.at < ACCESS_TTL_MS) return known.ask
+  const ask = fileProxy.ask(key.slice(key.indexOf("|") + 1))
+  const grant: Grant = { at: Date.now(), ask, access: null }
+  grants.set(key, grant)
+  if (grants.size > MAX_GRANTS) {
+    const first = grants.keys().next()
+    if (!first.done) grants.delete(first.value)
+  }
+  ask.then(
+    (access) => (grant.access = access),
+    () => {
+      if (grants.get(key) === grant) grants.delete(key)
+    },
+  )
+  return ask
+}
+
+const accessFor = (q: string): ProxyAccess => grants.get(grantKey(q))?.access ?? LOCAL_PROXY
+
+/** A proxy route's URL, once the proxy may be used for it. */
 export async function proxyUrl(path: string, q: string): Promise<string> {
-  await ensureAccess()
+  await ensureAccess(q)
   return route(path, q)
 }
 
-/** A preview route's URL on the current proxy. */
+/** The same, for a file `ensureAccess` has answered for. */
 function route(path: string, q: string): string {
+  const access = accessFor(q)
   return `${access.url}${path}?${q}${access.token ? `&t=${access.token}` : ""}`
 }
 
-
-/** A file's preview URL on the current proxy. */
-export function previewUrl(path: string): string {
-  return route("/_inline-ui/preview", `path=${encodeURIComponent(path)}`)
+/** Where a file plays or shows by itself, as a player, a web view or a browser tab wants it. */
+export function fileUrl(path: string, directory = ""): Promise<string> {
+  const q = fileQuery(path, directory)
+  const ext = extOf(path)
+  if (VIDEO_EXTS.indexOf(ext) >= 0) return proxyUrl(videoRoute(path), q)
+  // Browsers don't play every format; the proxy turns the rest into one they do
+  if (AUDIO_EXTS.indexOf(ext) >= 0) return proxyUrl("/_inline-ui/audio/stream", /^(mp3|m4a|m4b|aac|wav|flac)$/.test(ext) ? q : `${q}&format=wav`)
+  return proxyUrl("/_inline-ui/preview", q)
 }
+
+/** The name is for players that go by a file's extension. */
+const videoRoute = (path: string): string => `/_inline-ui/media/${encodeURIComponent(baseName(path))}`
 
 /** Tells when a file in the workspace changes on disk: `Workspace.FileChanged` alone stays silent about
  *  files nobody watches. Null for a file outside the workspace, or on another machine. */
@@ -138,19 +174,61 @@ export async function readText(svc: FileServices, path: string, directory: strin
   throw new Error(res.error || "The file couldn't be read.")
 }
 
-/** On Web, previews come from the proxy in front of the window's server, opened with a token it
- * gives the app's own signed-in request: this machine's address is the phone's or the browser's,
+/** On Web, what the proxy in front of the window's server offers besides files is opened with a token
+ * it gives the app's own signed-in request: this machine's address is the phone's or the browser's,
  * not the server's. Null on Desktop, which uses this machine's proxy. */
 export function webProxy(ctx: WindowContext): (() => Promise<ProxyAccess | null>) | null {
   if (ctx.GetService("App").Platform !== "web") return null
+  const proxy = filesProxy(ctx)
+  return () => proxy.ask("").catch(() => null)
+}
+
+/** The proxy on the machine the session's files are on: this one, or the server's on Web and for a
+ * Desktop window that works with a remote server. That one lets a signed-in app have a file. */
+export function filesProxy(ctx: WindowContext): FileProxy {
+  const web = ctx.GetService("App").Platform === "web"
   const Server = ctx.GetService("Server")
   const Servers = ctx.GetService("Servers")
-  return async () => {
-    const url = Servers.Endpoint()?.url.replace(/\/+$/, "")
-    if (!url) return null
-    const res = await Server.RequestAsync<{ token?: string }>("GET", "/_inline-ui/preview-token")
-    const token = res.ok ? res.json?.token : undefined
-    return token ? { url, token } : null
+  const where = (): string => {
+    const server = Servers.Endpoint()
+    return !web && (server?.sameMachine ?? true) ? "" : (server?.url.replace(/\/+$/, "") ?? "")
+  }
+  return {
+    where,
+    async ask(file) {
+      const url = where()
+      if (!url && !web) return LOCAL_PROXY
+      const res = await Server.RequestAsync<{ token?: string; error?: string }>("GET", `/_inline-ui/preview-token${file ? `?${file}` : ""}`)
+      if (url && res.ok && res.json?.token) return { url, token: res.json.token }
+      throw new Error(res.json?.error || (res.status === 0 ? "The server isn't answering." : "The server this file is on doesn't offer previews."))
+    },
+  }
+}
+
+/** Opens a file the app itself won't, being outside the session's folder: in its own app when it is
+ *  on this machine, or in a browser tab. */
+export function fileOpener(ctx: WindowContext): (path: string) => void {
+  const Http = ctx.GetService("Http")
+  const System = ctx.GetService("System")
+  const proxy = filesProxy(ctx)
+  const web = ctx.GetService("App").Platform === "web"
+  const reason = (res: HttpResponse): string =>
+    res.status === 0 ? "The web proxy isn't answering." : res.status === 404 ? "The file isn't there any more." : (res.text ?? "").trim() || `The proxy answered ${res.status}.`
+  async function open(path: string): Promise<void> {
+    if (!web && !proxy.where()) {
+      const res = await Http.FetchAsync({ url: `${PROXY}/_inline-ui/open-file?${fileQuery(path, "")}`, method: "POST", timeout: 12 })
+      if (!res.ok) throw new Error(reason(res))
+      return
+    }
+    const url = await fileUrl(path)
+    // Only the headers: these files can be large. A refusal says why in its body
+    const there = await Http.FetchAsync({ url, method: "HEAD", timeout: 60 })
+    if (!there.ok) throw new Error(reason(there.status === 0 ? there : await Http.FetchAsync({ url, timeout: 60 })))
+    System.OpenExternal(url)
+  }
+  return (path) => {
+    open(path).catch((err: unknown) =>
+      ctx.GetService("Toast").Show({ title: "Couldn't open the file", description: `${err instanceof Error ? err.message : String(err)}\n${path}`, variant: "error" }))
   }
 }
 
@@ -200,7 +278,7 @@ interface DocMeta {
 type Loaded =
   | { readonly kind: "mesh"; readonly meta: MeshMeta }
   | { readonly kind: "image"; readonly image: ImageId; readonly meta: ImageMeta }
-  | { readonly kind: "pdf" | "html"; readonly url: string; readonly meta: DocMeta }
+  | { readonly kind: "pdf" | "html" | "video"; readonly url: string; readonly meta: DocMeta }
   | { readonly kind: "audio"; readonly meta: AudioMeta }
 
 type Status =
@@ -287,7 +365,7 @@ export function baseName(path: string): string {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
 }
 
-function query(path: string, directory: string): string {
+export function fileQuery(path: string, directory: string): string {
   let q = `path=${encodeURIComponent(path)}`
   if (directory && !path.startsWith("/")) q += `&dir=${encodeURIComponent(directory)}`
   return q
@@ -523,8 +601,7 @@ export interface FilePreviews {
 /** The previews, without registering them as file viewers. */
 export function createFilePreviews(ctx: WindowContext, svc: FileServices): FilePreviews {
   tint = svc.tint
-  proxyAsk = svc.proxy
-  if (proxyAsk) void ensureAccess()
+  fileProxy = svc.proxy
   const changed = ctx.CreateSignal()
   const files = new Map<string, FileEntry>()
   const embeds = new Map<string, EmbedEntry>()
@@ -613,14 +690,25 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
           return
         }
       }
-      await ensureAccess(retried)
-      if (seq !== f.seq) return
-      const url = route("/_inline-ui/preview", query(f.path, f.directory))
-      // A token the proxy no longer honours (it restarted): ask for a new one, once
-      const stale = (status: number) => status === 401 && !retried && proxyAsk !== null
       try {
+        const q = fileQuery(f.path, f.directory)
+        const access = await ensureAccess(q, retried)
+        if (seq !== f.seq) return
+        const url = route("/_inline-ui/preview", q)
+        // A token the proxy no longer honours (it restarted): ask for a new one, once
+        const stale = (status: number) => status === 401 && !retried && access.token !== null
+        if (VIDEO_EXTS.indexOf(f.ext) >= 0) {
+          const src = route(videoRoute(f.path), q)
+          const head = await svc.Http.FetchAsync({ url: src, method: "HEAD", timeout: 60 })
+          if (seq !== f.seq) return
+          if (stale(head.status)) return load(f, true)
+          if (!head.ok) throw new Error(await failure(src, head))
+          f.status = { s: "ready", data: { kind: "video", url: src, meta: { format: f.ext.toUpperCase(), file_size: Number(head.headers["content-length"]) || 0, engine: "" } } }
+          redraw()
+          return
+        }
         if (AUDIO_EXTS.indexOf(f.ext) >= 0) {
-          const info = route("/_inline-ui/audio/info", `${query(f.path, f.directory)}&bins=${WAVE_BINS}`)
+          const info = route("/_inline-ui/audio/info", `${fileQuery(f.path, f.directory)}&bins=${WAVE_BINS}`)
           const res = await svc.Http.FetchAsync<AudioMeta>({ url: info, timeout: 120 })
           if (seq !== f.seq) return
           if (stale(res.status)) return load(f, true)
@@ -675,8 +763,8 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
 
   async function failure(url: string, res: HttpResponse): Promise<string> {
     if (res.status === 0) {
-      return access.token
-        ? `The web proxy isn't answering (${access.url}).`
+      return fileProxy.where()
+        ? `The web proxy isn't answering (${fileProxy.where()}).`
         : `The local web proxy isn't answering (${PROXY}). Start it with start-opencode-web.sh.`
     }
     // A HEAD reply has no body; ask again for the reason.
@@ -717,7 +805,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     const h = Math.max(16, Math.round(v.h * DEVICE_SCALE))
     const c = v.cam
     const bg = bgHex()
-    return route("/_inline-ui/mesh/frame", `${query(f.path, f.directory)}&w=${w}&h=${h}&ss=${sharp ? 2 : 1}`) +
+    return route("/_inline-ui/mesh/frame", `${fileQuery(f.path, f.directory)}&w=${w}&h=${h}&ss=${sharp ? 2 : 1}`) +
       `&yaw=${c.yaw.toFixed(4)}&pitch=${c.pitch.toFixed(4)}&dist=${c.dist.toFixed(4)}&panx=${c.panX.toFixed(4)}&pany=${c.panY.toFixed(4)}` +
       `&mode=${v.mode}&grid=${v.grid ? 1 : 0}&light=${isLight() ? 1 : 0}${bg ? `&bg=${bg}` : ""}&fmt=${sharp ? "png" : "jpeg"}`
   }
@@ -784,7 +872,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
             redraw()
           }
         } else if (!v.shown || !v.error) {
-          v.error = res.status === 0 ? `The web proxy isn't answering (${access.url}).` : (res.text || "").trim() || `HTTP ${res.status}`
+          v.error = res.status === 0 ? `The web proxy isn't answering (${fileProxy.where() || PROXY}).` : (res.text || "").trim() || `HTTP ${res.status}`
           redraw()
         }
       } catch (err) {
@@ -1181,6 +1269,22 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
     if (entry.status === "loading" && tries < 120) task.delay(0.25, () => watchEmbed(entry, tries + 1))
   }
 
+  function videoStage(view: View, f: FileEntry, url: string, meta: DocMeta, bare: boolean): UiNode {
+    let failed = false
+    try {
+      failed = svc.Images.VideoFailed(url)
+    } catch {
+      failed = false
+    }
+    if (failed) return errorStage("This video's format doesn't play here.", view.Handler(() => load(f, true)))
+    return ui.col({ w: "full", h: "full", minH: 0 }, [
+      ui.box({ w: "full", grow: 1, minH: 0, fill: "#000000" }, [
+        ui.video({ src: url, w: "full", h: "full", controls: true, playing: false, muted: false, loop: false, fit: "contain", label: baseName(f.path) }),
+      ]),
+      hud(meta.format, meta.file_size > 0 ? [formatBytes(meta.file_size)] : [], bare ? [] : actions(view, f)),
+    ])
+  }
+
   function docStage(view: View, f: FileEntry, url: string, kind: "pdf" | "html", meta: DocMeta, bare: boolean): UiNode {
     const e = embedFor(url)
     let stage: UiNode
@@ -1199,10 +1303,12 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
       stage = centered([
         ui.icon(`file:${baseName(f.path)}` as IconName, { size: 32, color: "text-weak" }),
         ui.text(baseName(f.path), { size: 14, weight: "medium", color: "text-strong" }),
-        ui.text(e.status === "unavailable" ? "This build has no embedded web view, so the page can't be shown here." : `The page didn't load${e.error ? `: ${e.error}` : "."}`,
+        ui.text(e.status === "unavailable" ? svc.openTab ? "OpenCode Web can't show this kind of document here." : "This build has no embedded web view, so the page can't be shown here." : `The page didn't load${e.error ? `: ${e.error}` : "."}`,
           { size: 13, color: "text-weak", wrap: true, maxW: 440, textAlign: "center" }),
         ui.box({ h: 4 }),
-        svc.open ? toolButton("Open in Preview", false, view.Handler(() => svc.open?.(f.path))) : null,
+        svc.openTab
+          ? toolButton("Open in a browser tab", false, view.Handler(() => svc.openTab?.(url)))
+          : svc.open ? toolButton("Open in Preview", false, view.Handler(() => svc.open?.(f.path))) : null,
       ])
     }
     const items: HudItem[] = []
@@ -1218,7 +1324,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
   const audioUi = new Map<string, { hover: number }>()
 
   function streamUrl(f: FileEntry): string {
-    return route("/_inline-ui/audio/stream", query(f.path, f.directory))
+    return route("/_inline-ui/audio/stream", fileQuery(f.path, f.directory))
   }
 
   function pollPlayer(run: number): void {
@@ -1255,6 +1361,11 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
   }
 
   function play(f: FileEntry, from: number): void {
+    if (svc.openTab) {
+      const openTab = svc.openTab
+      void fileUrl(f.path, f.directory).then(openTab, () => load(f, true))
+      return
+    }
     const A = svc.Audio
     if (!A) return
     if (player.key === f.key && player.status === "paused") {
@@ -1364,7 +1475,7 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
       audioUi.set(f.key, u)
     }
     const ux = u
-    const noAudio = !svc.Audio
+    const noAudio = !svc.Audio && !svc.openTab
     const toggle = view.Handler(() => {
       if (status === "playing") pause()
       else play(f, -1)
@@ -1490,9 +1601,10 @@ export function createFilePreviews(ctx: WindowContext, svc: FileServices): FileP
       if (d.kind === "mesh") return meshStage(view, f, d.meta, bare)
       if (d.kind === "image") return imageStage(view, f, d.image, d.meta, bare)
       if (d.kind === "audio") return audioStage(view, f, d.meta, bare)
+      if (d.kind === "video") return videoStage(view, f, d.url, d.meta, bare)
       return docStage(view, f, d.url, d.kind, d.meta, bare)
     }
-    // Desktop stops drawing a web view inside a memo as soon as the memo is reused
+    // Desktop stops drawing a web view inside a memo as soon as the memo is reused, and a player keeps its own state
     const webView = st.s === "ready" && !f.source && st.data.kind !== "mesh" && st.data.kind !== "image" && st.data.kind !== "audio"
     return webView ? drawn() : view.Memo(`file-preview:${f.key}`, version, drawn) || loadingStage()
   }
