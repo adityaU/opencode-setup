@@ -27,6 +27,8 @@ export interface Features {
   /** The step a session is on, or null as it ends. `source` is the card or call that says so: only
    * the one that named the current step can end it. Safe to call while drawing. */
   noteStep(sessionId: string, source: string, rec: ToolRecord | null): void
+  /** The session's step isn't known any more. Safe to call while drawing. */
+  forgetStep(sessionId: string): void
 }
 
 const JUMP_ANCHOR = "tool-ui-jump"
@@ -69,6 +71,10 @@ export function installFeatures(ctx: WindowContext, deps: FeatureDeps): Features
       steps.delete(sessionId)
     }
     task.defer(() => live.Fire())
+  }
+
+  function forgetStep(sessionId: string): void {
+    if (steps.delete(sessionId)) task.defer(() => live.Fire())
   }
 
   function noteSession(session: Session): void {
@@ -370,5 +376,5 @@ export function installFeatures(ctx: WindowContext, deps: FeatureDeps): Features
     },
   })
 
-  return { noteStep }
+  return { noteStep, forgetStep }
 }

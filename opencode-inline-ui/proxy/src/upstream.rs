@@ -49,7 +49,7 @@ fn service_file() -> Option<PathBuf> {
 }
 
 /// The service's sign-in, read each time: `opencode service set password` may change it.
-async fn authorization() -> Option<HeaderValue> {
+pub async fn authorization() -> Option<HeaderValue> {
     let raw = tokio::fs::read(service_file()?).await.ok()?;
     let password = serde_json::from_slice::<ServiceFile>(&raw).ok()?.password?;
     let mut value = HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(format!("opencode:{password}")))).ok()?;

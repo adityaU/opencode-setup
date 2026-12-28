@@ -24,6 +24,7 @@
     "./**/*.ts",
     "./types.d.ts",
     "../gui/classify.ts",
+    "../gui/fold-line.ts",
     "../gui/limits.ts",
     "../gui/ndjson.ts",
     "../gui/store.ts"

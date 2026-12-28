@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -16,6 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::assistant_widgets;
+use crate::folds::{self, Change, Folds, Line, TurnState};
 
 const MAX_OUTPUT_CHARS: usize = 32_768;
 const MAX_REASONING_CHARS: usize = 24_576;
@@ -43,7 +45,7 @@ pub enum Client {
 
 impl Client {
     /// Rune clients share one reducer: converted history, card snapshots, folded notices.
-    const fn rune(self) -> bool {
+    pub const fn rune(self) -> bool {
         matches!(self, Self::Browser | Self::Desktop)
     }
 
@@ -72,6 +74,11 @@ pub fn is_messages_path(path: &str) -> bool {
 }
 
 /// Returns true for `GET /api/event` (or legacy `/event`).
+/// The session of a `…/session/<id>/message` path.
+pub fn messages_session(path: &str) -> Option<&str> {
+    path.split_once("/session/")?.1.split('/').next().filter(|id| !id.is_empty())
+}
+
 pub fn is_event_stream_path(path: &str) -> bool {
     matches!(path, "/api/event" | "/event")
 }
@@ -968,6 +975,61 @@ struct MessageStreamState {
     running: HashSet<String>,
     /// Settled card text by ordinal, so a late background shell result can update it.
     closed_cards: HashMap<u64, String>,
+    /// The empty text that stands here for steps drawn in an older message's card. History has it too,
+    /// so the texts after it have the same number in both.
+    joined_ordinal: Option<u64>,
+}
+
+/// The texts of a message in history as stored, by their numbers.
+#[derive(Default)]
+struct SaidTexts {
+    texts: VecDeque<u64>,
+    /// The last part, when it is a text without its first word yet.
+    started: Option<u64>,
+}
+
+fn said_texts(history: &Value) -> HashMap<String, SaidTexts> {
+    let messages = history.get("data").and_then(Value::as_array).into_iter().flatten();
+    let read = |message: &Value| {
+        let parts = message.get("content")?.as_array()?;
+        let mut said = SaidTexts::default();
+        let texts = parts.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some("text"));
+        for (part, ordinal) in texts.zip(0..) {
+            if part.get("text").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()) {
+                said.texts.push_back(ordinal);
+            } else if parts.last().is_some_and(|last| std::ptr::eq(last, part)) {
+                said.started = Some(ordinal);
+            }
+        }
+        Some((message.get("id")?.as_str()?.to_owned(), said))
+    };
+    messages.filter_map(read).collect()
+}
+
+/// A running turn that is folded: its texts stay away from the client.
+struct LiveFold {
+    /// A message of the turn.
+    id: Option<String>,
+    /// The text that holds the fold's line.
+    line_at: Option<(String, u64)>,
+    calls: HashSet<String>,
+    started: Option<i64>,
+    /// The text being written now, for when it is unfolded.
+    writing: Option<(String, u64, String)>,
+}
+
+impl LiveFold {
+    fn line(&self) -> String {
+        let id = self.id.as_deref().unwrap_or_default();
+        Line { id, st: TurnState::Working, tools: self.calls.len(), t0: self.started, t1: None }.text()
+    }
+}
+
+/// History a stream asks for.
+pub struct HistoryRequest {
+    pub session: String,
+    /// Where its last turn stands.
+    pub last: TurnState,
 }
 
 /// Where a background shell's row lives in the stream.
@@ -992,7 +1054,15 @@ pub struct SseCardRewriter {
     shell_rows: HashMap<String, ShellRow>,
     /// Sessions whose running turn this stream has picked up from history.
     seeded: HashSet<String>,
-    history_request: Option<String>,
+    history_request: Option<HistoryRequest>,
+    folds: Arc<Folds>,
+    live_folds: HashMap<String, LiveFold>,
+    /// Sessions whose running turn is known to be folded or not.
+    decided: HashSet<String>,
+    /// Folded sessions to draw again, as a turn ended or an old card changed.
+    redraws: VecDeque<HistoryRequest>,
+    /// The message each running session writes now. History may be ahead of it.
+    current: HashMap<String, String>,
 }
 
 /// Whether a frame went through, or waits for its session's history.
@@ -1002,9 +1072,10 @@ enum Flow {
 }
 
 impl SseCardRewriter {
-    pub fn new(client: Client) -> Self {
+    pub fn new(client: Client, folds: Arc<Folds>) -> Self {
         Self {
             client,
+            folds,
             ..Self::default()
         }
     }
@@ -1033,26 +1104,179 @@ impl SseCardRewriter {
 
     /// The session whose history the stream needs before it can go on, once per request.
     /// Fetch it and pass it to [`Self::seed`], then call `push_chunk(&[])` to continue.
-    pub fn take_history_request(&mut self) -> Option<String> {
+    pub fn take_history_request(&mut self) -> Option<HistoryRequest> {
         self.history_request.take()
+    }
+
+    /// Whether anything in a session is folded.
+    pub fn is_folded(&self, session_id: &str) -> bool {
+        self.folds.of(session_id).is_some()
+    }
+
+    /// The next folded session to draw again: fetch its history for [`Self::redraw`].
+    pub fn take_redraw(&mut self) -> Option<HistoryRequest> {
+        self.redraws.pop_front()
     }
 
     /// Continues the cards the client already has from `history` (that session's newest
     /// `/message` page, as upstream sent it). `None` when it couldn't be read: the stream then
     /// goes on without it.
-    pub fn seed(&mut self, session_id: &str, history: Option<Value>) {
+    pub fn seed(&mut self, session_id: &str, history: Option<Value>) -> Vec<u8> {
         if self.seeded.len() >= MAX_TRACKED_MESSAGES {
             self.seeded.clear();
         }
-        self.seeded.insert(session_id.to_owned());
+        if self.decided.len() >= MAX_TRACKED_MESSAGES {
+            self.decided.clear();
+        }
+        let known = !self.seeded.insert(session_id.to_owned());
+        self.decided.insert(session_id.to_owned());
         let Some(mut view) = history else {
-            return;
+            return Vec::new();
         };
+        let said = if known { HashMap::new() } else { said_texts(&view) };
         // What the client drew: the same rewrite its history page went through
         rewrite_messages(&mut view, self.client);
         let Some(messages) = view.get("data").and_then(Value::as_array).or_else(|| view.as_array()) else {
-            return;
+            return Vec::new();
         };
+        if !known {
+            self.continue_cards(session_id, messages, said);
+        }
+        let mut out = Vec::new();
+        self.draw_folds(session_id, messages, TurnState::Working, None, &mut out);
+        out
+    }
+
+    /// Draws a session's folds again from `history`: after `change`, or as its turn ended.
+    pub fn redraw(&mut self, session_id: &str, history: Option<Value>, last: TurnState, change: Option<&Change>) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(mut view) = history {
+            rewrite_messages(&mut view, self.client);
+            if let Some(messages) = view.get("data").and_then(Value::as_array) {
+                self.draw_folds(session_id, messages, last, change, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Whether the client has this text already: history may be ahead of the stream.
+    fn is_drawn(&self, session_id: &str, message: &str, ordinal: u64) -> bool {
+        let Some(current) = self.current.get(session_id) else { return true };
+        match message.cmp(current.as_str()) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => self
+                .messages
+                .get(&(session_id.to_owned(), message.to_owned()))
+                .is_some_and(|state| ordinal < state.next_text_ordinal),
+        }
+    }
+
+    fn draw_folds(&mut self, session_id: &str, messages: &[Value], last: TurnState, change: Option<&Change>, out: &mut Vec<u8>) {
+        let folds = change.map(|change| Arc::clone(&change.after)).or_else(|| self.folds.of(session_id)).unwrap_or_default();
+        let turns = folds::turns(messages, last);
+        let template = Map::from_iter([("created".to_owned(), json!(now_ms()))]);
+        let before = self.live_folds.remove(session_id);
+        // A turn that just ended may be followed by one already
+        let recent = turns.len().saturating_sub(2);
+        for (index, turn) in turns.iter().enumerate() {
+            let closed = folds.is_closed(turn.key);
+            let wanted = match change {
+                Some(Change { turn: Some(one), .. }) => one == turn.key,
+                Some(change) => closed != change.before.is_closed(turn.key),
+                None => closed && index >= recent,
+            };
+            let running = turn.state == TurnState::Working;
+            if closed && running {
+                let line_at = turn.slots.first().filter(|slot| self.is_drawn(session_id, slot.message, slot.ordinal));
+                let writing = turn.slots.last().map(|slot| (slot.message.to_owned(), slot.ordinal, slot.text.to_owned()));
+                self.live_folds.insert(session_id.to_owned(), LiveFold {
+                    id: line_at.map(|slot| slot.message.to_owned()),
+                    line_at: line_at.map(|slot| (slot.message.to_owned(), slot.ordinal)),
+                    calls: turn.calls(),
+                    started: turn.start,
+                    writing: writing.filter(|(_, _, text)| native_card_body(text).is_none()),
+                });
+            }
+            if !wanted {
+                continue;
+            }
+            let texts = closed.then(|| turn.folded()).flatten();
+            for (at, slot) in turn.slots.iter().enumerate() {
+                let text = texts.as_ref().and_then(|texts| texts.get(at)).map_or(slot.text, |text| text);
+                if self.is_drawn(session_id, slot.message, slot.ordinal) {
+                    self.emit_text(&template, session_id, slot.message, slot.ordinal, text, out);
+                }
+            }
+            if closed || !running {
+                continue;
+            }
+            // What the stream knows of the open turn is newer
+            if let Some((message, ordinal, text)) = before.as_ref().and_then(|fold| fold.writing.as_ref()) {
+                self.emit_text(&template, session_id, message, *ordinal, text, out);
+            }
+            if let Some((message, ordinal, card)) = self.open_card(session_id) {
+                self.emit_text(&template, session_id, &message, ordinal, &card, out);
+            }
+        }
+    }
+
+    /// The card that still takes steps, closed as the client needs it.
+    fn open_card(&self, session_id: &str) -> Option<(String, u64, String)> {
+        let anchor = self.card_anchors.get(session_id)?;
+        let state = self.messages.get(&(session_id.to_owned(), anchor.to_owned()))?;
+        Some((anchor.to_owned(), state.open_card_ordinal?, format!("{}{FENCE_CLOSE}", state.open_card_buf)))
+    }
+
+    /// A text began in a folded turn: the client gets the fold's line or nothing in its place.
+    fn cover_slot(&mut self, template: &Map<String, Value>, session_id: &str, msg_id: &str, ordinal: u64, out: &mut Vec<u8>) {
+        let Some(fold) = self.live_folds.get_mut(session_id) else { return };
+        let text = if fold.line_at.is_none() {
+            fold.id.get_or_insert_with(|| msg_id.to_owned());
+            fold.line_at = Some((msg_id.to_owned(), ordinal));
+            fold.line()
+        } else {
+            String::new()
+        };
+        self.emit_text(template, session_id, msg_id, ordinal, &text, out);
+    }
+
+    /// Counts a call in a folded turn's line.
+    fn count_call(&mut self, template: &Map<String, Value>, session_id: &str, id: &str, out: &mut Vec<u8>) {
+        let Some(fold) = self.live_folds.get_mut(session_id) else { return };
+        if !fold.calls.insert(id.to_owned()) {
+            return;
+        }
+        if let Some((message, ordinal)) = fold.line_at.clone() {
+            let line = fold.line();
+            self.emit_text(template, session_id, &message, ordinal, &line, out);
+        }
+    }
+
+    /// Marks where a message's steps went into an older message's card, as history does.
+    fn mark_joined(&mut self, template: &Map<String, Value>, session_id: &str, msg_id: &str, out: &mut Vec<u8>) {
+        let state = self.state_for(session_id, msg_id);
+        if state.joined_ordinal.is_some() {
+            return;
+        }
+        let ordinal = state.next_text_ordinal;
+        state.next_text_ordinal = ordinal.saturating_add(1);
+        state.joined_ordinal = Some(ordinal);
+        self.emit_started(template, session_id, msg_id, ordinal, out);
+        self.emit_text(template, session_id, msg_id, ordinal, "", out);
+    }
+
+    fn emit_started(&mut self, template: &Map<String, Value>, session_id: &str, msg_id: &str, ordinal: u64, out: &mut Vec<u8>) {
+        let data = Map::from_iter([
+            ("sessionID".to_owned(), json!(session_id)),
+            ("assistantMessageID".to_owned(), json!(msg_id)),
+            ("ordinal".to_owned(), json!(ordinal)),
+        ]);
+        let event = self.make_envelope(template, "session.text.started", data);
+        Self::emit_sse_event(out, &event);
+    }
+
+    fn continue_cards(&mut self, session_id: &str, messages: &[Value], mut said: HashMap<String, SaidTexts>) {
         let mut ordered: Vec<&Value> = messages.iter().collect();
         if let (Some(first), Some(last)) = (
             ordered.first().and_then(|m| message_created(m)),
@@ -1078,6 +1302,7 @@ impl SseCardRewriter {
                 continue;
             };
             let mut ordinal = 0u64;
+            let mut said = said.remove(msg_id).unwrap_or_default();
             for part in parts {
                 let Some(text) = part.get("text").and_then(Value::as_str) else {
                     open = None;
@@ -1086,8 +1311,15 @@ impl SseCardRewriter {
                 let this = ordinal;
                 ordinal = ordinal.saturating_add(1);
                 let Some(body) = native_card_body(text) else {
-                    if !text.trim().is_empty() {
+                    let is_said = !text.trim().is_empty();
+                    if is_said {
                         open = None;
+                    }
+                    let state = self.state_for(session_id, msg_id);
+                    state.joined_ordinal = text.is_empty().then_some(this);
+                    // The stream may still have to tell of it, when history was ahead
+                    if is_said && let Some(original) = said.texts.pop_front() {
+                        state.orig_to_out_ordinal.insert(original, this);
                     }
                     continue;
                 };
@@ -1104,6 +1336,11 @@ impl SseCardRewriter {
                 open = Some((msg_id, this));
             }
             let state = self.state_for(session_id, msg_id);
+            if let Some(original) = said.started
+                && let Some(this) = state.joined_ordinal.take()
+            {
+                state.orig_to_out_ordinal.insert(original, this);
+            }
             state.next_text_ordinal = state.next_text_ordinal.max(ordinal);
             state.next_card_index = state.next_card_index.max(ordinal);
         }
@@ -1194,10 +1431,14 @@ impl SseCardRewriter {
         if let Some(ord) = existing {
             return ord;
         }
+        let joined;
         let (ord, opening) = {
             let st = self.state_for(session_id, msg_id);
-            let ord = st.next_text_ordinal;
-            st.next_text_ordinal = st.next_text_ordinal.saturating_add(1);
+            joined = st.joined_ordinal.take();
+            let ord = joined.unwrap_or(st.next_text_ordinal);
+            if joined.is_none() {
+                st.next_text_ordinal = ord.saturating_add(1);
+            }
             let opening = card_opening(msg_id, st.next_card_index);
             st.next_card_index = st.next_card_index.saturating_add(1);
             st.open_card_ordinal = Some(ord);
@@ -1206,15 +1447,10 @@ impl SseCardRewriter {
             (ord, opening)
         };
 
-        let mut start_data = Map::new();
-        start_data.insert("sessionID".to_owned(), Value::String(session_id.to_owned()));
-        start_data.insert(
-            "assistantMessageID".to_owned(),
-            Value::String(msg_id.to_owned()),
-        );
-        start_data.insert("ordinal".to_owned(), json!(ord));
-        let start_evt = self.make_envelope(template, "session.text.started", start_data);
-        Self::emit_sse_event(out, &start_evt);
+        if joined.is_none() {
+            self.emit_started(template, session_id, msg_id, ord, out);
+            self.cover_slot(template, session_id, msg_id, ord, out);
+        }
 
         if self.client.rune() {
             return ord;
@@ -1250,7 +1486,13 @@ impl SseCardRewriter {
         }
         let previous_anchor = self.card_anchors.remove(session_id);
         let anchor = previous_anchor.as_deref().unwrap_or(msg_id);
+        if rune && anchor != msg_id {
+            self.mark_joined(template, session_id, msg_id, out);
+        }
         let ord = self.ensure_card_open(template, session_id, anchor, out);
+        if rune && kind == "tc" {
+            self.count_call(template, session_id, id, out);
+        }
         let state = self.state_for(session_id, anchor);
         match kind {
             "tc" => {
@@ -1375,6 +1617,22 @@ impl SseCardRewriter {
         text: &str,
         out: &mut Vec<u8>,
     ) {
+        // A folded turn shows its cards once it is opened
+        if !self.live_folds.contains_key(session_id) {
+            self.emit_text(template, session_id, msg_id, ordinal, text, out);
+        }
+    }
+
+    /// Puts `text` in place of one of the client's texts.
+    fn emit_text(
+        &mut self,
+        template: &Map<String, Value>,
+        session_id: &str,
+        msg_id: &str,
+        ordinal: u64,
+        text: &str,
+        out: &mut Vec<u8>,
+    ) {
         let data = Map::from_iter([
             ("sessionID".to_owned(), json!(session_id)),
             ("assistantMessageID".to_owned(), json!(msg_id)),
@@ -1432,6 +1690,11 @@ impl SseCardRewriter {
         };
         let (session, message) = &key;
         self.emit_card_snapshot(ctx.evt_obj, session, message, row.ordinal, &text, out);
+        if settled && self.folds.of(session).is_some() {
+            // Its turn may be folded
+            let last = if self.current.contains_key(session) { TurnState::Working } else { TurnState::Done };
+            self.redraws.push_back(HistoryRequest { session: session.to_owned(), last });
+        }
         if settled && let Some(state) = self.messages.get_mut(&key) {
             state.closed_cards.insert(row.ordinal, text);
         }
@@ -1614,9 +1877,9 @@ impl SseCardRewriter {
                 || (!self.client.rune() && is_question_tool(&name))
             {
                 self.close_all_for_session(ctx.evt_obj, ctx.session_id, out);
-                self.state_for(ctx.session_id, ctx.msg_id)
-                    .passthrough_tools
-                    .insert(id);
+                let state = self.state_for(ctx.session_id, ctx.msg_id);
+                state.joined_ordinal = None;
+                state.passthrough_tools.insert(id);
                 out.extend_from_slice(ctx.frame.as_bytes());
                 return;
             }
@@ -1698,6 +1961,7 @@ impl SseCardRewriter {
                 self.close_card_if_open(ctx.evt_obj, ctx.session_id, ctx.msg_id, out);
             }
             let st = self.state_for(ctx.session_id, ctx.msg_id);
+            st.joined_ordinal = None;
             let out_ord = if let Some(&existing) = st.orig_to_out_ordinal.get(&orig_ord) {
                 existing
             } else {
@@ -1713,6 +1977,48 @@ impl SseCardRewriter {
                 .and_then(|st| st.orig_to_out_ordinal.get(&orig_ord).copied())
         };
         assigned.filter(|&out_ord| out_ord != orig_ord)
+    }
+
+    /// Keeps the texts of a folded turn from the client. Returns true for an event it doesn't get.
+    fn hold_text(&mut self, ctx: &SseEventCtx<'_>, ordinal: u64) -> bool {
+        let Some(fold) = self.live_folds.get_mut(ctx.session_id) else { return false };
+        match ctx.evt_type {
+            "session.text.started" => {
+                fold.writing = Some((ctx.msg_id.to_owned(), ordinal, String::new()));
+                false
+            }
+            "session.text.delta" => {
+                if let (Some((_, at, text)), Some(delta)) = (&mut fold.writing, ctx.data_obj.get("delta").and_then(Value::as_str))
+                    && *at == ordinal
+                {
+                    text.push_str(delta);
+                }
+                true
+            }
+            _ => {
+                fold.writing = None;
+                true
+            }
+        }
+    }
+
+    /// A turn began or ended, so whether the running one is folded has to be asked again.
+    fn turn_changed(&mut self, ctx: &SseEventCtx<'_>) {
+        let last = match ctx.evt_type {
+            "session.execution.succeeded" => Some(TurnState::Done),
+            "session.execution.failed" => Some(TurnState::Failed),
+            "session.execution.interrupted" => Some(TurnState::Stopped),
+            "session.execution.started" | "session.inbox.delivered" => None,
+            _ => return,
+        };
+        self.decided.remove(ctx.session_id);
+        if let Some(last) = last {
+            self.current.remove(ctx.session_id);
+            self.live_folds.remove(ctx.session_id);
+            if self.folds.of(ctx.session_id).is_some() {
+                self.redraws.push_back(HistoryRequest { session: ctx.session_id.to_owned(), last });
+            }
+        }
     }
 
     fn finish_activity_on_event(&mut self, ctx: &SseEventCtx<'_>, out: &mut Vec<u8>) -> bool {
@@ -1776,9 +2082,16 @@ impl SseCardRewriter {
         }
         // A Rune client that connected while this session was busy already shows its cards
         // from history. Pick those up first, or its events would start new cards.
-        if self.client.rune() && !msg_id.is_empty() && !self.seeded.contains(session_id) {
-            self.history_request = Some(session_id.to_owned());
-            return Flow::NeedsHistory;
+        // A folded session's turn may begin folded, too.
+        if self.client.rune() && !msg_id.is_empty() {
+            let undecided = !self.decided.contains(session_id) && self.folds.of(session_id).is_some();
+            if self.current.get(session_id).is_none_or(|current| current != msg_id) {
+                self.current.insert(session_id.to_owned(), msg_id.to_owned());
+            }
+            if undecided || !self.seeded.contains(session_id) {
+                self.history_request = Some(HistoryRequest { session: session_id.to_owned(), last: TurnState::Working });
+                return Flow::NeedsHistory;
+            }
         }
 
         let ctx = SseEventCtx {
@@ -1792,6 +2105,9 @@ impl SseCardRewriter {
         };
         if self.client.rune() && evt_type == "session.inbox.enqueued" && self.fold_shell_result(&ctx, out) {
             return Flow::Done;
+        }
+        if self.client.rune() {
+            self.turn_changed(&ctx);
         }
         if self.finish_activity_on_event(&ctx, out) || msg_id.is_empty() {
             out.extend_from_slice(frame.as_bytes());
@@ -1813,6 +2129,12 @@ impl SseCardRewriter {
                 format!("history:{msg_id}:{ordinal}")
             });
             let ordinal = self.text_ordinal(&ctx, out);
+            let shown = ordinal.or_else(|| data_obj.get("ordinal").and_then(Value::as_u64)).unwrap_or(0);
+            if self.hold_text(&ctx, shown) {
+                return Flow::Done;
+            }
+            let (session, message) = (session_id.to_owned(), msg_id.to_owned());
+            let begins = evt_type == "session.text.started" && self.live_folds.contains_key(&session);
             let mut changed = false;
             if let Some(data) = evt.get_mut("data").and_then(Value::as_object_mut) {
                 if let Some(ordinal) = ordinal {
@@ -1832,11 +2154,19 @@ impl SseCardRewriter {
             } else {
                 out.extend_from_slice(frame.as_bytes());
             }
+            if begins && let Some(event) = evt.as_object() {
+                self.cover_slot(event, &session, &message, shown, out);
+            }
         } else {
             out.extend_from_slice(frame.as_bytes());
         }
         Flow::Done
     }
+}
+
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Finds the byte index just past the first SSE frame boundary (`\n\n` or `\r\n\r\n`).
@@ -1872,7 +2202,7 @@ mod tests {
     /// Feeds a stream that started with its sessions idle: history requests get no page.
     fn feed(rewriter: &mut SseCardRewriter, chunk: &[u8]) -> Vec<u8> {
         let mut out = rewriter.push_chunk(chunk);
-        while let Some(session) = rewriter.take_history_request() {
+        while let Some(HistoryRequest { session, .. }) = rewriter.take_history_request() {
             rewriter.seed(&session, None);
             out.extend(rewriter.push_chunk(&[]));
         }
@@ -1888,6 +2218,39 @@ mod tests {
     }
 
     #[test]
+    fn a_text_history_was_ahead_with_keeps_its_number() {
+        // Read as its first step started, history may already have the text the stream tells of next
+        for text in ["", "Look"] {
+            let history = json!({ "data": [
+                { "id": "msg_u", "type": "user", "time": { "created": 1 }, "text": "go" },
+                { "id": "m1", "type": "assistant", "time": { "created": 2 }, "content": [{ "type": "text", "text": text }] }
+            ] });
+            let mut page = Some(history);
+            let mut rewriter = SseCardRewriter::new(Client::Desktop, Arc::default());
+            let mut out = Vec::new();
+            for event in [
+                json!({"type":"session.step.started","data":{"sessionID":"s","assistantMessageID":"m1"}}),
+                json!({"type":"session.text.started","data":{"sessionID":"s","assistantMessageID":"m1","ordinal":0}}),
+                json!({"type":"session.text.delta","data":{"sessionID":"s","assistantMessageID":"m1","ordinal":0,"delta":"Look"}}),
+                json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m1","id":"c1","name":"read"}}),
+                json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m1","id":"c1","input":{"path":"a"}}}),
+            ] {
+                out.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
+                while let Some(HistoryRequest { session, .. }) = rewriter.take_history_request() {
+                    out.extend(rewriter.seed(&session, page.take()));
+                    out.extend(rewriter.push_chunk(&[]));
+                }
+            }
+            let numbers: Vec<Option<u64>> = sse_events(&out)
+                .iter()
+                .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.text.started"))
+                .map(|event| event.pointer("/data/ordinal").and_then(Value::as_u64))
+                .collect();
+            assert_eq!(numbers, [Some(0), Some(1)], "{text:?}");
+        }
+    }
+
+    #[test]
     fn stream_joining_a_busy_turn_continues_its_history_card() -> Result<(), String> {
         // The client loaded history while m1's shell ran, then m2 started: both belong in
         // m1's card, as they would have on a stream that saw the whole turn
@@ -1899,7 +2262,7 @@ mod tests {
             }] }
         ] });
         let mut page = Some(history);
-        let mut rewriter = SseCardRewriter::new(Client::Browser);
+        let mut rewriter = SseCardRewriter::new(Client::Browser, Arc::default());
         let mut out = Vec::new();
         for event in [
             json!({"type":"session.tool.success","data":{"sessionID":"s","assistantMessageID":"m1","id":"c1","content":[{"type":"text","text":"done"}]}}),
@@ -1908,7 +2271,7 @@ mod tests {
             json!({"type":"session.tool.called","data":{"sessionID":"s","assistantMessageID":"m2","id":"c2","input":{"path":"a"}}}),
         ] {
             out.extend(rewriter.push_chunk(format!("data: {event}\n\n").as_bytes()));
-            while let Some(session) = rewriter.take_history_request() {
+            while let Some(HistoryRequest { session, .. }) = rewriter.take_history_request() {
                 assert_eq!(session, "s");
                 rewriter.seed(&session, page.take());
                 out.extend(rewriter.push_chunk(&[]));
@@ -1916,7 +2279,8 @@ mod tests {
         }
         let events = sse_events(&out);
         let kinds: Vec<&str> = events.iter().filter_map(|e| e.get("type").and_then(Value::as_str)).collect();
-        assert!(!kinds.contains(&"session.text.started"), "{kinds:?}");
+        // m2 only gets the empty text that history has for steps drawn elsewhere
+        assert_eq!(kinds.iter().filter(|kind| **kind == "session.text.started").count(), 1, "{kinds:?}");
         let last = events
             .iter()
             .rfind(|e| e.get("type").and_then(Value::as_str) == Some("session.text.ended"))
@@ -1955,7 +2319,7 @@ mod tests {
             json!({"type":"session.tool.success","data":{"sessionID":"s","assistantMessageID":"m","id":"c2","content":[]}}),
         ];
         let stream = events.each_ref().map(|event| format!("data: {event}\n\n")).concat();
-        let live = |client| sse_events(&feed(&mut SseCardRewriter::new(client), stream.as_bytes()));
+        let live = |client| sse_events(&feed(&mut SseCardRewriter::new(client, Arc::default()), stream.as_bytes()));
         assert_eq!(live(Client::Desktop), events);
         for name in HTML_TOOLS {
             let call = Map::from_iter([("type".to_owned(), json!("tool")), ("name".to_owned(), json!(name))]);
@@ -1978,7 +2342,7 @@ mod tests {
             settled,
         ];
         for client in [Client::Browser, Client::Desktop, Client::Other] {
-            let mut rewriter = SseCardRewriter::new(client);
+            let mut rewriter = SseCardRewriter::new(client, Arc::default());
             let mut out = Vec::new();
             for event in &events {
                 out.extend(feed(&mut rewriter, format!("data: {event}\n\n").as_bytes()));
@@ -2023,7 +2387,7 @@ mod tests {
 
     #[test]
     fn a_running_call_keeps_only_its_last_report() -> Result<(), String> {
-        let mut rewriter = SseCardRewriter::new(Client::Desktop);
+        let mut rewriter = SseCardRewriter::new(Client::Desktop, Arc::default());
         feed(&mut rewriter, &tool_event("input.started", "t1", &json!({"name":"shell"})));
         feed(&mut rewriter, &tool_event("called", "t1", &json!({"input":{"command":"make"}})));
         feed(&mut rewriter, &tool_event("progress", "t1", &json!({"metadata":{"shellID":"sh1","output":"one"}})));
@@ -2041,7 +2405,7 @@ mod tests {
     #[test]
     fn a_full_card_hands_over_to_a_new_one() -> Result<(), String> {
         let output = "x".repeat(MAX_OUTPUT_CHARS);
-        let mut rewriter = SseCardRewriter::new(Client::Desktop);
+        let mut rewriter = SseCardRewriter::new(Client::Desktop, Arc::default());
         let mut largest = 0;
         for n in 0..60 {
             let id = format!("t{n}");
@@ -2105,10 +2469,10 @@ mod tests {
         }});
         let input = format!("data: {ended}\n\n");
         assert_eq!(
-            SseCardRewriter::new(Client::Other).push_chunk(input.as_bytes()),
+            SseCardRewriter::new(Client::Other, Arc::default()).push_chunk(input.as_bytes()),
             input.as_bytes()
         );
-        let output = feed(&mut SseCardRewriter::new(Client::Browser), input.as_bytes());
+        let output = feed(&mut SseCardRewriter::new(Client::Browser, Arc::default()), input.as_bytes());
         let web_event: Value = serde_json::from_slice(output.strip_prefix(b"data: ").unwrap_or(&output))?;
         assert_eq!(web_event.get("id").and_then(Value::as_str), Some("original"));
         assert_eq!(web_event.pointer("/data/text").and_then(Value::as_str), Some(routed));
@@ -2375,7 +2739,7 @@ mod tests {
                 "text":"<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\">\nfinished\n</background-result>",
                 "description":"sleep 1","metadata":{"source":"shell","shellID":"sh_1","state":"completed","exit":3}}}}}),
         ];
-        let mut rewriter = SseCardRewriter::new(Client::Desktop);
+        let mut rewriter = SseCardRewriter::new(Client::Desktop, Arc::default());
         let mut output = Vec::new();
         for event in events {
             output.extend(feed(&mut rewriter, format!("data: {event}\n\n").as_bytes()));
@@ -2405,7 +2769,7 @@ mod tests {
             json!({"type":"session.step.ended","data":{"sessionID":"s","assistantMessageID":"m2"}}),
             json!({"type":"session.text.started","data":{"sessionID":"s","assistantMessageID":"m3","ordinal":0}}),
         ];
-        let mut rewriter = SseCardRewriter::new(Client::Browser);
+        let mut rewriter = SseCardRewriter::new(Client::Browser, Arc::default());
         let mut output = Vec::new();
         for event in events {
             output.extend(feed(&mut rewriter, format!("data: {event}\n\n").as_bytes()));
@@ -2417,6 +2781,7 @@ mod tests {
             .collect();
         let snapshots: Vec<&Value> = emitted.iter()
             .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.text.ended"))
+            .filter(|event| event.pointer("/data/text").and_then(Value::as_str) != Some(""))
             .collect();
         assert!(!emitted.iter().any(|event| {
             event.get("type").and_then(Value::as_str) == Some("session.text.delta")
@@ -2437,6 +2802,150 @@ mod tests {
         );
     }
 
+    /// What a client shows: its texts by message and ordinal.
+    #[derive(Default)]
+    struct Shown(std::collections::BTreeMap<(String, u64), String>);
+
+    impl Shown {
+        fn apply(&mut self, out: &[u8]) {
+            for event in sse_events(out) {
+                let field = |name: &str| event.get("data").and_then(|data| data.get(name));
+                let (Some(message), Some(ordinal)) = (field("assistantMessageID").and_then(Value::as_str), field("ordinal").and_then(Value::as_u64)) else { continue };
+                let text = self.0.entry((message.to_owned(), ordinal));
+                match event.get("type").and_then(Value::as_str) {
+                    Some("session.text.started") => {
+                        text.insert_entry(String::new());
+                    }
+                    Some("session.text.delta") => text.or_default().push_str(field("delta").and_then(Value::as_str).unwrap_or_default()),
+                    Some("session.text.ended") => {
+                        text.insert_entry(field("text").and_then(Value::as_str).unwrap_or_default().to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn visible(&self) -> Vec<&str> {
+            self.0.values().map(|text| text.trim()).filter(|text| !text.is_empty()).collect()
+        }
+
+        /// The texts of a history page, to compare with.
+        fn of(page: &Value) -> Vec<String> {
+            let messages = page.get("data").and_then(Value::as_array).into_iter().flatten();
+            let parts = messages.filter_map(|m| m.get("content")?.as_array()).flatten();
+            parts.filter_map(|part| Some(part.get("text")?.as_str()?.trim().to_owned())).filter(|text| !text.is_empty()).collect()
+        }
+    }
+
+    fn stream_event(kind: &str, message: &str, extra: Value) -> String {
+        let mut data = json!({ "sessionID": "s", "assistantMessageID": message });
+        if let (Some(data), Value::Object(extra)) = (data.as_object_mut(), extra) {
+            data.extend(extra);
+        }
+        format!("data: {}\n\n", json!({ "type": kind, "created": 5, "data": data }))
+    }
+
+    /// A turn of two steps and its end, as events and as history: said, step, step, said.
+    fn turn_events() -> [Vec<String>; 3] {
+        let text = |message: &str, text: &str| vec![
+            stream_event("session.text.started", message, json!({ "ordinal": 0 })),
+            stream_event("session.text.delta", message, json!({ "ordinal": 0, "delta": text })),
+            stream_event("session.text.ended", message, json!({ "ordinal": 0, "text": text })),
+        ];
+        let step = |message: &str, id: &str| vec![
+            stream_event("session.tool.input.started", message, json!({ "id": id, "name": "read" })),
+            stream_event("session.tool.called", message, json!({ "id": id, "input": { "path": "a" } })),
+            stream_event("session.tool.success", message, json!({ "id": id, "content": [{ "type": "text", "text": "ok" }] })),
+        ];
+        [[text("m1", "Looking"), step("m1", "c1")].concat(), step("m2", "c2"), text("m3", "The end")]
+    }
+
+    fn turn_history(messages: usize) -> Value {
+        let step = |id: &str| json!({ "type": "tool", "id": id, "name": "read", "time": { "ran": 5, "completed": 5 },
+            "state": { "status": "completed", "input": { "path": "a" }, "content": [{ "type": "text", "text": "ok" }] } });
+        let all = [
+            json!({ "id": "a0", "type": "user", "time": { "created": 1 }, "text": "go" }),
+            json!({ "id": "m1", "type": "assistant", "time": { "created": 2 }, "content": [{ "type": "text", "text": "Looking" }, step("c1")] }),
+            json!({ "id": "m2", "type": "assistant", "time": { "created": 3 }, "content": [step("c2")] }),
+            json!({ "id": "m3", "type": "assistant", "time": { "created": 4 }, "content": [{ "type": "text", "text": "The end" }] }),
+        ];
+        json!({ "data": all.into_iter().take(messages.saturating_add(1)).collect::<Vec<_>>() })
+    }
+
+    fn play(rewriter: &mut SseCardRewriter, shown: &mut Shown, events: &[String], history: &Value) {
+        for event in events {
+            shown.apply(&rewriter.push_chunk(event.as_bytes()));
+            while let Some(HistoryRequest { session, .. }) = rewriter.take_history_request() {
+                shown.apply(&rewriter.seed(&session, Some(history.clone())));
+                shown.apply(&rewriter.push_chunk(&[]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_folded_turn_streams_only_its_line_until_it_ends() {
+        let folds: Arc<Folds> = Arc::default();
+        folds.change("s".to_owned(), None, None, folds::FoldOp::Close);
+        for client in [Client::Browser, Client::Desktop] {
+            let mut rewriter = SseCardRewriter::new(client, Arc::clone(&folds));
+            let mut shown = Shown::default();
+            for (at, events) in turn_events().iter().enumerate() {
+                play(&mut rewriter, &mut shown, events, &turn_history(0));
+                let visible = shown.visible();
+                assert_eq!(visible.len(), 1, "{at}: {visible:?}");
+                assert!(visible.iter().all(|line| line.contains("turn-fold") && line.contains(r#""st":"working""#)), "{visible:?}");
+            }
+            assert!(shown.visible().iter().any(|line| line.contains(r#""tools":2"#)), "{:?}", shown.visible());
+
+            shown.apply(&rewriter.push_chunk(b"data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"s\"}}\n\n"));
+            let ended = rewriter.take_redraw();
+            assert!(ended.as_ref().is_some_and(|request| request.last == TurnState::Done));
+            shown.apply(&rewriter.redraw("s", Some(turn_history(3)), TurnState::Done, None));
+            let mut page = turn_history(3);
+            rewrite_messages(&mut page, client);
+            if let Some(folds) = folds.of("s") {
+                folds::fold_page(&mut page, &folds, TurnState::Done);
+            }
+            assert_eq!(shown.visible(), Shown::of(&page));
+            assert!(shown.visible().last().is_some_and(|text| *text == "The end"), "{:?}", shown.visible());
+        }
+    }
+
+    #[test]
+    fn folding_and_unfolding_mid_turn_ends_up_as_history_has_it() {
+        let folds: Arc<Folds> = Arc::default();
+        let mut changes = folds.subscribe();
+        let mut rewriter = SseCardRewriter::new(Client::Browser, Arc::clone(&folds));
+        let mut shown = Shown::default();
+        let [first, second, last] = turn_events();
+        let mut toggle = |rewriter: &mut SseCardRewriter, shown: &mut Shown, history: Value| {
+            folds.change("s".to_owned(), Some("a0".to_owned()), None, folds::FoldOp::Toggle);
+            if let Ok(change) = changes.try_recv() {
+                shown.apply(&rewriter.redraw("s", Some(history), TurnState::Working, Some(&change)));
+            }
+        };
+        play(&mut rewriter, &mut shown, &first, &turn_history(0));
+        assert_eq!(shown.visible().len(), 2);
+        // History is a step ahead of the stream here
+        toggle(&mut rewriter, &mut shown, turn_history(2));
+        assert_eq!(shown.visible().len(), 1, "{:?}", shown.visible());
+        play(&mut rewriter, &mut shown, &second, &turn_history(2));
+        assert_eq!(shown.visible().len(), 1, "{:?}", shown.visible());
+        let (begun, rest) = last.split_at(2);
+        play(&mut rewriter, &mut shown, begun, &turn_history(2));
+        assert_eq!(shown.visible().len(), 1, "{:?}", shown.visible());
+        // Opened while it writes: what was written so far is there, and the rest goes on
+        toggle(&mut rewriter, &mut shown, turn_history(2));
+        assert!(shown.visible().contains(&"The end"), "{:?}", shown.visible());
+        play(&mut rewriter, &mut shown, rest, &turn_history(3));
+        let mut page = turn_history(3);
+        rewrite_messages(&mut page, Client::Browser);
+        let texts = Shown::of(&page);
+        assert_eq!(shown.visible().len(), texts.len(), "{:?}", shown.visible());
+        assert_eq!(shown.visible().first().copied(), Some("Looking"));
+        assert!(shown.visible().get(1).is_some_and(|card| card.contains("m1:t:c1") && card.contains("m2:t:c2") && !card.contains("turn-fold")));
+    }
+
     #[test]
     fn gives_identical_saved_fences_separate_identities() {
         let fence = "```tool-cards\n{\"k\":\"tc\",\"id\":\"reused\"}\n```";
@@ -2450,7 +2959,7 @@ mod tests {
 
     #[test]
     fn sse_rewriter_keeps_contiguous_ordinals_and_streams_live() {
-        let mut rw = SseCardRewriter::new(Client::Other);
+        let mut rw = SseCardRewriter::new(Client::Other, Arc::default());
         let events = [
             json!({"id":"e1","type":"session.tool.input.started","created":100,"data":{"sessionID":"s1","assistantMessageID":"m1","id":"c1","name":"read"}}),
             json!({"id":"e2","type":"session.tool.called","created":101,"data":{"sessionID":"s1","assistantMessageID":"m1","id":"c1","input":{"path":"a.ts"},"executed":false}}),

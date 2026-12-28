@@ -20,6 +20,8 @@ import {
 import { copyToClipboard } from "../../opencode-inline-ui/tui/files.ts"
 import { bold, chunk, resolvePalette, styled, type TuiPalette } from "../../opencode-inline-ui/tui/theme.ts"
 import { INSET, makePanel } from "../../opencode-inline-ui/tui/panel.ts"
+import type { FoldOp } from "../../opencode-tool-ui/gui/fold-line.ts"
+import { FOLDS, type TerminalFolds } from "../../opencode-tool-ui/tui/fold-contract.ts"
 import { relabel } from "./labels.ts"
 import { choices, choose, columns, isGroup, LEADER, shortcuts, type Entry, type Group } from "./leader.ts"
 import { isMotion, isText, labels, lineStart, move, nearestText, typed, type Motion, type Row, type Spot } from "./motions.ts"
@@ -53,6 +55,8 @@ const HELP: readonly (readonly [keys: string, what: string])[] = [
   ["h j k l", "Move the cursor. Also w b e, 0 $, { }"],
   ["d  u", "Half a page down, up"],
   ["gg  G", "Top, bottom"],
+  ["za zo zc", "Fold, open, close the step or else the whole reply"],
+  ["zR  zM", "Open, close all replies"],
   ["y", "Copy the paragraph, code block or line the cursor is in"],
   ["v  V", "Select text or whole lines, then y copies"],
   ["o", "While selecting: go to the other end"],
@@ -63,6 +67,10 @@ const HELP: readonly (readonly [keys: string, what: string])[] = [
   [":", "Open the command palette"],
   ["Space", "Show all shortcuts, by group"],
 ]
+/** What follows z. */
+const FOLD_KEYS: Readonly<Record<string, FoldOp | undefined>> = { a: "toggle", o: "open", c: "close" }
+const FOLD_ALL: Readonly<Record<string, FoldOp | undefined>> = { R: "open", M: "close" }
+const FOLD_HINT = "a fold or unfold, o open, c close, R open all, M close all"
 /** Rows kept between the cursor and the edge while there is more to scroll to. */
 const MARGIN = 2
 /** Scrolling on to text that isn't on screen yet ends after this many tries. */
@@ -70,6 +78,9 @@ const MAX_SEEK = 30
 /** The chat has stopped scrolling after this many frames in one place; it gets this many in all. */
 const STILL = 12
 const MAX_SETTLE = 150
+/** The same after a fold, which nothing has to load for. */
+const FOLD_STILL = 3
+const MAX_FOLD_SETTLE = 30
 
 /** The terminal UI runs in Bun. */
 declare const Bun: { stringWidth(text: string): number }
@@ -116,8 +127,8 @@ export default Plugin.define({
     let column = 0
     let chat: ScrollBoxRenderable | undefined
     let scrolled = 0
-    /** The first g of gg. */
-    let first = false
+    /** The first key of gg, or of z and what follows it. */
+    let first: "g" | "z" | undefined
     let editor: EditBufferRenderable | undefined
     let shell = false
     /** Run once the next frame is drawn, on its text. */
@@ -382,6 +393,57 @@ export default Plugin.define({
       settle(MAX_SETTLE)
     }
 
+    // ── Folding ─────────────────────────────────────────────────────
+    /** The rows of the chat; the first of a message has its id, others may have it in theirs. */
+    const chatRows = (): { readonly node: Renderable; readonly message?: string }[] =>
+      (findChat()?.getChildren() ?? []).map((child) => ({ node: child as Renderable, message: /^(?:session-part:)?(msg_[^:]+)/.exec(child.id)?.[1] }))
+
+    /** Once the chat has settled, the cursor goes to the start of what was folded. */
+    const followFold = (start: () => Renderable | undefined): void => {
+      const settle = (frames: number, still = 0, seen = NaN): void =>
+        afterFrame(() => {
+          const node = start()
+          const area = bounds()
+          if (!area) return
+          if (frames > 0 && still < FOLD_STILL) return settle(frames - 1, node && node.y === seen ? still + 1 : 0, node?.y)
+          if (!node) return
+          const over = node.y < area.top ? node.y - area.top - MARGIN : Math.max(0, node.y - area.bottom + MARGIN)
+          const land = (): void => {
+            const to = nearestText(rows, { x: 0, y: node.y })
+            if (to) place(to)
+          }
+          if (over && scroll(over)) afterFrame(land)
+          else land()
+        })
+      settle(MAX_FOLD_SETTLE)
+    }
+
+    /** What follows z: the step the cursor is in, or else its whole reply; R and M are for all replies. */
+    const fold = (key: string): void => {
+      const route = ctx.ui.router.current()
+      const folds = (globalThis as { [FOLDS]?: TerminalFolds })[FOLDS]
+      const all = FOLD_ALL[key]
+      const op = all ?? FOLD_KEYS[key]
+      if (!op || !cursor || route.type !== "session") return
+      const at = cursor
+      const here = chatRows().filter(({ node, message }) => message && node.y <= at.y).pop()
+      if (!folds) return toast("Folding needs the Tool Output UI plugin")
+      if (!all) {
+        let deepest: Renderable | undefined
+        for (const node of visible(findChat() ?? renderer.root)) if (holds(node, at)) deepest = node
+        const step = deepest && folds.step(deepest, op)
+        if (step) return followFold(() => (step.isDestroyed ? undefined : step))
+      }
+      const turn = here?.message && folds.turn(route.sessionID, here.message, op, all !== undefined)
+      if (!turn) return toast("Replies fold only with tool cards on: /tools-cards")
+      const after = ctx.data.session.message.get(route.sessionID, turn)?.type === "user" ? 1 : 0
+      followFold(() => {
+        const found = chatRows()
+        const start = found.findIndex(({ message }) => message === turn)
+        return start < 0 ? undefined : found[start + after]?.node
+      })
+    }
+
     // ── Selecting and copying ───────────────────────────────────────
     const selectBetween = (from: { node: Renderable; at: Spot }, to: { node: Renderable; at: Spot }): void => {
       renderer.clearSelection()
@@ -533,8 +595,12 @@ export default Plugin.define({
 
     // ── Keys ────────────────────────────────────────────────────────
     const press = (key: string): void => {
-      const twice = first && key === "g"
-      first = false
+      const before = first
+      first = undefined
+      if (before === "z") {
+        renderer.requestRender()
+        return fold(key)
+      }
       if (screen.ev === "help") return show({ ev: "read" })
       if (key === "escape") return show({ ev: "read" })
       if (screen.ev === "hints") return chooseHint(key)
@@ -556,9 +622,13 @@ export default Plugin.define({
         case "u":
           return page(-1)
         case "g":
-          if (twice) end(false)
-          else first = true
+          if (before === "g") end(false)
+          else first = "g"
           return
+        case "z":
+          if (screen.ev !== "read") return
+          first = "z"
+          return renderer.requestRender()
         case "G":
           return end(true)
         case "v":
@@ -611,7 +681,7 @@ export default Plugin.define({
         return
       }
       if (out) {
-        if (screen.ev === "read" && !event.ctrl && ctx.keymap.shortcuts("session.interrupt").some((key) => /^esc/i.test(key))) return
+        if (screen.ev === "read" && !first && !event.ctrl && ctx.keymap.shortcuts("session.interrupt").some((key) => /^esc/i.test(key))) return
         take()
         return press("escape")
       }
@@ -685,6 +755,9 @@ export default Plugin.define({
       if (next.length) renderer.requestRender()
 
       const { accent, bg, warning, text, raisedHigh } = palette()
+      const hintAt = (what: string): void => {
+        buffer.drawText(what, Math.max(0, Math.floor((buffer.width - what.length) / 2)), area.top, text, raisedHigh)
+      }
       if (screen.ev === "hints") {
         for (const { label, at } of screen.hints) {
           if (!label.startsWith(screen.typed)) continue
@@ -693,10 +766,9 @@ export default Plugin.define({
           const x = Math.max(area.left, at.x - left.length - 1)
           buffer.drawText(left, x, at.y, bg, warning, TextAttributes.BOLD)
         }
-        const what = ` ${WHAT[screen.pick]} `
-        buffer.drawText(what, Math.max(0, Math.floor((buffer.width - what.length) / 2)), area.top, text, raisedHigh)
-        return
+        return hintAt(` ${WHAT[screen.pick]} `)
       }
+      if (first === "z") hintAt(` ${FOLD_HINT} `)
       if (!cursor || (card && holds(card, cursor)) || cursor.y < area.top || cursor.y > area.bottom) return
       buffer.drawText(rows[cursor.y]?.[cursor.x] || " ", cursor.x, cursor.y, bg, accent)
     }

@@ -698,6 +698,82 @@
       }
     }
 
+    // ── Folding ──
+    // The plugin folds; here is only what the cursor is on. All that tells steps and turns apart are the
+    // names they have for screen readers.
+
+    const CARDS = '[role="group"][aria-label="tool-cards"]'
+    const TURN = /^Prompt (\d+) of (\d+)\b/
+
+    /** The steps around an element, inner first. */
+    function stepsAround(el) {
+      const cards = el.closest(CARDS)
+      const steps = []
+      for (let one = el.closest('[role="group"]'); cards && one && one !== cards; one = one.parentElement.closest('[role="group"]')) {
+        const label = one.getAttribute("aria-label")
+        if (label) steps.push(label)
+      }
+      return steps
+    }
+
+    /** The headings of the prompts there are now, as [element, number, of how many]. */
+    const prompts = () =>
+      [...part.querySelectorAll("h2")].flatMap((el) => {
+        const found = TURN.exec(el.textContent)
+        return found ? [[el, Number(found[1]), Number(found[2])]] : []
+      })
+
+    function fold(how) {
+      if (!refresh() || !at) return
+      const el = cellAt(at).run.node.parentElement
+      const all = prompts()
+      const isAfter = (other) => Boolean(other.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+      const own = all.findLast(([heading]) => isAfter(heading))
+      // The app keeps only what is near the view, so a long reply's own prompt may be gone
+      const next = all.find(([heading]) => !isAfter(heading))
+      const turn = own ? own.slice(1) : next ? [next[1] - 1, next[2]] : null
+      emit({ ev: "fold", how, steps: stepsAround(el), turn, seen: Boolean(own && own[0].getBoundingClientRect().y >= clip.y) })
+    }
+
+    /** What was folded gets the cursor, once the app has drawn it. */
+    async function folded({ steps, turn }) {
+      const target = () => {
+        if (steps.length) return [...part.querySelectorAll('[role="group"]')].find((el) => el.getAttribute("aria-label") === steps[0])
+        return prompts().find(([, n]) => n === turn?.[0])?.[0]
+      }
+      const began = performance.now()
+      let last = null
+      let still = 0
+      changed = false
+      while (performance.now() - began < 1500 && still < 3) {
+        await wait(50)
+        if (!isThere()) return
+        // The watcher tells when something in the chat is another
+        if (!changed) continue
+        const y = target()?.getBoundingClientRect().y
+        still = y !== undefined && y === last ? still + 1 : 0
+        last = y
+      }
+      changed = true
+      if (!refresh()) return
+      const el = target()
+      if (!el) return
+      const isIn = (node) => (steps.length ? el.contains(node) : Boolean(el.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))
+      const mine = (row) => row.runs.findIndex((run) => isIn(run.node) && !(!steps.length && isPrompt(el, run.node)))
+      const row = rows.findIndex((one) => hasText(one) && mine(one) >= 0)
+      const to = row < 0 ? null : start(rows, row)
+      if (!to) return
+      place(to, null)
+      reveal(false)
+      reveal(true)
+    }
+
+    /** Whether a text is the prompt's own: it is before the reply's heading. */
+    function isPrompt(heading, node) {
+      const reply = [...part.querySelectorAll("h3")].find((el) => el.id.startsWith("reply-heading") && heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+      return Boolean(reply && node.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING)
+    }
+
     const tidy = (text) => text.replace(/[ \t]+$/gm, "").replace(/^\n+|\n+$/g, "")
 
     function yank() {
@@ -900,6 +976,19 @@
         tell()
         soon()
       },
+      fold: (how) => {
+        if (!anchor && (isThere() || open(pane))) fold(how)
+      },
+      async folded(what) {
+        busy = true
+        try {
+          if (isThere()) await folded(what)
+        } finally {
+          busy = false
+        }
+        tell()
+        soon()
+      },
       /** To the column beside this one. */
       move(toward) {
         if (toward === "right" && pane === "main" && open("side")) return true
@@ -1081,6 +1170,10 @@
           mode = "normal"
           if (!reader.move(request.toward)) emit({ ev: "edge", toward: request.toward })
           return reader.enter()
+        case "fold":
+          return mode === "normal" && !hints ? reader.fold(request.how) : undefined
+        case "folded":
+          return mode === "normal" ? reader.folded(request) : undefined
         case "press":
           // The plugin first has to let go of the keys
           await wait(60)

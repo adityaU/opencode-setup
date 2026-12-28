@@ -1,6 +1,7 @@
 // A compaction as an accordion: one row to open the summary, in place of the TUI's line across the chat
 // with the whole summary under it.
 
+import { setFoldable } from "./folds.ts"
 import { BoxRenderable, MarkdownRenderable, ScrollBoxRenderable, type Renderable, type TextChunk } from "@opentui/core"
 import { chunk, dim } from "../../opencode-inline-ui/tui/theme.ts"
 import { clearChildren, highlight } from "../../opencode-inline-ui/tui/panel.ts"
@@ -34,6 +35,7 @@ export function renderCompaction(env: ToolTuiEnv, record: CompactionRecord): Ren
       draw()
       card.requestRender()
     }
+    if (text.length > 0) setFoldable(card, { isOpen: () => open, toggle })
     const header: BoxRenderable = new BoxRenderable(env.ctx.renderer, {
       flexDirection: "row",
       gap: 1,

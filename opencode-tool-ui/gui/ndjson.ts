@@ -357,13 +357,13 @@ function readLines(code: string, owner: string, messageId: string | undefined, f
 
 const FENCE_RE = /```tool-cards\n([\s\S]*?)(?:```|$)/g
 
-export type ToolCardTextPiece = { readonly kind: "prose" } | { readonly kind: "cards"; readonly code: string }
+export type ToolCardTextPiece = { readonly kind: "prose"; readonly text: string } | { readonly kind: "cards"; readonly code: string }
 
 /** Splits a text part into visible prose and ```tool-cards blocks, in order, so callers can break groups at replies. */
 export function splitToolCardText(text: string): ToolCardTextPiece[] {
   const out: ToolCardTextPiece[] = []
   const pushProse = (s: string) => {
-    if (s.trim()) out.push({ kind: "prose" })
+    if (s.trim()) out.push({ kind: "prose", text: s })
   }
   FENCE_RE.lastIndex = 0
   let last = 0

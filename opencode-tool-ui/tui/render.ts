@@ -56,6 +56,7 @@ import {
   type ToolCategory,
   type ToolRecord,
 } from "../gui/classify.ts"
+import { foldText, toolsText, type FoldLine } from "../gui/fold-line.ts"
 import type { GroupedEntry, GroupMember } from "../gui/store.ts"
 import { describeGroup, describeStep } from "../gui/summary.ts"
 import {
@@ -82,6 +83,7 @@ import {
   TEXT_SOURCE_PREVIEW_EXTS,
 } from "../../opencode-inline-ui/tui/files.ts"
 import { clearChildren, highlight, makePanel, mix, round } from "../../opencode-inline-ui/tui/panel.ts"
+import { setFoldable } from "./folds.ts"
 import {
   buildMcpAppPopoutUrl,
   extractMcpAppTarget,
@@ -1536,6 +1538,7 @@ function renderToolRow(
       draw()
       container.requestRender()
     }
+    setFoldable(container, { isOpen: () => open, toggle })
 
     const headerRow = new BoxRenderable(env.ctx.renderer, {
       flexDirection: "row",
@@ -1657,6 +1660,7 @@ function renderThoughtRow(env: ToolTuiEnv, items: readonly ReasoningRecord[], sc
       draw()
       container.requestRender()
     }
+    setFoldable(container, { isOpen: () => open, toggle })
     const header = new BoxRenderable(env.ctx.renderer, {
       flexDirection: "row",
       gap: 1,
@@ -1797,6 +1801,7 @@ export function renderGroupedToolCards(env: ToolTuiEnv, entries: readonly Groupe
         drawGroup()
         grpBox.requestRender()
       }
+      setFoldable(grpBox, { isOpen: () => open, toggle })
 
       const header = new BoxRenderable(env.ctx.renderer, {
         flexDirection: "row",
@@ -1869,6 +1874,32 @@ export function renderGroupedToolCards(env: ToolTuiEnv, entries: readonly Groupe
   })
 
   return outer
+}
+
+/** The line a folded turn shows for its steps. A click opens it. */
+export function renderFoldLine(ctx: Plugin.Context, line: FoldLine, open: () => void): Renderable {
+  const palette = resolvePalette(ctx.theme, ctx.themeMode)
+  const working = line.state === "working"
+  const tools = line.tools ? ` · ${toolsText(line.tools)}` : ""
+  const row = new BoxRenderable(ctx.renderer, {
+    width: "100%",
+    onMouseUp: (ev) => {
+      ev.stopPropagation()
+      open()
+    },
+  })
+  row.add(
+    new TextRenderable(ctx.renderer, {
+      content: styled([
+        chunk(working ? "◌ " : "▸ ", { fg: working ? palette.accent : palette.muted }),
+        chunk(working ? "Working" : foldText(line), { fg: line.state === "failed" ? palette.error : palette.muted }),
+        dim(tools, palette.faint),
+      ]),
+      wrapMode: "none",
+      truncate: true,
+    }),
+  )
+  return row
 }
 
 export { resolvePalette }

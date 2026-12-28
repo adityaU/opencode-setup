@@ -4,6 +4,7 @@ mod assistant_widgets;
 mod audio;
 mod config;
 mod file_view;
+mod folds;
 mod history;
 mod html_view;
 mod mcp_app;

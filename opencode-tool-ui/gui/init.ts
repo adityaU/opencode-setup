@@ -9,6 +9,7 @@ import { glanceToolCards, isGlanced, parseToolCardsNdjson } from "./ndjson"
 import { renderSheetHeader, renderToolDetails, renderUnifiedCard, setThemeResolver, tint, type RenderHost } from "./render"
 import { createSheetDrag, renderSheet } from "./sheet"
 import { installFeatures } from "./features"
+import { FoldLabels, foldTurn, parseFoldLine, renderFoldLine, type Folds } from "./folds"
 import { hasExtension, sameExtensions, VIEWER_EXTENSIONS } from "./extensions"
 import { installSettings } from "./settings"
 import { createFilePreviews, fileOpener, filesProxy, webProxy } from "./previews"
@@ -508,6 +509,19 @@ export default plugin.defineWindow((ctx) => {
   }
   const sheetDrag = createSheetDrag(() => changed.Fire(), closeSheet)
 
+  /** What was drawn that opens and closes, for the keys. */
+  const foldables = new Map<string, { readonly scope: string; readonly defaultOpen: boolean }>()
+  const MAX_FOLDABLES = 4000
+  const foldLabels = new FoldLabels(MAX_FOLDABLES)
+  function noteFoldable(key: string, scope: string, defaultOpen: boolean): void {
+    foldables.delete(key)
+    foldables.set(key, { scope, defaultOpen })
+    if (foldables.size > MAX_FOLDABLES) {
+      const first = foldables.keys().next()
+      if (!first.done) foldables.delete(first.value)
+    }
+  }
+
   function makeHost(view: View, scope: string, sessionId?: string, directory?: string): RenderHost {
     const autoExpandShell = Boolean(autoExpandShellPref.Get())
     const autoExpandEdit = Boolean(autoExpandEditPref.Get())
@@ -521,6 +535,7 @@ export default plugin.defineWindow((ctx) => {
       autoExpandShell,
       autoExpandEdit,
       isExpanded(key, defaultOpen) {
+        noteFoldable(key, scope, defaultOpen)
         return key in expandedMap ? Boolean(expandedMap[key]) : defaultOpen
       },
       toggleExpanded(key, defaultOpen) {
@@ -528,6 +543,7 @@ export default plugin.defineWindow((ctx) => {
         expandedMap[key] = !cur
         bumpScope(scope)
       },
+      foldLabel: (key, title) => foldLabels.label(key, title),
       isRaw(key) {
         return Boolean(rawMap[key])
       },
@@ -837,6 +853,45 @@ export default plugin.defineWindow((ctx) => {
       if (!sid) return false
       openOutsideFile(sid, path)
       return true
+    },
+  })
+
+  const turnFold: Folds["turn"] = (sessionId, message, op, oldest) => {
+    task.spawn(async () => {
+      const wrong = await foldTurn(Server, sessionId, message, op, oldest)
+      if (wrong) Toast.Show({ title: wrong, variant: "error" })
+    })
+  }
+  ctx.GetService("Contracts").Provide("opencode-tool-ui.folds", {
+    step(labels, op) {
+      const known = labels.flatMap((label) => {
+        const key = foldLabels.key(label)
+        const drawn = key === undefined ? undefined : foldables.get(key)
+        if (key === undefined || !drawn) return []
+        return [{ label, key, scope: drawn.scope, open: key in expandedMap ? Boolean(expandedMap[key]) : drawn.defaultOpen }]
+      })
+      const step = op === "close" ? known.find(({ open }) => open) : known[0]
+      if (!step) return undefined
+      const next = op === "toggle" ? !step.open : op === "open"
+      if (next !== step.open) {
+        expandedMap[step.key] = next
+        bumpScope(step.scope)
+      }
+      return step.label
+    },
+    turn: turnFold,
+  } satisfies Folds)
+  ctx.AddCodeBlock({
+    id: "turn-fold",
+    languages: ["turn-fold"],
+    render(view, props) {
+      const line = parseFoldLine(props?.code ?? "")
+      const sessionId = props?.sessionId || activeSessionId()
+      // Half of it while it streams
+      if (!line || !sessionId) return ui.box({})
+      // The cards that told the step are out of sight
+      if (line.state === "working") features.forgetStep(sessionId)
+      return renderFoldLine(line, view.Handler(() => turnFold(sessionId, line.id, "open")))
     },
   })
 

@@ -3,6 +3,7 @@
 use crate::chord::Chord;
 use crate::clicks;
 use crate::escape::Watch;
+use crate::fold::{Around, Awaited, Progress};
 use crate::geometry::Rect;
 use crate::labels::labels;
 use crate::list::{List, Place};
@@ -82,6 +83,9 @@ pub struct Session<E: FnMut(&Event)> {
     open: Option<String>,
     /// Where the keyboard is, and when that was last asked.
     keyboard: Keyboard,
+    /// What a fold was asked for, and then the fold itself until it shows.
+    around: Option<Around>,
+    fold: Option<Awaited>,
     asked: Option<Instant>,
     /// When to look again for something to put the cursor on.
     retry: Instant,
@@ -106,6 +110,8 @@ impl<E: FnMut(&Event)> Session<E> {
             picked: None,
             open: None,
             keyboard: Keyboard::Here,
+            around: None,
+            fold: None,
             asked: None,
             retry: Instant::now(),
         }
@@ -117,6 +123,7 @@ impl<E: FnMut(&Event)> Session<E> {
             Mode::Off | Mode::Hints { .. } => None,
             _ if !self.in_front() => Some(BEHIND),
             _ if self.keyboard != Keyboard::Here => Some(ELSEWHERE),
+            Mode::Read(_) if self.fold.is_some() => Some(MOVING),
             Mode::Read(Some(on)) if on.is_restless() => Some(MOVING),
             Mode::Read(_) | Mode::List(_) => Some(RESTING),
         }
@@ -168,6 +175,22 @@ impl<E: FnMut(&Event)> Session<E> {
                 self.cross(toward);
             }
             Request::Key { key } => self.key(&key),
+            Request::Fold { how } => {
+                if matches!(self.mode, Mode::Read(None)) {
+                    self.seek(self.pane);
+                }
+                if let Mode::Read(Some(on)) = &mut self.mode
+                    && let Some(around) = on.around(&self.app)
+                {
+                    let message = around.message.clone();
+                    (self.emit)(&Event::Fold { how, steps: around.names(), message, seen: around.seen });
+                    self.around = Some(around);
+                }
+            }
+            Request::Folded { steps, prompt } => {
+                let step = steps.first().map(String::as_str);
+                self.fold = self.around.take().and_then(|around| around.expect(step, prompt));
+            }
             Request::Press { keys } => {
                 // The plugin first has to let go of the keys
                 const LET_GO: Duration = Duration::from_millis(60);
@@ -308,7 +331,24 @@ impl<E: FnMut(&Event)> Session<E> {
             Mode::List(None) => self.seek(Pane::Main),
             Mode::Read(None) => {}
         }
+        self.follow_fold();
         self.refresh();
+    }
+
+    /// What was folded gets the cursor once that shows.
+    fn follow_fold(&mut self) {
+        let y = match self.fold.as_mut().map(Awaited::look) {
+            None | Some(Progress::Waiting) => return,
+            Some(Progress::Over) => None,
+            Some(Progress::Done(y)) => Some(y),
+        };
+        self.fold = None;
+        if matches!(self.mode, Mode::Read(None)) {
+            self.seek(self.pane);
+        }
+        if let (Mode::Read(Some(on)), Some(y)) = (&mut self.mode, y) {
+            on.land(&self.app, y);
+        }
     }
 
     fn key(&mut self, key: &str) {
@@ -316,6 +356,7 @@ impl<E: FnMut(&Event)> Session<E> {
             return self.resize(key == ">");
         }
         let front = self.in_front();
+        self.fold = None;
         match &mut self.mode {
             Mode::Off | Mode::List(None) => return,
             Mode::Read(None) => self.seek(self.pane),

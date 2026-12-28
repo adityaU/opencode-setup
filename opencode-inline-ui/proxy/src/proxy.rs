@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 
 use crate::audio;
 use crate::config::ProxyConfig;
+use crate::folds::{self, FoldRequest, Folds};
 use crate::history::{self, HistoryReader, OlderPages};
 use crate::html_view::{self, Height, HtmlCall, HtmlError};
 use crate::mcp_app::{self, AppTarget, McpAppError, ServerTarget, SnapshotRequest};
@@ -32,7 +33,7 @@ use crate::preview_token::{self, NamedFile, NamedFileError, TokenScope};
 use crate::push::PushError;
 use crate::render3d;
 use crate::upstream::UpstreamError;
-use crate::tool_cards::{self, Client, SseCardRewriter};
+use crate::tool_cards::{self, Client, HistoryRequest, SseCardRewriter};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -549,6 +550,42 @@ async fn handle_outline_request(req: &Request<Incoming>, config: &ProxyConfig, i
 }
 
 /// `/_inline-ui/html/frame`: the empty page the model's HTML is shown in.
+/// `POST /_inline-ui/folds`: folds or unfolds a turn, or every turn of a session.
+async fn handle_folds_request(req: Request<Incoming>, config: &Arc<ProxyConfig>, is_loopback: bool) -> Response<ProxyBody> {
+    let allowed = cors_origin(&req, config).0.and_then(|o| HeaderValue::from_bytes(o.as_bytes()).ok());
+    let origin = CorsOrigin(allowed.as_ref());
+    let fail = |status, message: &str| json_response(status, serde_json::json!({ "error": message }).to_string(), origin);
+    if !preview_authorized(&req, config, is_loopback).await {
+        return fail(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if *req.method() != Method::POST {
+        return fail(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+    }
+    let history = HistoryReader::for_allowed(Arc::clone(config), req.headers()).await;
+    let Ok(body) = http_body_util::Limited::new(req.into_body(), 4096).collect().await else {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "Unreadable request");
+    };
+    let Some(FoldRequest { session, op, message, oldest }) = FoldRequest::parse(&body.to_bytes()) else {
+        return fail(StatusCode::BAD_REQUEST, "Which reply?");
+    };
+    let turn = match message {
+        None => None,
+        Some(message) => {
+            let Some(page) = history.whole_turns(&session, Some(&message)).await else {
+                return fail(StatusCode::BAD_GATEWAY, "The session couldn't be read");
+            };
+            let messages = page.get("data").and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let found = folds::turns(messages, folds::TurnState::Done).into_iter().find(|turn| turn.has(&message));
+            let Some(turn) = found else {
+                return fail(StatusCode::NOT_FOUND, "No such reply");
+            };
+            Some(turn.key.to_owned())
+        }
+    };
+    let closed = config.folds.change(session, turn, oldest, op);
+    json_response(StatusCode::OK, serde_json::json!({ "closed": closed }).to_string(), origin)
+}
+
 fn html_frame_page() -> Response<ProxyBody> {
     let mut res = Response::new(full_body(Bytes::from_static(html_view::FRAME_PAGE.as_bytes())));
     let headers = res.headers_mut();
@@ -1450,6 +1487,7 @@ async fn rewrite_messages_response(
     upstream_origin: &str,
     view: HistoryView,
     older: Option<(HistoryReader, OlderPages)>,
+    folded: Option<(Arc<folds::SessionFolds>, folds::TurnState)>,
 ) -> Response<ProxyBody> {
     let (mut parts, body) = upstream_res.into_parts();
     let Ok(collected) = body.collect().await else {
@@ -1459,6 +1497,7 @@ async fn rewrite_messages_response(
     let adapted = match serde_json::from_slice::<serde_json::Value>(&raw) {
         Ok(mut page) => {
             let grew = match &older {
+                Some((history, pages)) if folded.is_some() => history.complete_turn(pages, &mut page).await,
                 Some((history, pages)) => history.complete(pages, &mut page).await,
                 None => false,
             };
@@ -1467,7 +1506,10 @@ async fn rewrite_messages_response(
             if trimmed {
                 tool_cards::keep_uncarded(&mut page);
             }
-            (grew || changed || trimmed).then(|| serde_json::to_vec(&page).ok()).flatten()
+            if let Some((folds, last)) = &folded {
+                folds::fold_page(&mut page, folds, *last);
+            }
+            (grew || changed || trimmed || folded.is_some()).then(|| serde_json::to_vec(&page).ok()).flatten()
         }
         Err(_) => None,
     };
@@ -1525,6 +1567,7 @@ fn rewrite_sse_response(
     upstream_origin: &str,
     client: Client,
     history: HistoryReader,
+    folds: Arc<Folds>,
 ) -> Response<ProxyBody> {
     let (mut parts, mut body) = upstream_res.into_parts();
     parts.headers.remove(CONTENT_LENGTH);
@@ -1532,16 +1575,42 @@ fn rewrite_sse_response(
     rewrite_response_headers(&mut parts.headers, client_origin, upstream_origin);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(64);
     tokio::spawn(async move {
-        let mut rewriter = SseCardRewriter::new(client);
-        while let Some(next) = body.frame().await {
+        let mut changes = folds.subscribe();
+        let mut rewriter = SseCardRewriter::new(client, folds);
+        loop {
+            // Both can be dropped while they wait without losing anything
+            let next = tokio::select! {
+                frame = body.frame() => match frame {
+                    Some(next) => next,
+                    None => break,
+                },
+                change = changes.recv(), if client.rune() => {
+                    // One this stream was too slow for shows at the next reload
+                    let Ok(change) = change else { continue };
+                    let back_to = change.turn.as_deref().or(change.oldest.as_deref());
+                    let page = history.whole_turns(&change.session, back_to).await;
+                    let last = history.last_turn(&change.session).await;
+                    let drawn = rewriter.redraw(&change.session, page, last, Some(&change));
+                    if !drawn.is_empty() && tx.send(Ok(Frame::data(Bytes::from(drawn)))).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
             match next {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
                         let mut rewritten = rewriter.push_chunk(&data);
                         // A session seen busy for the first time: continue from its history
-                        while let Some(session) = rewriter.take_history_request() {
-                            rewriter.seed(&session, history.newest(&session).await);
+                        while let Some(HistoryRequest { session, .. }) = rewriter.take_history_request() {
+                            let folded = rewriter.is_folded(&session);
+                            let page = if folded { history.whole_turns(&session, None).await } else { history.newest(&session).await };
+                            rewritten.extend(rewriter.seed(&session, page));
                             rewritten.extend(rewriter.push_chunk(&[]));
+                        }
+                        while let Some(HistoryRequest { session, last }) = rewriter.take_redraw() {
+                            let page = history.whole_turns(&session, None).await;
+                            rewritten.extend(rewriter.redraw(&session, page, last, None));
                         }
                         if !rewritten.is_empty()
                             && tx
@@ -1613,9 +1682,12 @@ async fn connect_upstream(
 /// Answers the proxy's own addresses; hands anything else back for upstream.
 async fn handle_own_route(
     req: Request<Incoming>,
-    config: &ProxyConfig,
+    config: &Arc<ProxyConfig>,
     is_loopback: bool,
 ) -> ControlFlow<Response<ProxyBody>, Request<Incoming>> {
+    if req.uri().path() == "/_inline-ui/folds" && *req.method() != Method::OPTIONS {
+        return ControlFlow::Break(handle_folds_request(req, config, is_loopback).await);
+    }
     if matches!(req.uri().path(), "/_inline-ui/source/list" | "/_inline-ui/source/fetch" | "/_inline-ui/source/describe") {
         return ControlFlow::Break(handle_source_request(req, config, is_loopback).await);
     }
@@ -1642,6 +1714,12 @@ async fn handle_own_route(
         return ControlFlow::Break(handle_open_file_request(&req, is_loopback).await);
     }
 
+    // A page of another server asks first whether it may post here
+    if req.uri().path() == "/_inline-ui/folds"
+        && let Err(res) = gate_preview_route(&req, config, is_loopback).await
+    {
+        return ControlFlow::Break(res);
+    }
     if req.uri().path() == "/_inline-ui/outline" {
         return ControlFlow::Break(handle_outline_request(&req, config, is_loopback).await);
     }
@@ -1713,6 +1791,12 @@ pub async fn handle_request(
         .flatten()
         .map(|pages| (HistoryReader::new(Arc::clone(&config), req.headers()), pages));
 
+    let session = tool_cards::messages_session(req.uri().path()).filter(|_| scope == MessageScope::Page && older.is_some());
+    let folded = match (session.and_then(|session| Some((session, config.folds.of(session)?))), &older) {
+        (Some((session, folds)), Some((history, _))) => Some((folds, history.last_turn(session).await)),
+        _ => None,
+    };
+
     let mut sender = match connect_upstream(&config, wants_upgrade).await {
         Ok(sender) => sender,
         Err(why) => return Ok(plain_response(StatusCode::BAD_GATEWAY, why)),
@@ -1778,6 +1862,7 @@ pub async fn handle_request(
             &config.upstream_origin,
             HistoryView { client, gzip, scope },
             older,
+            folded,
         )
         .await);
     }
@@ -1793,6 +1878,7 @@ pub async fn handle_request(
             &config.upstream_origin,
             client,
             history,
+            Arc::clone(&config.folds),
         ));
     }
 

@@ -6,6 +6,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import { BoxRenderable, TextRenderable, type MarkdownCodeBlock, type RenderNodeContext, type Renderable } from "@opentui/core"
 import { copyToClipboard, isRexAvailable, openLinkOrFile } from "../../opencode-inline-ui/tui/files.ts"
 import { parseToolCardsNdjson } from "../gui/ndjson.ts"
+import { parseFoldLine } from "../gui/fold-line.ts"
 import { groupToolAndReasoningParts, type GroupMode } from "../gui/store.ts"
 import { classifyTool, filePathFromInput, type ToolRecord } from "../gui/classify.ts"
 import {
@@ -17,8 +18,10 @@ import {
 } from "./mcp-apps.ts"
 import { makePanel, outdent } from "../../opencode-inline-ui/tui/panel.ts"
 import { renderCompaction } from "./compaction.ts"
+import { FOLDS, type TerminalFolds } from "./fold-contract.ts"
+import { foldStep } from "./folds.ts"
 import { installNativeCards, parseNativeRef, readRecords } from "./native.ts"
-import { renderGroupedToolCards, resolvePalette, type ToolTuiEnv } from "./render.ts"
+import { renderFoldLine, renderGroupedToolCards, resolvePalette, type ToolTuiEnv } from "./render.ts"
 
 const MAX_EXPANDED = 600
 const MAX_SEEN_APPS = 200
@@ -398,9 +401,19 @@ export default Plugin.define({
     }))
 
     const unregister = ctx.markdown.registerCodeBlockRenderer("tool-cards", renderToolCardsBlock)
+    const unregisterFold = ctx.markdown.registerCodeBlockRenderer("turn-fold", (block: MarkdownCodeBlock) => {
+      const line = parseFoldLine(block.text ?? "")
+      const session = activeSessionID(ctx)
+      return line && session ? renderFoldLine(ctx, line, () => void native.fold(session, line.id, "open")) : undefined
+    })
+    const shared = globalThis as { [FOLDS]?: TerminalFolds }
+    const folds: TerminalFolds = { step: foldStep, turn: native.fold }
+    shared[FOLDS] = folds
     return () => {
+      if (shared[FOLDS] === folds) delete shared[FOLDS]
       native.dispose()
       unregister()
+      unregisterFold()
       unlisten()
       expanded.clear()
       uiState.clear()

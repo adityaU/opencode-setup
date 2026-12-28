@@ -3,6 +3,7 @@
 //! The lines in view are read ahead of the keys, with a screen more on both sides. So a key only looks up
 //! where it leads, and the app is asked again just where the page has changed.
 
+use crate::fold::Around;
 use crate::geometry::Rect;
 use crate::grid::{self, Motion, Row, Ruler, Run, Spot};
 use crate::guess;
@@ -619,6 +620,31 @@ impl Reading {
         self.x = x;
         if let Some(caret) = self.caret() {
             self.seen = caret;
+        }
+    }
+
+    // ── Folding ─────────────────────────────────────────────────────
+
+    /// The steps and the turn the cursor is in.
+    pub fn around(&mut self, app: &AXUIElement) -> Option<Around> {
+        if self.selecting() {
+            return None;
+        }
+        let read = |on: &Self| Around::read(&on.drawn.0.get(on.units()?.0)?.element, on.clip.y);
+        // A running reply draws its last text anew all the time
+        read(self).or_else(|| if self.reread(app) { read(self) } else { None })
+    }
+
+    /// Puts the cursor on the first text from this height on.
+    pub fn land(&mut self, app: &AXUIElement, y: f64) {
+        if !self.reread(app) {
+            return;
+        }
+        let below = |row: &Row| row.area.y >= y - SLACK;
+        if let Some(to) = grid::nearest(&self.rows, y, self.clip.x, below, &self.drawn) {
+            self.place(to, None);
+            self.reveal(false);
+            self.reveal(true);
         }
     }
 

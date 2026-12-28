@@ -9,11 +9,13 @@
 // differs in its files; see attachments.ts.
 
 import type { Plugin } from "@opencode/plugin/tui"
-import { createMemo, createRoot, mapArray, untrack } from "solid-js"
+import { createMemo, createRoot, createSignal, mapArray, untrack } from "solid-js"
 import { unwrap } from "solid-js/store"
 import type { ReasoningRecord, ToolRecord } from "../gui/classify.ts"
 import { ToolStore, type MessagePartRef } from "../gui/store.ts"
+import type { FoldOp } from "../gui/fold-line.ts"
 import { createAttachmentPreviews, type AttachmentPreviews } from "./attachments.ts"
+import { changeFolds, foldBlock, foldTurn, isClosed, NO_FOLDS, restOf, turnsOf, type Rest, type SessionFolds, type Turn, type TurnPart } from "./folds.ts"
 
 type Rec = Record<string, unknown>
 const rec = (value: unknown): Rec => (value && typeof value === "object" ? (value as Rec) : {})
@@ -28,6 +30,7 @@ const MAX_SESSIONS = 6
 
 /** The TUI adds rows for these as they stream in, without reading the messages. */
 const ROW_EVENTS = new Set(["session.tool.input.started", "session.reasoning.delta", "session.reasoning.ended"])
+const TEXT_EVENTS = new Set(["session.text.delta", "session.text.ended"])
 
 /**
  * One letter per part of a message: `c` goes in a card, `x` shows as itself, `-` shows nothing and
@@ -86,6 +89,50 @@ export function planRuns(messages: readonly { readonly id: string; readonly shap
     return row.some((cell) => cell !== null) ? row : null
   })
   return { runs, cells }
+}
+
+/** What a cell of a folded turn shows: its line, a text or what is left of one, or both. */
+interface FoldCell {
+  readonly turn?: Turn
+  readonly rest?: Rest
+}
+interface FoldedPlan extends Plan {
+  readonly folds: ReadonlyMap<string, FoldCell>
+}
+
+/** Puts folded turns in a plan. Only a turn that has ended is read for its texts, as those stay. */
+function planFolds(plan: Plan, messages: readonly unknown[], shapes: readonly Shape[], turns: readonly Turn[], isWaiting: (part: Rec) => boolean): FoldedPlan {
+  const folds = new Map<string, FoldCell>()
+  const cells = [...plan.cells]
+  const partAt = ({ message, part }: PartAt): Rec => rec(list(rec(messages[message]).content)[part])
+  for (const turn of turns) {
+    const parts: TurnPart[] = []
+    for (let message = turn.from; message < turn.to; message++) {
+      if (rec(messages[message]).type !== "assistant") continue
+      for (const [part, letter] of [...shapes[message].replace("|", "")].entries()) {
+        const native = letter === "x" ? partAt({ message, part }) : undefined
+        const kind = letter === "c" ? "step" : !native ? "none" : native.type !== "tool" ? "text" : isWaiting(native) ? "waits" : "step"
+        parts.push({ message, part, kind })
+      }
+    }
+    const shown = foldTurn(parts, turn.state, (at) => text(partAt(at).text))
+    const first = parts.find((part) => part.kind !== "waits")
+    if (!shown || !first) continue
+    const rows = new Map<number, Cell[]>()
+    for (const { message, kind } of parts) rows.set(message, [...(rows.get(message) ?? []), kind === "waits" ? null : ""])
+    const put = (at: PartAt, name: string, cell: FoldCell): void => {
+      const row = rows.get(at.message)
+      if (!row) return
+      row[at.part] = name
+      folds.set(name, cell)
+    }
+    const isFirst = (rest: Rest): boolean => rest.message === first.message && rest.part === first.part
+    put(first, `fold:${turn.key}`, { turn, rest: shown.find(isFirst) })
+    // Also a whole text: the TUI numbers the texts it is shown, so the hidden ones would shift it
+    for (const rest of shown) if (!isFirst(rest)) put(rest, `rest:${text(rec(messages[rest.message]).id)}:${rest.part}`, { rest })
+    for (const [message, row] of rows) cells[message] = row.some((cell) => cell !== null) ? row : null
+  }
+  return { runs: plan.runs, cells, folds }
 }
 
 /** The TUI's own name for a part. */
@@ -199,6 +246,10 @@ export function readRecords(messages: readonly unknown[]): RunRecords {
 interface WrappedSession {
   readonly messages: () => unknown[]
   readonly message: (id: string) => unknown
+  /** The key of the turn a message is in. */
+  readonly turnOf: (id: string) => string | undefined
+  /** Whether the running turn is folded, so nothing it does shows. */
+  readonly isWorkingFolded: () => boolean
   readonly records: (run: string) => RunRecords | null
   readonly compaction: (run: string) => CompactionRecord | null
   readonly dispose: () => void
@@ -210,6 +261,8 @@ function wrapSession(
   showThoughts: () => boolean,
   asking: () => ReadonlySet<string>,
   attachments: AttachmentPreviews,
+  folds: () => SessionFolds,
+  running: () => boolean,
 ): WrappedSession {
   const cards = new Map<string, unknown>()
   const shown = new WeakMap<object, { readonly key: string; readonly message: unknown }>()
@@ -221,11 +274,26 @@ function wrapSession(
       const messages = original()
       return shapes().map((shape, i) => ({ id: text(rec(messages[i]).id), shape: shape() }))
     }, [], { equals: (a, b) => a.length === b.length && a.every((x, i) => x.id === b[i]?.id && x.shape === b[i]?.shape) })
-    const plan = createMemo(() => planRuns(signature()))
+    const turns = createMemo(() => turnsOf(original(), running()))
+    const plan = createMemo((): FoldedPlan => {
+      const plain = planRuns(signature())
+      const closed = turns().filter((turn) => isClosed(folds(), turn.key))
+      if (closed.length === 0) return { ...plain, folds: new Map() }
+      // A question or an approval shows what it is about
+      const isWaiting = (part: Rec): boolean =>
+        asking().has(text(part.id)) || (text(part.name).toLowerCase() === "question" && !["completed", "error"].includes(text(rec(part.state).status)))
+      return planFolds(plain, original(), signature().map(({ shape }) => shape), closed, isWaiting)
+    })
 
     const partsOf = (run: string) => {
       const messages = original()
       return (plan().runs.get(run) ?? []).map(({ message, part }) => ({ message: messages[message], part: list(rec(messages[message]).content)[part] }))
+    }
+    const foldText = ({ turn, rest }: FoldCell): string => {
+      const messages = original()
+      const line = turn ? foldBlock(messages.slice(turn.from, turn.to), turn) : ""
+      const said = rest ? restOf(text(rec(list(rec(messages[rest.message]).content)[rest.part]).text), rest.of) : ""
+      return line && said ? `${line}\n\n${said}` : line || said
     }
     const card = (run: string): unknown => {
       let part = cards.get(run)
@@ -233,6 +301,8 @@ function wrapSession(
         part = {
           type: "text",
           get text() {
+            const fold = plan().folds.get(run)
+            if (fold) return foldText(fold)
             const version = hash(partsOf(run).map((at) => partVersion(at.part)).join())
             return `\`\`\`tool-cards\n${JSON.stringify({ native: [sessionID, run], version })}\n\`\`\``
           },
@@ -292,6 +362,14 @@ function wrapSession(
     return {
       messages,
       message: (id) => byID().get(id),
+      turnOf: (id) => {
+        const at = untrack(original).findIndex((message) => rec(message).id === id)
+        return untrack(turns).find(({ from, to }) => at >= from && at < to)?.key
+      },
+      isWorkingFolded: () => {
+        const last = turns()[turns().length - 1]
+        return last?.state === "working" && isClosed(folds(), last.key)
+      },
       compaction: (run) => {
         if (!run.startsWith(COMPACTION)) return null
         const id = run.slice(COMPACTION.length)
@@ -319,6 +397,8 @@ export interface NativeCards {
   readonly messages: (sessionID: string) => readonly unknown[]
   readonly records: (ref: NativeRef) => RunRecords | null
   readonly compaction: (ref: NativeRef) => CompactionRecord | null
+  /** `TerminalFolds.turn`. */
+  readonly fold: (sessionID: string, message: string, op: FoldOp, every?: boolean) => string | undefined
   readonly dispose: () => void
 }
 
@@ -328,6 +408,8 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
   const original = { list: api.list, get: api.get, on: data.on }
   const stored = (sessionID: string): readonly unknown[] => original.list.call(api, sessionID)
   const sessions = new Map<string, WrappedSession>()
+  const [folds, setFolds] = createSignal<ReadonlyMap<string, SessionFolds>>(new Map())
+  const foldsOf = (sessionID: string): SessionFolds => folds().get(sessionID) ?? NO_FOLDS
   const attachments = createAttachmentPreviews((hash) => ctx.client.experimental.media.get({ hash }))
 
   // A tool waiting for approval stays the TUI's: its prompt reads the call from the message
@@ -343,7 +425,7 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
     return untrack(() => {
       const known = sessions.get(sessionID)
       if (known) return known
-      const session = wrapSession(sessionID, () => stored(sessionID), options.showThoughts, () => asking(sessionID), attachments)
+      const session = wrapSession(sessionID, () => stored(sessionID), options.showThoughts, () => asking(sessionID), attachments, () => foldsOf(sessionID), () => ctx.data.session.status(sessionID) === "running")
       sessions.set(sessionID, session)
       const oldest = sessions.size > MAX_SESSIONS ? [...sessions].find(([id]) => id !== sessionID) : undefined
       if (oldest) {
@@ -360,8 +442,10 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
   const onCards: typeof data.on = (type, handler) =>
     original.on.call(data, type, (event) => {
       const { sessionID, name } = rec(rec(event).data)
-      const carded = ROW_EVENTS.has(type) && !isTuiTool(name) && untrack(() => onScreen(text(sessionID)))
-      if (!carded) (handler as (event: unknown) => void)(event)
+      const adds = ROW_EVENTS.has(type)
+      const session = adds || TEXT_EVENTS.has(type) ? untrack(() => wrapped(text(sessionID))) : undefined
+      const hidden = session && ((adds && !isTuiTool(name)) || untrack(session.isWorkingFolded))
+      if (!hidden) (handler as (event: unknown) => void)(event)
     })
   api.list = listCards
   api.get = getCards
@@ -371,6 +455,12 @@ export function installNativeCards(ctx: Plugin.Context, options: { readonly enab
     messages: stored,
     records: (ref) => sessions.get(ref.session)?.records(ref.run) ?? null,
     compaction: (ref) => sessions.get(ref.session)?.compaction(ref.run) ?? null,
+    fold(sessionID, message, op, every = false) {
+      const turn = wrapped(sessionID)?.turnOf(message)
+      if (turn === undefined) return undefined
+      setFolds((before) => new Map(before).set(sessionID, changeFolds(before.get(sessionID) ?? NO_FOLDS, every ? undefined : turn, op)))
+      return turn
+    },
     dispose() {
       if (api.list === listCards) api.list = original.list
       if (api.get === getCards) api.get = original.get

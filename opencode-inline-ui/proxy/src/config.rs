@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::html_view::Heights;
 use crate::mcp_app::SnapshotCache;
+use crate::folds::Folds;
 use crate::outline::Outlines;
 use crate::preview_token::PreviewTokens;
 use crate::push::Push;
@@ -69,6 +70,8 @@ pub struct ProxyConfig {
     pub preview_tokens: PreviewTokens,
     /// Session messages read for their outlines.
     pub outlines: Outlines,
+    /// Replies folded in the chat.
+    pub folds: Arc<Folds>,
     /// How tall the HTML in the chat came out.
     pub html_heights: Heights,
     /// Cached headless PNG snapshots of MCP App views for TUI Kitty previews.
@@ -112,6 +115,7 @@ impl ProxyConfig {
             file_assets: assets_dir.join("file"),
             preview_tokens: PreviewTokens::default(),
             outlines: Outlines::default(),
+            folds: Arc::default(),
             html_heights: Heights::default(),
             mcp_app_snapshots: SnapshotCache::default(),
             push: Push::default(),

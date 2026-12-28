@@ -53,6 +53,8 @@ export interface RenderHost {
   readonly autoExpandEdit: boolean
   isExpanded(key: string, defaultOpen: boolean): boolean
   toggleExpanded(key: string, defaultOpen: boolean): void
+  /** The name of what opens and closes, for screen readers and the keys. */
+  foldLabel(key: string, title: string): string
   isRaw(key: string): boolean
   toggleRaw(key: string): void
   getMode(key: string, fallback: string): string
@@ -1580,7 +1582,7 @@ export function renderToolRow(
     )
   }
 
-  return ui.col(FULL_COL, { key: stateKey }, contentKids)
+  return ui.col(FULL_COL, { key: stateKey, role: "group", label: host.foldLabel(stateKey, `${s.verb} ${s.title}`.trim()) }, contentKids)
 }
 
 /** The drawer's header: the call's kind and name, its result, and Close. The name opens a file. */
@@ -1685,7 +1687,7 @@ export function renderThoughtRow(
     )
   }
 
-  return ui.col(FULL_COL, { key: stateKey }, kids)
+  return ui.col(FULL_COL, { key: stateKey, role: "group", label: host.foldLabel(stateKey, "Thought") }, kids)
 }
 
 /**
@@ -1777,7 +1779,7 @@ export function renderUnifiedCard(
       }
     }
 
-    rows.push(ui.col(FULL_COL, { key: gk }, grpKids))
+    rows.push(ui.col(FULL_COL, { key: gk, role: "group", label: host.foldLabel(gk, summary.title) }, grpKids))
   }
 
   return ui.frame(UNIFIED_CARD_FRAME, { key: `card:${scopeKey}` }, [ui.col(FULL_COL, rows)])

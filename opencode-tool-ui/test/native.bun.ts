@@ -3,6 +3,7 @@
 import { expect, test } from "bun:test"
 import { createEffect, createRoot } from "solid-js"
 import { createStore } from "solid-js/store"
+import { foldText, parseFoldLine, spanText } from "../gui/fold-line.ts"
 import { installNativeCards, messageShape, parseNativeRef, planRuns } from "../tui/native.ts"
 
 const tool = (id, name = "shell", status = "completed") => ({ type: "tool", id, name, state: { status, input: { command: "ls" }, content: [{ type: "text", text: `out ${id}` }] }, time: { created: 1 } })
@@ -31,12 +32,12 @@ function lookup(message, id) {
 }
 
 function setup(messages, options = {}) {
-  const [store, set] = createStore({ messages, asking: [] })
+  const [store, set] = createStore({ messages, asking: [], status: options.status ?? "idle" })
   const handlers = []
   const list = () => store.messages
   const data = {
     on: (type, handler) => (handlers.push([type, handler]), () => {}),
-    session: { message: { list, get: (_, id) => store.messages.find((m) => m.id === id) }, permission: { list: () => store.asking } },
+    session: { status: () => store.status, message: { list, get: (_, id) => store.messages.find((m) => m.id === id) }, permission: { list: () => store.asking } },
   }
   const ctx = { data, ui: { router: { current: () => ({ type: "session", sessionID: "s" }) } } }
   const native = installNativeCards(ctx, { enabled: () => true, showThoughts: () => options.thoughts !== false })
@@ -49,7 +50,8 @@ function setup(messages, options = {}) {
       const { refs, tools } = native.records(ref)
       return refs.map((r) => (r.kind === "tool" ? `${r.id.split(":").at(-1)}=${tools.get(r.id).textOutput}` : "thought"))
     })
-  return { set, data, api, list, native, show, emit: (type, event) => handlers.forEach(([t, h]) => t === type && h({ data: event })) }
+  const texts = () => rowsOf(api.list("s")).map(([m, id]) => lookup(api.get("s", m), id)).map((p) => (p.type === "text" ? p.text : p.type))
+  return { set, data, texts, api, list, native, show, emit: (type, event) => handlers.forEach(([t, h]) => t === type && h({ data: event })) }
 }
 
 test("a run of tools and thoughts across messages is one card, split by text", () => {
@@ -142,4 +144,81 @@ test("a compaction shows as a card, and copies as stored", () => {
   expect(native.compaction(refOf("f"))).toEqual({ status: "failed", text: "No quota" })
   expect(api.list("s")[1].summary).toBe("## Goal")
   expect(native.compaction({ session: "s", run: "a:0" })).toBe(null)
+})
+
+const embedded = (id) => `\n\`\`\`tool-cards\n{"id":"b${id}","k":"block"}\n{"id":"${id}","in":{},"k":"tc","n":"shell"}\n\`\`\`\n`
+const turn = [
+  { id: "u", type: "user", text: "go", time: { created: 0 } },
+  reply("a", [say("First"), tool("t1")]),
+  reply("b", [say("Next"), tool("t2"), tool("t3")]),
+  reply("c", [think("so"), say("The end"), say("```ui\n{}\n```")], "stop"),
+]
+const lineOf = (text) => JSON.parse(text.split("\n")[1])
+
+test("a folded reply keeps a line for its steps and what comes after them", () => {
+  const { native, texts, show } = setup([...turn, { id: "u2", type: "user", text: "more" }, reply("d", [say("Sure"), tool("t4"), say("Done")], "stop")])
+  const open = show()
+  expect(native.fold("s", "b", "close")).toBe("u")
+  const [line, ...rest] = texts()
+  expect(lineOf(line)).toEqual({ id: "u", st: "done", tools: 3, t0: 0, t1: 2 })
+  expect(rest.slice(0, 2)).toEqual(["The end", "```ui\n{}\n```"])
+  expect(rest.length).toBe(5)
+  native.fold("s", "u", "toggle")
+  expect(show()).toEqual(open)
+  native.fold("s", "u", "close", true)
+  expect(texts().filter((text) => text.includes("turn-fold")).length).toBe(2)
+  native.fold("s", "d", "open")
+  expect(texts().filter((text) => text.includes("turn-fold")).length).toBe(1)
+  expect(native.fold("s", "nope", "close")).toBe(undefined)
+})
+
+test("while a folded reply runs there is only its line, and the TUI isn't told of more", () => {
+  const { native, texts, set, data, emit } = setup(turn.slice(0, 3), { status: "running" })
+  const seen = []
+  data.on("session.text.delta", () => seen.push("text"))
+  native.fold("s", "u", "close")
+  expect(texts().length).toBe(1)
+  expect(lineOf(texts()[0])).toMatchObject({ st: "working", tools: 3 })
+  emit("session.text.delta", { sessionID: "s" })
+  expect(seen).toEqual([])
+  set("messages", 3, reply("c", [tool("t5"), tool("q", "question", "running")], undefined))
+  expect(lineOf(texts()[0]).tools).toBe(5)
+  expect(texts().slice(1)).toEqual(["tool"])
+  set("messages", 3, turn[3])
+  set("messages", 4, { id: "i", type: "idle", outcome: "interrupted" })
+  expect(texts().length).toBe(3)
+  expect(lineOf(texts()[0]).st).toBe("stopped")
+  emit("session.text.delta", { sessionID: "s" })
+  expect(seen).toEqual(["text"])
+})
+
+test("a reply without steps doesn't fold, and one that ends on a step shows what was said last", () => {
+  const plain = setup([turn[0], reply("a", [say("Hello")], "stop")])
+  plain.native.fold("s", "a", "close")
+  expect(plain.texts()).toEqual(["Hello"])
+  const cut = setup([turn[0], reply("a", [say("First"), tool("t1"), say("Trying"), tool("t2")])])
+  cut.native.fold("s", "a", "close")
+  expect(cut.texts().slice(1)).toEqual(["Trying"])
+  const first = setup([turn[0], reply("a", [say("Only"), tool("t1")])])
+  first.native.fold("s", "a", "close")
+  expect(first.texts().length).toBe(1)
+  expect(first.texts()[0].endsWith("```\n\nOnly")).toBe(true)
+})
+
+test("cards written into the text fold too", () => {
+  const { native, texts } = setup([turn[0], reply("a", [say(`Start${embedded("x")}Middle${embedded("y")}The end`)], "stop")])
+  native.fold("s", "a", "close")
+  const [text] = texts()
+  expect(lineOf(text).tools).toBe(2)
+  expect(text.trim().endsWith("The end")).toBe(true)
+  expect(text).not.toContain("Middle")
+})
+
+test("the line of a folded reply says how it stands", () => {
+  const say = (line) => foldText(parseFoldLine(JSON.stringify({ id: "m", ...line })))
+  expect(say({ st: "done", tools: 2, t0: 0, t1: 125_000 })).toBe("Worked for 2m 5s")
+  expect(say({ st: "failed", tools: 1 })).toBe("Failed")
+  expect(say({ st: "working", tools: 1, t0: 5 })).toBe("1 tool call so far")
+  expect(spanText(3_780_000)).toBe("1h 3m")
+  expect(parseFoldLine('{"id":"m","st":')).toBe(null)
 })

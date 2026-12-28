@@ -8,6 +8,7 @@
 
 mod chord;
 mod clicks;
+mod fold;
 mod grid;
 mod guess;
 mod labels;

@@ -35,9 +35,13 @@ type HelperEvent =
   | { ev: "focus"; clicked: boolean }
   | { ev: "held"; keys: Modifier[] }
   | { ev: "shortcuts"; chips: { at: Area; keys: string }[]; rows: Row[]; neovim: Row[]; pane: Area | null }
+  /** What the cursor is on, for a fold: the steps around it, inner first, and its turn. The page only knows that as
+   *  "prompt 3 of 5", the program one of its messages. */
+  | { ev: "fold"; how: Fold; steps: string[]; turn?: [n: number, of: number] | null; message?: string | null; seen: boolean }
   | { ev: "note"; message: string }
 
 type Toward = "left" | "right"
+type Fold = "toggle" | "open" | "close"
 
 /** What is on screen. `insert`: the message box has the keyboard. `wait`: letters are on their way. */
 type Screen =
@@ -88,6 +92,8 @@ const HELP: [keys: string, what: string][] = [
   ["h j k l", "Move the cursor. Also w b e, 0 $, { }"],
   ["d  u", "Half a page down, up"],
   ["gg  G", "Top, bottom"],
+  ["za zo zc", "Fold, open, close the step the cursor is in, or else the whole reply"],
+  ["zR  zM", "Open, close all replies"],
   ["y", "Copy the paragraph, code block or tool header the cursor is in"],
   ["v  V", "Select text or whole lines, then y copies"],
   ["o", "While selecting: go to the other end"],
@@ -138,6 +144,7 @@ const KEYS: [key: string, id: string, title: string, bind?: string][] = [
   ["S", "region", "Choose the part to move in", "shift+s"],
   ["<", "narrower", "Make this pane narrower", "shift+,"],
   [">", "wider", "Make this pane wider", "shift+."],
+  ["z", "fold", "Fold (then a, o, c, R or M)"],
   ["i", "compose", "Write a message"],
   ["a", "append", "Write a message"],
   ["?", "help", "Show all keys", "shift+/"],
@@ -167,6 +174,15 @@ interface Neovim {
   keys?(sessionID: string, refresh: boolean): Row[]
 }
 
+/** What the Tool Output UI plugin offers: it draws the steps, and knows how replies fold. */
+interface Folds {
+  step(labels: readonly string[], op: Fold): string | null | undefined
+  turn(sessionID: string, message: string | undefined, op: Fold, oldest?: string): void
+}
+
+/** The key after z: what it does, and whether to all replies. */
+const FOLDS: Record<string, [how: Fold, all?: true]> = { a: ["toggle"], o: ["open"], c: ["close"], R: ["open", true], M: ["close", true] }
+
 /** What answers the keys. */
 interface Helper {
   alive(): boolean
@@ -179,10 +195,12 @@ export default plugin.defineWindow((ctx) => {
   const Composer = ctx.GetService("Composer")
   const Layout = ctx.GetService("Layout")
   const Neovim = ctx.GetService("Contracts").Use<Neovim>("opencode-nvim")
+  const Folds = ctx.GetService("Contracts").Use<Folds>("opencode-tool-ui.folds")
   const Sessions = ctx.GetService("Sessions")
   const System = ctx.GetService("System")
   const web = ctx.GetService("App").Platform === "web"
   const Terminal = ctx.GetService("Terminal")
+  const Timeline = ctx.GetService("Timeline")
   const Toast = ctx.GetService("Toast")
 
   const changed = ctx.CreateSignal()
@@ -195,6 +213,8 @@ export default plugin.defineWindow((ctx) => {
   let escaped = 0
   /** Ctrl+W was pressed; the next key is about the panes. */
   let windows = false
+  /** z was pressed; the next key says how to fold. */
+  let folding = false
   let helper: Helper | undefined
   /** It stopped by itself; only a key starts it again, so its note isn't shown over and over. */
   let broken = false
@@ -310,6 +330,7 @@ export default plugin.defineWindow((ctx) => {
       Layout.Focus(SINK)
       return press("space")
     }
+    if (event.ev === "fold") return fold(event)
     if (event.ev === "cross") return void cross(event.toward)
     if (event.ev === "terminal") return enterTerminal(event.id)
     if (event.ev === "page") {
@@ -494,6 +515,33 @@ export default plugin.defineWindow((ctx) => {
     return nvim !== null && nvim !== screen.field.id
   }
 
+  /** Folds the step the cursor is in, or else its whole reply. */
+  const fold = ({ how, steps, turn, message, seen }: Extract<HelperEvent, { ev: "fold" }>) => {
+    const folds = Folds.Get()
+    const session = Sessions.Routed()?.id
+    if (!folds || !session) return note("Folding needs the Tool Output UI plugin")
+    const step = folds.step(steps, how)
+    // Between plugins, undefined arrives as null
+    if (step) return send({ op: "folded", steps: [step] })
+    // On the header of a step that has nothing to show
+    if (steps.length && how !== "close") return
+    const prompts = Timeline.Turns(session).filter(({ role }) => role === "user")
+    // Counted from the end, as older ones may still have to load. Ids go up with time.
+    const at = message ?? Timeline.ActiveMessage()
+    const prompt = turn ? prompts[prompts.length - 1 - (turn[1] - turn[0])]?.messageId : prompts.filter(({ messageId }) => at && messageId <= at).pop()?.messageId
+    if (!prompt) return
+    folds.turn(session, prompt, how)
+    if (!seen) Timeline.ScrollToMessage(session, prompt)
+    send({ op: "folded", steps: [], turn, prompt })
+  }
+
+  const foldAll = (how: Fold) => {
+    const session = Sessions.Routed()?.id
+    const folds = Folds.Get()
+    if (!folds || !session) return note("Folding needs the Tool Output UI plugin")
+    folds.turn(session, undefined, how, Timeline.Turns(session)[0]?.messageId)
+  }
+
   /** Takes away a list of keys; the cursor is where it was. */
   const uncover = () => {
     show(under ?? { ev: "idle" })
@@ -544,6 +592,12 @@ export default plugin.defineWindow((ctx) => {
     "?": () => cover({ ev: "help" }),
     ":": () => run("command.palette"),
     space: () => cover({ ev: "leader" }),
+    z: () => {
+      // There is nothing to fold in a list or a selection
+      if (screen.ev !== "read" && screen.ev !== "idle") return
+      folding = true
+      changed.Fire()
+    },
   }
 
   const press = (key: string) => {
@@ -553,6 +607,14 @@ export default plugin.defineWindow((ctx) => {
       changed.Fire()
       if (key === "h" || key === "l") return cross(key === "h" ? "left" : "right")
       if (key !== "<" && key !== ">") return
+    }
+    if (folding) {
+      folding = false
+      changed.Fire()
+      const [how, all] = FOLDS[key] ?? []
+      if (!how) return
+      if (all) return foldAll(how)
+      return send({ op: "fold", how })
     }
     if (key === "Escape") {
       if (System.Now() - escaped < ESCAPE_MS) return
@@ -659,6 +721,7 @@ export default plugin.defineWindow((ctx) => {
     if (helper?.alive()) void ((!on && screen.ev === "wait") || follow(on))
     else if (!broken) start()
     windows = false
+    folding = false
     if (on) {
       // Else the helper tells whether it was a click
       if (broken || !helper?.alive() || isAsked()) show({ ev: "insert" })
@@ -818,7 +881,7 @@ export default plugin.defineWindow((ctx) => {
           w: 4,
           h: 4,
           focusable: true,
-          captureKeys: catching(now),
+          captureKeys: catching(now) || folding,
           onKeyDown: view.Handler((event) => {
             const { key: name, shift, ctrl, meta, alt } = event as unknown as SurfaceKeyEvent
             const key = name === " " || name === "Space" ? "space" : name
@@ -836,6 +899,7 @@ export default plugin.defineWindow((ctx) => {
         ...(now.ev === "help" ? [help()] : []),
         ...(now.ev === "leader" ? [leader(now.group)] : []),
         ...(windows ? [bar("h l to move, < > to resize")] : []),
+        ...(folding ? [bar("a fold or unfold, o open, c close, R open all, M close all")] : []),
         ...overlay(props.height ?? 0),
       ])
     },

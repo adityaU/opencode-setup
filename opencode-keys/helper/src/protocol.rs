@@ -24,6 +24,15 @@ pub enum Toward {
     Right,
 }
 
+/// What z and the key after it ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fold {
+    Toggle,
+    Open,
+    Close,
+}
+
 const fn yes() -> bool {
     true
 }
@@ -38,6 +47,15 @@ pub enum Request {
     },
     Key {
         key: String,
+    },
+    /// Asks what the cursor is on, to fold it.
+    Fold {
+        how: Fold,
+    },
+    /// That was folded: the step with this name, or else the reply to `prompt`.
+    Folded {
+        steps: Vec<String>,
+        prompt: Option<String>,
     },
     /// Presses a shortcut in the app, written as its menus do.
     Press {
@@ -198,6 +216,14 @@ pub enum Event {
         neovim: Vec<Row>,
         /// Where Neovim shows.
         pane: Option<Area>,
+    },
+    /// What the cursor is on: the steps around it, inner first, and a message of its turn.
+    Fold {
+        how: Fold,
+        steps: Vec<String>,
+        message: Option<String>,
+        /// The start of the reply is in view.
+        seen: bool,
     },
     /// Escape went down in the message box, or while there was a selection or letters.
     Escape,
