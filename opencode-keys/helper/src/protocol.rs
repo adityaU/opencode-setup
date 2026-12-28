@@ -35,6 +35,10 @@ pub enum Request {
     Key {
         key: String,
     },
+    /// Presses a shortcut in the app, written as its menus do.
+    Press {
+        keys: String,
+    },
     /// The message box lost the keyboard: shows the cursor, unless another text field got it.
     /// `width` as above.
     Normal {
@@ -124,11 +128,12 @@ pub type Area = [f64; 4];
 pub enum Event {
     /// Nothing is shown, and the plugin takes the keyboard back.
     Idle,
-    /// The cursor, and the text `y` would copy.
+    /// The cursor.
     Read {
         caret: Option<Area>,
-        block: Option<Area>,
     },
+    /// Something was clicked with Enter, and the keyboard is still free for the plugin to take back.
+    Clicked,
     /// The row of the sidebar Enter would open.
     List {
         row: Area,

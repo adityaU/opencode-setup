@@ -4,7 +4,7 @@ use crate::geometry::Rect;
 use crate::protocol::Event;
 use crate::reading::{Frame, scrolled};
 use crate::scan::{self, Click, Pane, Scan, Target, Want};
-use crate::wheel::{Way, Wheel};
+use crate::wheel::{self, Way};
 use axuielement::AXUIElement;
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,7 @@ impl List {
             frame: Frame::new(window, width),
             at,
             rows,
-            clip: scrolled(&regions, Pane::Sidebar, None),
+            clip: scrolled(&regions, Pane::Sidebar, None).and_then(|at| regions.get(at)).map(|region| region.area),
             leader: false,
             read_at: Instant::now(),
         })
@@ -88,7 +88,7 @@ impl List {
     }
 
     /// The row to open, if that is what the key does.
-    pub fn press(&mut self, key: &str, wheel: Option<&Wheel>) -> Option<&Click> {
+    pub fn press(&mut self, key: &str, front: bool) -> Option<&Click> {
         const PAGE: usize = 8;
         let leader = std::mem::take(&mut self.leader);
         let last = self.rows.len().saturating_sub(1);
@@ -108,14 +108,14 @@ impl List {
         };
         let was = self.y();
         self.at = to.min(last);
-        self.scroll(key, was, wheel);
+        self.scroll(key, was, front);
         None
     }
 
     /// Past the first or last row in view, the list scrolls instead.
-    fn scroll(&self, key: &str, was: f64, wheel: Option<&Wheel>) {
+    fn scroll(&self, key: &str, was: f64, front: bool) {
         const NEAR: f64 = 40.0;
-        let (Some(wheel), Some(clip), Some(row)) = (wheel, self.clip, self.row()) else {
+        let (true, Some(clip), Some(row)) = (front, self.clip, self.row()) else {
             return;
         };
         let far = match key {
@@ -125,7 +125,7 @@ impl List {
             "k" | "u" | "ArrowUp" if was - row.area.h >= clip.y && row.area.y - clip.y < NEAR => -row.area.h * 3.0,
             _ => return,
         };
-        wheel.turn(clip, Vec::new(), Way::More(far));
+        wheel::turn(clip, &[], Way::Down(far));
     }
 }
 

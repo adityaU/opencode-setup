@@ -51,6 +51,10 @@ const NATIVE_SCRIPT_JS: &[u8] = include_bytes!("../web/native-web.js");
 const HTML_SCRIPT_PATH: &str = "/_inline-ui/html-frames.js";
 const HTML_SCRIPT_TAG: &str = "<script defer src=\"/_inline-ui/html-frames.js\"></script>";
 const HTML_SCRIPT_JS: &[u8] = include_bytes!("../web/html-frames.js");
+/// Moves the cursor of the `opencode-keys` plugin, which has a program for that on a Mac.
+const KEYS_SCRIPT_PATH: &str = "/_inline-ui/keys-web.js";
+const KEYS_SCRIPT_TAG: &str = "<script defer src=\"/_inline-ui/keys-web.js\"></script>";
+const KEYS_SCRIPT_JS: &[u8] = include_bytes!("../web/keys-web.js");
 /// Shows the phone notifications. Its scope is its own folder, so it never handles the app's requests.
 const PUSH_WORKER_PATH: &str = "/_inline-ui/push/sw.js";
 const PUSH_WORKER_JS: &[u8] = include_bytes!("../web/push-sw.js");
@@ -1005,7 +1009,8 @@ fn with_native_web_head(text: &str) -> Bytes {
     let add_loading_style = !text.contains(NATIVE_LOADING_PATH);
     let add_script = !text.contains(NATIVE_SCRIPT_PATH);
     let add_html = !text.contains(HTML_SCRIPT_PATH);
-    if !add_base && !add_loading_style && !add_script && !add_html {
+    let add_keys = !text.contains(KEYS_SCRIPT_PATH);
+    if !add_base && !add_loading_style && !add_script && !add_html && !add_keys {
         return Bytes::copy_from_slice(text.as_bytes());
     }
     let at = lower
@@ -1015,7 +1020,7 @@ fn with_native_web_head(text: &str) -> Bytes {
     let (Some(before), Some(after)) = (text.get(..at), text.get(at..)) else {
         return Bytes::copy_from_slice(text.as_bytes());
     };
-    let added = ROOT_BASE.len() + NATIVE_LOADING_STYLE.len() + NATIVE_SCRIPT_TAG.len() + HTML_SCRIPT_TAG.len();
+    let added = ROOT_BASE.len() + NATIVE_LOADING_STYLE.len() + NATIVE_SCRIPT_TAG.len() + HTML_SCRIPT_TAG.len() + KEYS_SCRIPT_TAG.len();
     let mut out = String::with_capacity(text.len() + added);
     out.push_str(before);
     if add_base {
@@ -1029,6 +1034,9 @@ fn with_native_web_head(text: &str) -> Bytes {
     }
     if add_html {
         out.push_str(HTML_SCRIPT_TAG);
+    }
+    if add_keys {
+        out.push_str(KEYS_SCRIPT_TAG);
     }
     out.push_str(after);
     Bytes::from(out.into_bytes())
@@ -1222,6 +1230,12 @@ fn serve_static_asset(
         ),
         HTML_SCRIPT_PATH => (
             Bytes::from_static(HTML_SCRIPT_JS),
+            "application/javascript; charset=utf-8",
+            "no-cache",
+            false,
+        ),
+        KEYS_SCRIPT_PATH => (
+            Bytes::from_static(KEYS_SCRIPT_JS),
             "application/javascript; charset=utf-8",
             "no-cache",
             false,
@@ -1935,7 +1949,7 @@ mod tests {
         let page = br#"<!doctype html><html lang="en"><meta charset="utf-8"><link rel="preload" href="app_bg.wasm?v=1"><script type="module" src="boot.js"></script>"#;
         let out = inject_into_html(page);
         let text = std::str::from_utf8(&out).unwrap_or_default();
-        assert!(text.starts_with(r#"<!doctype html><html lang="en"><base href="/"><link rel="stylesheet" href="/_inline-ui/native-loading.css"><script src="/_inline-ui/native-web.js"></script><script defer src="/_inline-ui/html-frames.js"></script><meta charset="utf-8">"#), "{text}");
+        assert!(text.starts_with(r#"<!doctype html><html lang="en"><base href="/"><link rel="stylesheet" href="/_inline-ui/native-loading.css"><script src="/_inline-ui/native-web.js"></script><script defer src="/_inline-ui/html-frames.js"></script><script defer src="/_inline-ui/keys-web.js"></script><meta charset="utf-8">"#), "{text}");
         assert!(!text.contains("/_inline-ui/widget.js"), "{text}");
         let again = inject_into_html(&out);
         assert_eq!(again, out);

@@ -1,7 +1,7 @@
 {
   "name": "opencode-keys",
   "version": "0.1.0",
-  "description": "Vim-style keys for OpenCode Desktop and the terminal: a cursor on the conversation, copying and clicking without the mouse, and moving between columns.",
+  "description": "Vim-style keys for OpenCode Desktop, Web and the terminal: a cursor on the conversation, copying and clicking without the mouse, and moving between columns.",
   "license": "MIT",
   "type": "module",
   "exports": {

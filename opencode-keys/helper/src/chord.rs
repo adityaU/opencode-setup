@@ -93,6 +93,14 @@ impl Chord {
         (!key.is_empty()).then(|| Self { modifiers, key: key.to_uppercase() })
     }
 
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     /// The shortcut a text ends with, as a tooltip does: `Toggle review ⌥ ⌘ B`.
     pub fn at_end(text: &str) -> Option<Self> {
         let start = text.find(|glyph| Modifier::from_glyph(glyph).is_some())?;

@@ -7,8 +7,9 @@
 //! Requests and events are JSON lines, see `protocol.rs`.
 
 mod chord;
+mod grid;
+mod guess;
 mod labels;
-mod text;
 
 #[cfg(target_os = "macos")]
 mod escape;
@@ -27,6 +28,7 @@ mod session;
 #[cfg(target_os = "macos")]
 mod shortcuts;
 #[cfg(target_os = "macos")]
+mod typing;
 mod wheel;
 
 use protocol::Event;
@@ -83,7 +85,7 @@ fn main() -> ExitCode {
     let escape = escape::Watch::start(app.clone(), || emit(&Event::Escape));
     held::watch(app.clone(), |held| emit(&Event::Held { keys: held.iter().collect() }));
     let requests = requests();
-    let mut session = session::Session::new(app, escape, emit);
+    let mut session = session::Session::new(app, pid, escape, emit);
     loop {
         // While the cursor shows, it is kept on its text as the page moves; otherwise nothing runs.
         let request = match session.wait() {

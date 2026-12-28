@@ -4,6 +4,7 @@ use crate::geometry::Rect;
 use crate::protocol::Field;
 pub use crate::protocol::Pane;
 use axuielement::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue};
+use std::borrow::Borrow;
 use std::time::Duration;
 
 /// Smaller than this is hidden text for screen readers, or a sliver at an edge.
@@ -15,13 +16,13 @@ const MIN_PANE: f64 = 60.0;
 /// Rows of buttons and chips scroll too, but nesting this deep is a loop.
 const MAX_DEPTH: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Want {
     Clickable,
     /// Texts in view.
     Text,
-    /// Every text, also those scrolled out of view.
-    AllText,
+    /// The texts of one column in view and as far above and below as given, with what they click.
+    Near { pane: Pane, above: f64, below: f64 },
     Regions,
     /// Things to click that have a shortcut, without the conversation.
     Shortcuts,
@@ -34,6 +35,8 @@ enum Role {
     /// Clicked by putting the keyboard in it.
     Field,
     Text,
+    /// Says its text as its name, and can't tell where the letters are.
+    Heading,
     Scroll,
     /// Clickable only when it says so.
     Other,
@@ -53,7 +56,8 @@ impl Role {
             | "AXSwitch"
             | "AXSlider" => Self::Control,
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => Self::Field,
-            "AXStaticText" => Self::Text,
+            "AXStaticText" | "AXListMarker" => Self::Text,
+            "AXHeading" => Self::Heading,
             "AXScrollArea" => Self::Scroll,
             _ => Self::Other,
         }
@@ -98,20 +102,36 @@ impl Mark {
 }
 
 #[derive(Debug)]
-pub enum Click {
-    Press(AXUIElement),
-    Focus(AXUIElement),
+pub enum Click<E = AXUIElement> {
+    Press(E),
+    Focus(E),
 }
 
-impl Click {
+impl<E: Borrow<AXUIElement>> Click<E> {
     pub fn run(&self) -> Result<(), AXError> {
         match self {
-            Self::Press(element) => element.perform_action("AXPress"),
+            Self::Press(element) => element.borrow().perform_action("AXPress"),
             Self::Focus(element) => {
+                let element = element.borrow();
                 element.perform_action("AXPress").or_else(|_| element.set_bool_attribute("AXFocused", true))
             }
         }
     }
+}
+
+/// Presses what is drawn at a point, or what that is in.
+pub fn press_at(app: &AXUIElement, (x, y): (f64, f64)) -> bool {
+    const LEVELS: usize = 8;
+    #[expect(clippy::cast_possible_truncation, reason = "screens are far smaller")]
+    let Ok(Some(mut element)) = app.element_at_position(x as f32, y as f32) else { return false };
+    for _ in 0..LEVELS {
+        if element.action_names().is_ok_and(|names| names.iter().any(|name| name == "AXPress")) {
+            return element.perform_action("AXPress").is_ok();
+        }
+        let Ok(Some(around)) = element.element_attribute("AXParent") else { return false };
+        element = around;
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -135,9 +155,11 @@ pub struct Region {
     pub element: AXUIElement,
     /// Empty while it is out of view.
     pub area: Rect,
+    /// All of it, also what is out of view.
+    pub frame: Rect,
     pub pane: Pane,
     /// The one around it, by its place in `Scan::regions`.
-    outer: Option<usize>,
+    pub outer: Option<usize>,
 }
 
 impl Region {
@@ -152,20 +174,20 @@ pub fn is_within(regions: &[Region], inner: Option<usize>, outer: usize) -> bool
     std::iter::successors(inner, |&at| regions.get(at)?.outer).any(|at| at == outer)
 }
 
-/// Where a text is.
+/// How the places of a text's letters are known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Form {
-    /// By itself.
-    Free,
-    /// In something to click, such as a tool call's header.
-    InControl,
+pub enum Letters {
+    /// The app tells them.
+    Told,
+    /// From the usual width of each letter.
+    Guessed,
+    Unknown,
 }
 
 #[derive(Debug)]
 pub struct Text {
     pub element: AXUIElement,
     pub value: String,
-    pub form: Form,
     pub frame: Rect,
     /// The part of it in view.
     pub area: Option<Rect>,
@@ -174,6 +196,17 @@ pub struct Text {
     /// The smallest one, by its place in `Scan::regions`.
     pub within: Option<usize>,
     pub pane: Pane,
+    /// What a click on it presses, by its place in `Scan::controls`.
+    pub control: Option<usize>,
+    pub letters: Letters,
+    /// Links in it.
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug)]
+pub struct Link {
+    pub element: AXUIElement,
+    pub area: Rect,
 }
 
 #[derive(Debug, Default)]
@@ -182,6 +215,10 @@ pub struct Scan {
     pub targets: Vec<Target>,
     pub texts: Vec<Text>,
     pub regions: Vec<Region>,
+    /// What the texts are in that can be clicked, only for `Want::Near`.
+    pub controls: Vec<AXUIElement>,
+    /// Buttons outside the parts that scroll; some float over them. Only for `Want::Near`.
+    pub loose: Vec<Rect>,
     pub panes: Vec<Column>,
     /// The terminal showing in the side panel.
     pub terminal: Option<String>,
@@ -266,6 +303,14 @@ fn terminal_around(mut element: AXUIElement) -> Option<String> {
     None
 }
 
+fn links(children: Vec<AXUIElement>) -> Vec<Link> {
+    let link = |element: AXUIElement| {
+        let area = element.rect_attribute("AXFrame").ok()?.map(rect)?;
+        Some(Link { element, area })
+    };
+    children.into_iter().filter_map(link).collect()
+}
+
 /// The window the keyboard is in.
 fn window(app: &AXUIElement) -> Option<AXUIElement> {
     let one = |name| app.element_attribute(name).ok().flatten();
@@ -284,10 +329,13 @@ struct Walk {
 struct Place {
     pane: Pane,
     clip: Rect,
+    /// Where texts are still worth reading.
+    band: Rect,
     region: Option<Rect>,
     within: Option<usize>,
-    /// Inside something to click.
-    pressed: bool,
+    /// Inside something to click, by its place in `Scan::controls`.
+    control: Option<usize>,
+    letters: Letters,
     depth: usize,
 }
 
@@ -301,7 +349,11 @@ impl Walk {
             self.scan.tabs.push(area);
         }
         // Rows scrolled away are skipped with all they hold. Groups may have no size of their own.
-        if area.is_none() && !node.frame.is_empty() && self.want != Want::AllText {
+        let gone = match self.want {
+            Want::Near { .. } => !node.frame.is_empty() && node.frame.intersect(place.band).is_none(),
+            Want::Clickable | Want::Text | Want::Regions | Want::Shortcuts => !node.frame.is_empty() && area.is_none(),
+        };
+        if gone {
             return;
         }
         let mut inside = Place { depth: place.depth + 1, ..place };
@@ -311,6 +363,9 @@ impl Walk {
                 inside.pane = pane;
                 let shown = area.filter(|area| area.w >= MIN_PANE);
                 self.scan.panes.extend(shown.map(|area| Column { area, pane }));
+                if matches!(self.want, Want::Near { pane: wanted, .. } if wanted != pane) {
+                    return;
+                }
             }
             Mark::Terminal(id) if place.pane == Pane::Side && area.is_some() => self.scan.terminal = Some(id),
             Mark::Session(id) => session = Some(id),
@@ -322,44 +377,55 @@ impl Walk {
         match node.role {
             Role::Scroll => {
                 let area = area.unwrap_or_default();
-                if area.is_empty() && self.want != Want::AllText {
+                if area.is_empty() && !self.is_near() {
                     return;
                 }
-                let region = Region { element, area, pane: place.pane, outer: place.within };
-                inside.clip = area;
-                inside.within = Some(self.scan.regions.len());
-                inside.region = place.region.or_else(|| region.is_tall().then_some(area));
-                self.scan.regions.push(region);
+                inside = self.scroll(element, node.frame, area, inside);
             }
-            Role::Control | Role::Field => {
-                if self.want == Want::Clickable
-                    && let Some(area) = area
-                {
-                    let click = if node.role == Role::Field { Click::Focus(element) } else { Click::Press(element) };
-                    self.click(Target { click, area, pane: place.pane, session });
-                } else if self.want == Want::Shortcuts
-                    && let Some(area) = area
-                {
-                    let word = |name| element.string_attribute(name).ok().flatten().filter(|word| !word.is_empty());
-                    self.scan.buttons.push(Button { area, id: word("AXIdentifier"), help: word("AXHelp") });
-                } else if node.role == Role::Control && matches!(self.want, Want::Text | Want::AllText) {
-                    return self.control(element, node.frame, area, node.children, place);
+            Role::Control | Role::Field => match self.want {
+                Want::Near { .. } | Want::Text if node.role == Role::Control => {
+                    return self.control(element, node.frame, node.children, area, place);
                 }
-                if node.role == Role::Field || self.want != Want::Clickable {
+                Want::Shortcuts => {
+                    if let Some(area) = area {
+                        let word = |name| element.string_attribute(name).ok().flatten().filter(|word| !word.is_empty());
+                        self.scan.buttons.push(Button { area, id: word("AXIdentifier"), help: word("AXHelp") });
+                    }
                     return;
                 }
-            }
+                Want::Clickable => {
+                    if let Some(area) = area {
+                        let click = if node.role == Role::Field { Click::Focus(element) } else { Click::Press(element) };
+                        self.click(Target { click, area, pane: place.pane, session });
+                    }
+                    if node.role == Role::Field {
+                        return;
+                    }
+                }
+                Want::Near { .. } | Want::Text | Want::Regions => return,
+            },
             Role::Text => {
-                if matches!(self.want, Want::Text | Want::AllText)
+                if (self.is_near() || self.want == Want::Text)
                     && node.frame.w >= MIN_SIDE
                     && node.frame.h >= MIN_SIDE
                     && let Ok(Some(value)) = element.string_attribute("AXValue")
                     && !value.trim().is_empty()
                 {
-                    let form = if place.pressed { Form::InControl } else { Form::Free };
-                    self.text(element, value, form, node.frame, area, place);
+                    let links = if self.is_near() { links(node.children) } else { Vec::new() };
+                    self.text(element, value, node.frame, area, links, place);
                 }
                 return;
+            }
+            Role::Heading => {
+                if (self.is_near() || self.want == Want::Text)
+                    && node.children.is_empty()
+                    && node.frame.w >= MIN_SIDE
+                    && node.frame.h >= MIN_SIDE
+                    && let Ok(Some(value)) = element.string_attribute("AXTitle")
+                    && !value.trim().is_empty()
+                {
+                    return self.text(element, value, node.frame, area, Vec::new(), Place { letters: Letters::Guessed, ..place });
+                }
             }
             Role::Other => {
                 if self.want == Want::Clickable
@@ -377,37 +443,59 @@ impl Walk {
         }
     }
 
-    fn text(&mut self, element: AXUIElement, value: String, form: Form, frame: Rect, area: Option<Rect>, place: Place) {
-        let Place { region, within, pane, .. } = place;
-        self.scan.texts.push(Text { element, value, form, frame, area, region, within, pane });
+    fn is_near(&self) -> bool {
+        matches!(self.want, Want::Near { .. })
     }
 
-    /// The texts in something to click. The app may tell only its name, which is worth reading when it is a
-    /// whole row of a page, such as a tool call's header, and not a button beside other things.
-    fn control(
-        &mut self,
-        element: AXUIElement,
-        frame: Rect,
-        area: Option<Rect>,
-        children: Vec<AXUIElement>,
-        place: Place,
-    ) {
-        const ROW: f64 = 0.5;
+    /// Adds a part that scrolls; the place of what is in it.
+    fn scroll(&mut self, element: AXUIElement, frame: Rect, area: Rect, place: Place) -> Place {
+        let region = Region { element, area, frame, pane: place.pane, outer: place.within };
+        let reach = match self.want {
+            Want::Near { above, below, .. } if place.within.is_none() => frame.grown(above, below),
+            _ => frame.grown(frame.h, frame.h),
+        };
+        let inside = Place {
+            clip: area,
+            // Beside the column there may be nothing, but what is above and below comes into view
+            band: if place.within.is_none() { reach } else { reach.intersect(place.band).unwrap_or_default() },
+            within: Some(self.scan.regions.len()),
+            region: place.region.or_else(|| region.is_tall().then_some(area)),
+            ..place
+        };
+        self.scan.regions.push(region);
+        inside
+    }
+
+    fn text(&mut self, element: AXUIElement, value: String, frame: Rect, area: Option<Rect>, links: Vec<Link>, place: Place) {
+        let Place { region, within, pane, control, letters, .. } = place;
+        self.scan.texts.push(Text { element, value, frame, area, region, within, pane, control, letters, links });
+    }
+
+    /// The texts in something to click. The app may tell only its name, which is worth reading when it is
+    /// wide enough to show it, unlike an icon's.
+    fn control(&mut self, element: AXUIElement, frame: Rect, children: Vec<AXUIElement>, area: Option<Rect>, place: Place) {
+        const WIDE: f64 = 1.6;
         let known = self.scan.texts.len();
+        let control = Some(self.scan.controls.len());
+        if place.within.is_none() {
+            self.scan.loose.extend(area);
+        }
+        // Another handle on the same element, which is also what its name is read from
+        self.scan.controls.push(AXUIElement::clone(&element));
         if place.depth < MAX_DEPTH {
             for child in children {
-                self.visit(child, Place { pressed: true, depth: place.depth + 1, ..place });
+                self.visit(child, Place { control, depth: place.depth + 1, ..place });
             }
         }
         if self.scan.texts.len() == known
             && place.within.is_some()
             && !place.clip.is_empty()
-            && frame.w >= place.clip.w * ROW
+            && frame.w >= frame.h * WIDE
             && frame.h >= MIN_SIDE
             && let Ok(Some(name)) = element.string_attribute("AXTitle")
             && !name.trim().is_empty()
         {
-            self.text(element, name, Form::InControl, frame, area, place);
+            self.text(element, name, frame, area, Vec::new(), Place { control, letters: Letters::Unknown, ..place });
         }
     }
 
@@ -438,7 +526,16 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
             continue;
         };
         let mut walk = Walk { want, scan: Scan { window: node.frame, ..Scan::default() } };
-        let place = Place { pane: Pane::Main, clip: node.frame, region: None, within: None, pressed: false, depth: 0 };
+        let place = Place {
+            pane: Pane::Main,
+            clip: node.frame,
+            band: node.frame,
+            region: None,
+            within: None,
+            control: None,
+            letters: Letters::Told,
+            depth: 0,
+        };
         // The window's own children are the page and its traffic lights; only the page has more inside.
         for child in node.children {
             if matches!(Node::read(&child), Some(child) if child.role == Role::Other && !child.children.is_empty()) {
@@ -447,7 +544,7 @@ pub fn scan(app: &AXUIElement, want: Want) -> Option<Scan> {
         }
         let found = match want {
             Want::Clickable => walk.scan.targets.len(),
-            Want::Text | Want::AllText => walk.scan.texts.len(),
+            Want::Text | Want::Near { .. } => walk.scan.texts.len(),
             Want::Shortcuts => walk.scan.buttons.len(),
             Want::Regions => walk.scan.regions.iter().filter(|region| region.is_tall()).count(),
         };

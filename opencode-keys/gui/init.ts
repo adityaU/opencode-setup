@@ -1,10 +1,12 @@
-// Vimium-style keys. Thin glue: it catches keys and draws what the Rust helper (`oc-keys`) answers.
-// The helper reads the window through macOS accessibility, since plugins can't see the app's own
-// buttons and text; it also clicks, scrolls and follows the selection. See helper/src/protocol.rs.
+// Vim keys, as `tui/index.ts` has for the terminal. Thin glue: it catches keys and draws what a helper
+// answers, since plugins can't see the app's own buttons and text. The helper reads the window, clicks,
+// scrolls and follows the selection. On a Mac that is a Rust program (`oc-keys`) using accessibility, see
+// helper/src/protocol.rs; on Web it is a script in the page, `opencode-inline-ui/proxy/web/keys-web.js`.
 
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { COMMANDS, type Named } from "./commands"
+import { choose, isGroup, LEADER, type Group } from "./leader"
 
 type Area = [x: number, y: number, w: number, h: number]
 type Modifier = "ctrl" | "alt" | "shift" | "cmd"
@@ -13,7 +15,8 @@ type Pick = "press" | "copy" | "cursor" | "region"
 
 type HelperEvent =
   | { ev: "idle" }
-  | { ev: "read"; caret: Area | null; block: Area | null }
+  | { ev: "read"; caret: Area | null }
+  | { ev: "clicked" }
   | { ev: "list"; row: Area }
   | { ev: "away"; field: { kind: "text" } | { kind: "page" } | { kind: "terminal"; id: string | null } }
   | { ev: "hints"; typed: string; hints: { label: string; x: number; y: number }[] }
@@ -21,6 +24,8 @@ type HelperEvent =
   | { ev: "terminal"; id: string }
   | { ev: "page" }
   | { ev: "edge"; toward: Toward }
+  /** Ctrl+L on Web, where the app has a use of its own for it. */
+  | { ev: "cross"; toward: Toward }
   | { ev: "resize"; pane: "sidebar" | "main" | "side"; wider: boolean }
   | { ev: "copy"; text: string }
   | { ev: "escape" }
@@ -35,13 +40,17 @@ type Screen =
   | { ev: "insert" }
   | { ev: "wait" }
   | { ev: "help" }
+  /** After Space: what can follow, of everything or of one group. */
+  | { ev: "leader"; group?: Group }
   | Extract<HelperEvent, { ev: "idle" | "read" | "list" | "away" | "hints" | "select" }>
 
 /** Has the keyboard in normal mode. The app's Cmd shortcuts pass it, except while it takes every key. */
 const SINK = "ocx-keys"
 /** A web page in the side panel. The app keeps pages from plugins; the extension in `page/` has the keys there. */
 const PAGE = "browser-surface"
-const HELPER = 'exec "$HOME/.local/bin/oc-keys"'
+const HELPER = 'exec "${OC_KEYS:-$HOME/.local/bin/oc-keys}"'
+/** The page's own script answers this address on Web; nothing leaves the browser. */
+const PAGE_HELPER = "https://opencode-keys.invalid/"
 /** An Escape this soon after a picker closed was meant for the picker. */
 const PICKER_MS = 300
 /** Escape can arrive both as a key and from the helper; within this it is the same press. */
@@ -63,20 +72,26 @@ const WHAT: Record<Pick, string> = {
   region: "Type the letters of the part to move in",
 }
 
+/** As in the terminal, and then what only a window has. */
 const HELP: [keys: string, what: string][] = [
   ["i  a", "Back to the message box"],
-  ["Ctrl+H L", "Sidebar, conversation, side panel and Neovim"],
   ["h j k l", "Move the cursor. Also w b e, 0 $, { }"],
   ["d  u", "Half a page down, up"],
   ["gg  G", "Top, bottom"],
   ["y", "Copy the paragraph, code block or tool header the cursor is in"],
-  ["v  V", "Select text or whole lines, then y copies. o goes to the other end"],
+  ["v  V", "Select text or whole lines, then y copies"],
+  ["o", "While selecting: go to the other end"],
+  ["Enter", "Click what the cursor is on"],
+  ["f", "Click anything by its letters"],
   ["s", "Put the cursor anywhere by its letters"],
-  ["f", "Click anything by its letters. In a web page this needs our browser extension"],
   ["Y", "Copy any text by its letters"],
+  [":", "Open the command palette"],
+  ["Space", "Show all shortcuts, by group"],
+  ["Ctrl+H L", "Go to the left, right pane, in any mode"],
+]
+const HELP_MAC: typeof HELP = [
   ["S", "Choose which scrolling part to move in"],
   ["<  >", "Make this pane narrower, wider. Also after Ctrl+W"],
-  ["Enter  o", "In the sidebar: open the marked row"],
   ["Hold ⌘ ⌃", "Show the shortcuts on what they do"],
 ]
 
@@ -106,7 +121,7 @@ const KEYS: [key: string, id: string, title: string, bind?: string][] = [
   ["v", "select", "Select text"],
   ["V", "select-lines", "Select lines", "shift+v"],
   ["y", "yank", "Copy the text the cursor is in"],
-  ["o", "open", "Open the marked row"],
+  ["o", "open", "Other end of the selection, or open the marked row"],
   ["f", "click", "Click by letters"],
   ["s", "jump", "Put the cursor by letters"],
   ["Y", "copy", "Copy a text by letters", "shift+y"],
@@ -116,10 +131,11 @@ const KEYS: [key: string, id: string, title: string, bind?: string][] = [
   ["i", "compose", "Write a message"],
   ["a", "append", "Write a message"],
   ["?", "help", "Show all keys", "shift+/"],
+  [":", "palette", "Open the command palette", "shift+;"],
 ]
 
 /** What Shift types on the keys above, for key events that only say the key. */
-const SHIFTED: Record<string, string> = { "4": "$", "[": "{", "]": "}", "/": "?", ",": "<", ".": ">" }
+const SHIFTED: Record<string, string> = { "4": "$", "[": "{", "]": "}", "/": "?", ",": "<", ".": ">", ";": ":" }
 
 const CHIP = Object.freeze({ px: 4, py: 1, radius: 4, fill: "status-warning", border: "border-strong" })
 const CHIP_TEXT = Object.freeze({ size: 11, weight: "semibold" as const, mono: true })
@@ -141,26 +157,35 @@ interface Neovim {
   keys?(sessionID: string, refresh: boolean): Row[]
 }
 
+/** What answers the keys. */
+interface Helper {
+  alive(): boolean
+  /** Takes one line of JSON. */
+  send(line: string): void
+}
+
 export default plugin.defineWindow((ctx) => {
   const Commands = ctx.GetService("Commands")
   const Composer = ctx.GetService("Composer")
   const Layout = ctx.GetService("Layout")
   const Neovim = ctx.GetService("Contracts").Use<Neovim>("opencode-nvim")
-  const Process = ctx.GetService("Process")
   const Sessions = ctx.GetService("Sessions")
   const System = ctx.GetService("System")
+  const web = ctx.GetService("App").Platform === "web"
   const Terminal = ctx.GetService("Terminal")
   const Toast = ctx.GetService("Toast")
 
   const changed = ctx.CreateSignal()
   let screen: Screen = { ev: Composer.Focused() ? "insert" : "idle" }
+  /** What the help or the list after Space covers. */
+  let under: Screen | undefined
   let pick: Pick = "press"
   let width = 0
   let pickerClosed = 0
   let escaped = 0
   /** Ctrl+W was pressed; the next key is about the panes. */
   let windows = false
-  let helper: ProcessHandle | undefined
+  let helper: Helper | undefined
   /** It stopped by itself; only a key starts it again, so its note isn't shown over and over. */
   let broken = false
   /** What is held by itself, and what goes on with it. */
@@ -170,6 +195,8 @@ export default plugin.defineWindow((ctx) => {
   let neovim: Row[] = []
   /** The last move between columns began in the message box. */
   let typed = false
+  /** A menu opened from normal mode goes back to it. */
+  let returns = false
 
   /** The label beside the model, and the hint in an empty message box. */
   const mode = (on: Screen): [name: string, fill: Color, hint: string] => {
@@ -187,8 +214,11 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  /** Lists of keys, in front of the cursor. */
+  const covers = (on: Screen) => on.ev === "help" || on.ev === "leader"
+
   /** These take every key, through the sink. */
-  const catching = (on: Screen) => on.ev === "wait" || on.ev === "help" || on.ev === "hints" || on.ev === "select"
+  const catching = (on: Screen) => on.ev === "wait" || covers(on) || on.ev === "hints" || on.ev === "select"
 
   const show = (next: Screen) => {
     const before = catching(screen)
@@ -236,6 +266,7 @@ export default plugin.defineWindow((ctx) => {
       if (held.length) shortcuts = event
       return changed.Fire()
     }
+    if (event.ev === "cross") return void cross(event.toward)
     if (event.ev === "terminal") return enterTerminal(event.id)
     if (event.ev === "page") {
       show({ ev: "away", field: { kind: "page" } })
@@ -251,7 +282,10 @@ export default plugin.defineWindow((ctx) => {
     }
     // It answered before it heard that the message box has the keyboard again
     if (Composer.Focused()) return
-    show(event)
+    // Enter pressed a button, which took the keyboard
+    if (event.ev === "clicked") return void Layout.Focus(SINK)
+    if (covers(screen) && event.ev !== "away") under = event
+    else show(event)
   }
 
   /** ⌘ or ⌃ went down by itself, others joined it, or all are up. */
@@ -321,34 +355,65 @@ export default plugin.defineWindow((ctx) => {
     else if (id) Neovim.Get()?.resize?.(id, -by)
   }
 
-  const start = (): ProcessHandle => {
-    if (helper?.Running()) return helper
-    const started = Process.Spawn({ program: "/bin/sh", args: ["-c", HELPER], keepStdin: true })
+  /** Whole lines of what the helper says. */
+  const reader = () => {
     let rest = ""
-    started.Output.Connect((stream, text) => {
-      if (stream !== "stdout") return
+    return (text: string) => {
       const lines = (rest + text).split("\n")
       rest = lines.pop() ?? ""
       lines.forEach(receive)
+    }
+  }
+
+  const program = (stopped: (message?: string) => void): Helper => {
+    const started = ctx.GetService("Process").Spawn({ program: "/bin/sh", args: ["-c", HELPER], keepStdin: true })
+    const read = reader()
+    started.Output.Connect((stream, text) => void (stream === "stdout" && read(text)))
+    // 3: it already said that accessibility is off
+    started.Exited.Connect((exit) => stopped(exit.code === 3 ? undefined : "Keyboard navigation stopped. Run install.sh if its helper isn't built yet."))
+    return { alive: () => started.Running(), send: (line) => void started.Write(line) }
+  }
+
+  const page = (stopped: (message?: string) => void): Helper => {
+    const Http = ctx.GetService("Http")
+    const read = reader()
+    let gone = false
+    const call = async (path: string, body?: string) => {
+      // Without the proxy, or on a phone, there is no such script, and Web has no Vim keys
+      const answer = await Http.FetchAsync({ url: PAGE_HELPER + path, method: "POST", body: body ?? "", timeout: 60 }).catch(() => undefined)
+      if (!answer?.ok && !gone) {
+        gone = true
+        stopped()
+      }
+      return answer?.ok ? answer.text : ""
+    }
+    const started = call("start")
+    task.spawn(async () => {
+      await started
+      while (!gone) read(await call("next"))
     })
-    started.Exited.Connect((exit) => {
+    return { alive: () => !gone, send: (line) => task.spawn(async () => void (await call("send", line))) }
+  }
+
+  const start = (): Helper => {
+    if (helper?.alive()) return helper
+    const started: Helper = (web ? page : program)((message) => {
       if (helper !== started) return
       helper = undefined
       broken = true
-      show({ ev: "idle" })
-      // 3: it already said that accessibility is off
-      if (exit.code !== 3) note("Keyboard navigation stopped. Run install.sh if its helper isn't built yet.")
+      show({ ev: Composer.Focused() ? "insert" : "idle" })
+      if (message) note(message)
     })
     helper = started
     follow(Composer.Focused())
     return started
   }
 
-  const send = (request: Record<string, unknown>) => void start().Write(`${JSON.stringify(request)}\n`)
+  const send = (request: Record<string, unknown>) => start().send(`${JSON.stringify(request)}\n`)
 
   /** Tells the helper which mode it is. In insert mode it also tells of Escape, which never reaches a plugin from the message box. */
   const follow = (typing: boolean) =>
-    void helper?.Write(`${JSON.stringify(typing ? { op: "insert" } : { op: "normal", width })}\n`)
+    helper?.send(`${JSON.stringify(typing ? { op: "insert" } : { op: "normal", width })}\n`)
 
   const hints = (kind: Pick) => {
     pick = kind
@@ -383,6 +448,47 @@ export default plugin.defineWindow((ctx) => {
     return nvim !== null && nvim !== screen.field.id
   }
 
+  /** Takes away a list of keys; the cursor is where it was. */
+  const uncover = () => {
+    show(under ?? { ev: "idle" })
+    under = undefined
+    follow(false)
+  }
+
+  const cover = (on: Screen) => {
+    if (screen.ev === "select") send({ op: "key", key: "Escape" })
+    show(on)
+  }
+
+  const run = (id: string, types = false) => {
+    if (covers(screen)) uncover()
+    if (types) compose()
+    else if (!Composer.Focused()) returns = true
+    try {
+      if (Commands.Run(id)) return
+    } catch {
+      // Plugins may run only some of the app's commands; the helper presses the shortcut of the others
+      const keys = Commands.Keybind(id)
+      if (keys) return send({ op: "press", keys })
+    }
+    note("That can't be done here")
+  }
+
+  const entries = (group: Group | undefined) =>
+    (group?.items ?? LEADER).filter((entry) => isGroup(entry) || !entry.unbound || Commands.Keybind(entry.id) !== null)
+
+  /** The key after Space. */
+  const choice = (key: string) => {
+    if (screen.ev !== "leader") return
+    if (key === "Escape") return uncover()
+    if (key === "Backspace") return screen.group ? show({ ev: "leader" }) : uncover()
+    const chosen = choose(entries(screen.group), key)
+    // Another key leaves the list open to look again
+    if (!chosen) return
+    if ("items" in chosen) show({ ev: "leader", group: chosen })
+    else run(chosen.id, chosen.types)
+  }
+
   const LETTERS: Record<string, () => void> = {
     f: () => hints("press"),
     s: () => hints("cursor"),
@@ -390,7 +496,9 @@ export default plugin.defineWindow((ctx) => {
     S: () => hints("region"),
     i: compose,
     a: compose,
-    "?": () => show({ ev: "help" }),
+    "?": () => cover({ ev: "help" }),
+    ":": () => run("command.palette"),
+    space: () => cover({ ev: "leader" }),
   }
 
   const press = (key: string) => {
@@ -405,11 +513,10 @@ export default plugin.defineWindow((ctx) => {
       if (System.Now() - escaped < ESCAPE_MS) return
       escaped = System.Now()
     }
-    if (screen.ev === "help") {
-      show({ ev: "idle" })
-      return follow(false)
-    }
-    const own = catching(screen) ? undefined : LETTERS[key]
+    if (screen.ev === "help") return uncover()
+    if (screen.ev === "leader") return choice(key)
+    // While letters are chosen every key is one of them
+    const own = screen.ev === "hints" || screen.ev === "wait" ? undefined : LETTERS[key]
     if (own) own()
     else send({ op: "key", key })
   }
@@ -496,9 +603,17 @@ export default plugin.defineWindow((ctx) => {
     if (!open) pickerClosed = System.Now()
   })
   Composer.FocusChanged.Connect((on) => {
+    if (on && returns) {
+      returns = false
+      // The app gives the message box the keyboard as its menus close, and tells of the menu after that
+      task.spawn(async () => {
+        await task.wait(0.02)
+        if (System.Now() - pickerClosed < PICKER_MS) Layout.Focus(SINK)
+      })
+    }
     if (!on && broken) return
     // A new helper is told the mode as it starts, and a move between columns tells it itself
-    if (helper?.Running()) void ((!on && screen.ev === "wait") || follow(on))
+    if (helper?.alive()) void ((!on && screen.ev === "wait") || follow(on))
     else if (!broken) start()
     windows = false
     if (on) show({ ev: "insert" })
@@ -589,6 +704,33 @@ export default plugin.defineWindow((ctx) => {
     ]
   }
 
+  /** The keys that can follow Space, at the bottom of the window. */
+  const leader = (group: Group | undefined) => {
+    const list = entries(group)
+    const columns = Math.max(1, Math.min(4, Math.floor((width - 32) / 220)))
+    const length = Math.max(Math.ceil(list.length / columns), Math.min(list.length, 4))
+    return ui.row({ key: "leader", pin: { left: 16, right: 16, bottom: 16 } }, [
+      ui.col(CARD, { w: "full", label: "Shortcuts after Space" }, [
+        ui.row({ justify: "between", w: "full" }, [
+          ui.text(group ? `Space ${group.key}  ${group.name}` : "Space", { size: 14, weight: "semibold", color: "text-strong" }),
+          ui.text(group ? "Backspace goes back · Esc closes" : "Esc closes", { size: 12, color: "text-weak" }),
+        ]),
+        ui.row({ gap: 16, align: "start", w: "full" }, [
+          ...Array.from({ length: Math.ceil(list.length / length) }, (_, column) =>
+            ui.col({ key: `c-${column}`, gap: 6, grow: 1, w: 0 }, [
+              ...list.slice(column * length, (column + 1) * length).map((entry) =>
+                ui.row({ key: entry.key, gap: 10, align: "center", w: "full" }, [
+                  ui.text(entry.key === "space" ? "␣" : entry.key, { size: 13, mono: true, weight: "semibold", color: "accent", w: 26 }),
+                  ui.text(isGroup(entry) ? `+${entry.name}` : entry.name, { size: 13, color: isGroup(entry) ? "status-info" : "text-base", truncate: true, grow: 1 }),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ]),
+    ])
+  }
+
   // OpenCode's own stop shortcut is Escape until the user moves it in Settings > Shortcuts
   const leaving = (): typeof HELP => {
     const stop = Commands.Keybind("prompt.stop")
@@ -603,7 +745,7 @@ export default plugin.defineWindow((ctx) => {
     ui.row({ key: "help", pin: { left: 0, right: 0, top: 96 }, justify: "center" }, [
       ui.col(CARD, { w: 440, label: "Keyboard navigation" }, [
         ui.text("Keyboard navigation", { size: 14, weight: "semibold", color: "text-strong" }),
-        ...[...leaving(), ...HELP].map(([keys, what]) =>
+        ...[...leaving(), ...HELP, ...(web ? [] : HELP_MAC)].map(([keys, what]) =>
           ui.row({ gap: 12, align: "start" }, [
             ui.text(keys, { size: 12, mono: true, w: 64, color: "text-strong" }),
             ui.text(what, { size: 12, color: "text-base", grow: 1, wrap: true }),
@@ -630,7 +772,8 @@ export default plugin.defineWindow((ctx) => {
           focusable: true,
           captureKeys: catching(now),
           onKeyDown: view.Handler((event) => {
-            const { key, shift, ctrl, meta, alt } = event as unknown as SurfaceKeyEvent
+            const { key: name, shift, ctrl, meta, alt } = event as unknown as SurfaceKeyEvent
+            const key = name === " " || name === "Space" ? "space" : name
             if (ctrl && key === "[") return void cancel()
             if (ctrl && (key === "h" || key === "l")) return void cross(key === "h" ? "left" : "right")
             if (ctrl && key === "w") return void ((windows = true), changed.Fire())
@@ -643,6 +786,7 @@ export default plugin.defineWindow((ctx) => {
         ...(now.ev === "hints" ? [...chips(now), bar(WHAT[pick])] : []),
         ...(now.ev === "select" ? marks(now) : []),
         ...(now.ev === "help" ? [help()] : []),
+        ...(now.ev === "leader" ? [leader(now.group)] : []),
         ...(windows ? [bar("h l to move, < > to resize")] : []),
         ...overlay(props.height ?? 0),
       ])
@@ -655,6 +799,8 @@ export default plugin.defineWindow((ctx) => {
     order: 10,
     render(view) {
       changed.Version()
+      // Without a helper there are no modes, and a phone has no keys
+      if (web && (!helper?.alive() || Layout.Narrow())) return ui.spacer({ w: 0 })
       const [name, fill] = mode(screen)
       return ui.row(MODE, { fill, label: `Keyboard: ${name}`, onPress: view.Handler(() => void (Composer.Focused() ? leave() : compose())) }, [
         ui.text(name, MODE_TEXT),

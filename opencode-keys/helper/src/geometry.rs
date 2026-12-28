@@ -41,10 +41,13 @@ impl Rect {
         (!shared.is_empty()).then_some(shared)
     }
 
-    /// Whether both are on one line, one after the other.
-    pub fn is_beside(self, other: Self) -> bool {
-        let level = (self.center().1 - other.center().1).abs() < self.h.min(other.h) / 2.0;
-        level && (self.right() <= other.x + 1.0 || other.right() <= self.x + 1.0)
+    /// The same with more above and below.
+    pub fn grown(self, above: f64, below: f64) -> Self {
+        Self { y: self.y - above, h: self.h + above + below, ..self }
+    }
+
+    pub fn shifted(self, dy: f64) -> Self {
+        Self { y: self.y + dy, ..self }
     }
 
     /// The smallest one around both.

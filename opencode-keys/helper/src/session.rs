@@ -1,14 +1,15 @@
 //! Which mode the keys are in, and what each does.
 
+use crate::chord::Chord;
 use crate::escape::Watch;
 use crate::geometry::Rect;
 use crate::labels::labels;
 use crate::list::{List, Place};
 use crate::protocol::{Event, Field, Hint, Pick, Request, Toward};
-use crate::reading::{Frame, Look, Outcome, Reading, Start};
+use crate::reading::{Frame, Outcome, Reading, Start};
 use crate::scan::{self, Click, Pane, Region, Scan, Text, Want};
 use crate::shortcuts::Wanted;
-use crate::wheel::Wheel;
+use crate::typing;
 use axuielement::AXUIElement;
 use std::time::{Duration, Instant};
 
@@ -59,13 +60,15 @@ enum Keyboard {
 
 pub struct Session<E: FnMut(&Event)> {
     app: AXUIElement,
+    pid: i32,
     escape: Watch,
-    wheel: Wheel,
     emit: E,
     /// What the plugin shows now.
     shown: Option<Event>,
     width: f64,
     mode: Mode,
+    /// The cursor while the message box has the keyboard, to go on from there.
+    parked: Option<Box<Reading>>,
     /// The column the keys are in.
     pane: Pane,
     /// The part picked for scrolling.
@@ -80,17 +83,18 @@ pub struct Session<E: FnMut(&Event)> {
 }
 
 impl<E: FnMut(&Event)> Session<E> {
-    pub fn new(app: AXUIElement, escape: Watch, emit: E) -> Self {
+    pub fn new(app: AXUIElement, pid: i32, escape: Watch, emit: E) -> Self {
         // The app starts building its tree on the first look, so the first real one is quick.
         let _ = scan::scan(&app, Want::Regions);
         Self {
             app,
+            pid,
             escape,
-            wheel: Wheel::start(),
             emit,
             shown: None,
             width: 0.0,
             mode: Mode::Off,
+            parked: None,
             pane: Pane::Main,
             picked: None,
             open: None,
@@ -106,7 +110,7 @@ impl<E: FnMut(&Event)> Session<E> {
             Mode::Off | Mode::Hints { .. } => None,
             _ if !self.in_front() => Some(BEHIND),
             _ if self.keyboard != Keyboard::Here => Some(ELSEWHERE),
-            Mode::Read(Some(on)) if on.travelling() || on.rested() < Duration::from_millis(250) => Some(MOVING),
+            Mode::Read(Some(on)) if on.is_restless() => Some(MOVING),
             Mode::Read(_) | Mode::List(_) => Some(RESTING),
         }
     }
@@ -115,7 +119,9 @@ impl<E: FnMut(&Event)> Session<E> {
         match request {
             Request::Insert => {
                 self.escape.set(true);
-                self.mode = Mode::Off;
+                if let Mode::Read(Some(on)) = std::mem::replace(&mut self.mode, Mode::Off) {
+                    self.parked = Some(on);
+                }
                 self.shown = None;
             }
             Request::Normal { width } => {
@@ -139,6 +145,14 @@ impl<E: FnMut(&Event)> Session<E> {
                 self.cross(toward);
             }
             Request::Key { key } => self.key(&key),
+            Request::Press { keys } => {
+                // The plugin first has to let go of the keys
+                const LET_GO: Duration = Duration::from_millis(60);
+                std::thread::sleep(LET_GO);
+                if !Chord::at_end(&keys).is_some_and(|chord| typing::press(self.pid, &chord)) {
+                    self.note("That can't be done here");
+                }
+            }
             Request::Shortcuts { held, width, tabs, commands, neovim, left, right } => {
                 let wanted = Wanted { held: held.into_iter().collect(), tabs, commands, neovim, left, right };
                 self.shortcuts(wanted, width);
@@ -173,7 +187,14 @@ impl<E: FnMut(&Event)> Session<E> {
         if self.elsewhere() {
             return;
         }
-        self.seek(pane);
+        if let Some(mut on) = self.parked.take()
+            && on.pane == pane
+            && on.look(&self.app)
+        {
+            self.mode = Mode::Read(Some(on));
+        } else {
+            self.seek(pane);
+        }
         self.refresh();
     }
 
@@ -183,7 +204,7 @@ impl<E: FnMut(&Event)> Session<E> {
         self.mode = if pane == Pane::Sidebar {
             Mode::List(List::read(&self.app, self.width, &Place::Session(self.open.as_deref())))
         } else {
-            Mode::Read(Reading::read(&self.app, self.width, pane, self.picked, &Start::Middle).map(Box::new))
+            Mode::Read(Reading::read(&self.app, self.width, pane, self.picked, &Start::Bottom).map(Box::new))
         };
     }
 
@@ -207,8 +228,8 @@ impl<E: FnMut(&Event)> Session<E> {
     fn refresh(&mut self) {
         let event = match &self.mode {
             Mode::Off => return,
-            Mode::Read(on) => on.as_ref().map_or(Event::Read { caret: None, block: None }, |on| on.event()),
-            Mode::List(on) => on.as_ref().and_then(List::event).unwrap_or(Event::Read { caret: None, block: None }),
+            Mode::Read(on) => on.as_ref().map_or(Event::Read { caret: None }, |on| on.event()),
+            Mode::List(on) => on.as_ref().and_then(List::event).unwrap_or(Event::Read { caret: None }),
             Mode::Hints { frame, typed, choices, .. } => {
                 let hints = choices
                     .iter()
@@ -230,30 +251,15 @@ impl<E: FnMut(&Event)> Session<E> {
         if self.elsewhere() {
             return;
         }
-        let wheel = front.then_some(&self.wheel);
         match &mut self.mode {
             Mode::Off | Mode::Hints { .. } => return,
-            Mode::Read(Some(on)) => match on.look() {
-                Look::Lost => {
+            Mode::Read(Some(on)) => {
+                on.front = front;
+                if !on.look(&self.app) {
                     let pane = on.pane;
                     self.seek(pane);
                 }
-                Look::Still if on.is_reshaped() && on.rested() > Duration::from_millis(200) => {
-                    if !reread(&self.app, self.width, on) {
-                        let pane = on.pane;
-                        self.seek(pane);
-                    }
-                }
-                Look::Still if on.travelling() && on.rested() > Duration::from_millis(90) => {
-                    if reread(&self.app, self.width, on) {
-                        on.arrive(wheel);
-                    }
-                }
-                Look::Still if on.rested() > Duration::from_millis(150) => {
-                    on.stay_in_view();
-                }
-                Look::Moved | Look::Still => {}
-            },
+            }
             Mode::List(Some(on)) => {
                 if on.is_stale() {
                     let y = on.y();
@@ -282,23 +288,15 @@ impl<E: FnMut(&Event)> Session<E> {
             return self.resize(key == ">");
         }
         let front = self.in_front();
-        // The wheel turns whatever window is under the pointer, so it must be this app's.
-        let wheel = front.then_some(&self.wheel);
         match &mut self.mode {
             Mode::Off | Mode::List(None) => return,
             Mode::Read(None) => self.seek(self.pane),
             Mode::Read(Some(on)) => {
-                if on.look() == Look::Lost {
-                    let pane = on.pane;
-                    self.seek(pane);
-                } else {
-                    if on.is_stale() {
-                        reread(&self.app, self.width, on);
-                    }
-                    if let Outcome::Copy(text) = on.press(key, wheel) {
-                        (self.emit)(&Event::Copy { text });
-                    }
-                    on.look();
+                on.front = front;
+                match on.press(&self.app, key) {
+                    Outcome::Stay => {}
+                    Outcome::Copy(text) => (self.emit)(&Event::Copy { text }),
+                    Outcome::Click => self.click(),
                 }
             }
             Mode::List(Some(_)) if key == "Escape" => return self.enter(Pane::Main),
@@ -309,7 +307,7 @@ impl<E: FnMut(&Event)> Session<E> {
                 {
                     *on = again;
                 }
-                let clicked = on.press(key, wheel).map(Click::run);
+                let clicked = on.press(key, front).map(Click::run);
                 if let Some(done) = clicked {
                     self.mode = Mode::Read(None);
                     self.pane = Pane::Main;
@@ -330,11 +328,27 @@ impl<E: FnMut(&Event)> Session<E> {
             Mode::List(_) => Pane::Sidebar,
             Mode::Read(None) => self.pane,
             Mode::Read(Some(on)) => {
-                on.reshape();
+                on.expect_change();
                 on.pane
             }
         };
         (self.emit)(&Event::Resize { pane, wider });
+    }
+
+    /// Clicks where the cursor is, which stays there.
+    fn click(&mut self) {
+        /// A click that moves the keyboard does so by then.
+        const ANSWERED: Duration = Duration::from_millis(60);
+        let Mode::Read(Some(on)) = &mut self.mode else { return };
+        if on.target().is_none_or(|click| click.run().is_err()) && !scan::press_at(&self.app, on.center()) {
+            return;
+        }
+        on.expect_change();
+        std::thread::sleep(ANSWERED);
+        self.asked = None;
+        if !self.elsewhere() {
+            (self.emit)(&Event::Clicked);
+        }
     }
 
     /// Gives a click time to change the page before the cursor looks for its place.
@@ -418,7 +432,7 @@ impl<E: FnMut(&Event)> Session<E> {
         // Reading order, so the shortest labels go to what is near the top left.
         goals.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
         let choices =
-            labels(goals.len()).into_iter().zip(goals).map(|(label, (at, goal))| Choice { label, at, goal }).collect();
+            labels(goals.len()).zip(goals).map(|(label, (at, goal))| Choice { label, at, goal }).collect();
         let back = match std::mem::replace(&mut self.mode, Mode::Off) {
             Mode::Hints { back, .. } => back,
             mode => Box::new(mode),
@@ -471,9 +485,14 @@ impl<E: FnMut(&Event)> Session<E> {
                 // The plugin takes the keyboard back first, so a clicked field keeps it.
                 self.show(Event::Idle);
                 std::thread::sleep(Duration::from_millis(30));
-                self.mode = Mode::Read(None);
+                self.uncover();
+                let clicked = click.run();
+                match &mut self.mode {
+                    Mode::Read(Some(on)) => on.expect_change(),
+                    Mode::Off | Mode::Read(None) | Mode::List(_) | Mode::Hints { .. } => {}
+                }
                 self.settle();
-                if click.run().is_err() {
+                if clicked.is_err() {
                     self.note("Couldn't click that");
                 }
             }
@@ -483,6 +502,7 @@ impl<E: FnMut(&Event)> Session<E> {
             }
             Goal::Region(region) => {
                 self.picked = Some(region.area);
+                self.parked = None;
                 self.enter(region.pane);
             }
             Goal::Cursor(text) => {
@@ -497,16 +517,6 @@ impl<E: FnMut(&Event)> Session<E> {
             }
         }
     }
-}
-
-/// Reads the texts again with the cursor where it is; `false` when its text is gone.
-fn reread(app: &AXUIElement, width: f64, on: &mut Box<Reading>) -> bool {
-    let Some(mut again) = Reading::read(app, width, on.pane, None, &Start::Again(on)) else {
-        return false;
-    };
-    std::mem::swap(&mut **on, &mut again);
-    on.resume(again);
-    true
 }
 
 /// What in the side panel takes the keyboard itself.
