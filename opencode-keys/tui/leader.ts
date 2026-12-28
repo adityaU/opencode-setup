@@ -16,6 +16,8 @@ export interface Group {
   readonly key: string
   readonly name: string
   readonly items: readonly Item[]
+  /** Opened by its own key, not after Space. */
+  readonly alone?: true
 }
 export type Entry = Item | Group
 

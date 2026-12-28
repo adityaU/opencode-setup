@@ -16,10 +16,42 @@ export interface Group {
   readonly key: string
   readonly name: string
   readonly items: readonly Item[]
+  /** Opened by its own key, not after Space. */
+  readonly alone?: true
 }
 export type Entry = Item | Group
 
 export const isGroup = (entry: Entry): entry is Group => "items" in entry
+
+// The keys that can follow another one always show in this list, whatever that first key is: a new one gets a
+// group here, not a hint of its own look.
+
+/** What follows z, in the terminal too. */
+export const FOLD: Group = {
+  key: "z",
+  name: "Fold",
+  alone: true,
+  items: [
+    { key: "a", id: "fold.toggle", name: "Fold or unfold" },
+    { key: "o", id: "fold.open", name: "Unfold" },
+    { key: "c", id: "fold.close", name: "Fold" },
+    { key: "R", id: "fold.open-all", name: "Unfold all replies" },
+    { key: "M", id: "fold.close-all", name: "Fold all replies" },
+  ],
+}
+
+/** What follows Ctrl+W. */
+export const PANE: Group = {
+  key: "Ctrl+W",
+  name: "Panes",
+  alone: true,
+  items: [
+    { key: "h", id: "pane.left", name: "Go left" },
+    { key: "l", id: "pane.right", name: "Go right" },
+    { key: "<", id: "pane.narrower", name: "Narrower" },
+    { key: ">", id: "pane.wider", name: "Wider" },
+  ],
+}
 
 export const LEADER: readonly Entry[] = [
   { key: "space", id: "sessions.search", name: "Recent sessions" },

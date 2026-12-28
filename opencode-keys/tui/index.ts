@@ -23,6 +23,7 @@ import { INSET, makePanel } from "../../opencode-inline-ui/tui/panel.ts"
 import type { FoldOp } from "../../opencode-tool-ui/gui/fold-line.ts"
 import { FOLDS, type TerminalFolds } from "../../opencode-tool-ui/tui/fold-contract.ts"
 import { relabel } from "./labels.ts"
+import { FOLD } from "../gui/leader.ts"
 import { choices, choose, columns, isGroup, LEADER, shortcuts, type Entry, type Group } from "./leader.ts"
 import { isMotion, isText, labels, lineStart, move, nearestText, typed, type Motion, type Row, type Spot } from "./motions.ts"
 
@@ -37,7 +38,7 @@ type Screen =
   | { readonly ev: "read" }
   | { readonly ev: "help" }
   | { readonly ev: "hints"; readonly pick: Pick; readonly typed: string; readonly hints: readonly Hint[] }
-  /** After Space: what can follow, of everything or of one group. */
+  /** After Space, or z: what can follow, of everything or of one group. */
   | { readonly ev: "leader"; readonly all: readonly Entry[]; readonly group?: Group }
   /** The other end of the selection, by the text it is in, as that moves when the chat scrolls. */
   | { readonly ev: "select"; readonly lines: boolean; readonly node: Renderable; readonly from: Spot }
@@ -67,10 +68,6 @@ const HELP: readonly (readonly [keys: string, what: string])[] = [
   [":", "Open the command palette"],
   ["Space", "Show all shortcuts, by group"],
 ]
-/** What follows z. */
-const FOLD_KEYS: Readonly<Record<string, FoldOp | undefined>> = { a: "toggle", o: "open", c: "close" }
-const FOLD_ALL: Readonly<Record<string, FoldOp | undefined>> = { R: "open", M: "close" }
-const FOLD_HINT = "a fold or unfold, o open, c close, R open all, M close all"
 /** Rows kept between the cursor and the edge while there is more to scroll to. */
 const MARGIN = 2
 /** Scrolling on to text that isn't on screen yet ends after this many tries. */
@@ -127,8 +124,8 @@ export default Plugin.define({
     let column = 0
     let chat: ScrollBoxRenderable | undefined
     let scrolled = 0
-    /** The first key of gg, or of z and what follows it. */
-    let first: "g" | "z" | undefined
+    /** The first g of gg. */
+    let first = false
     let editor: EditBufferRenderable | undefined
     let shell = false
     /** Run once the next frame is drawn, on its text. */
@@ -198,7 +195,7 @@ export default Plugin.define({
           ),
         ),
       )
-      const made = makeCard(group ? `Space ${group.key}  ${group.name}` : "Space", group ? "Backspace goes back · Esc closes" : "Esc closes", renderer.width, lines)
+      const made = makeCard(group ? `${group.alone ? "" : "Space "}${group.key}  ${group.name}` : "Space", group && !group.alone ? "Backspace goes back · Esc closes" : "Esc closes", renderer.width, lines)
       made.left = 0
       made.bottom = 0
       return made
@@ -418,13 +415,11 @@ export default Plugin.define({
       settle(MAX_FOLD_SETTLE)
     }
 
-    /** What follows z: the step the cursor is in, or else its whole reply; R and M are for all replies. */
-    const fold = (key: string): void => {
+    /** Folds the step the cursor is in, or else its whole reply, or all replies. */
+    const fold = (op: FoldOp, all = false): void => {
       const route = ctx.ui.router.current()
       const folds = (globalThis as { [FOLDS]?: TerminalFolds })[FOLDS]
-      const all = FOLD_ALL[key]
-      const op = all ?? FOLD_KEYS[key]
-      if (!op || !cursor || route.type !== "session") return
+      if (!cursor || route.type !== "session") return
       const at = cursor
       const here = chatRows().filter(({ node, message }) => message && node.y <= at.y).pop()
       if (!folds) return toast("Folding needs the Tool Output UI plugin")
@@ -434,7 +429,7 @@ export default Plugin.define({
         const step = deepest && folds.step(deepest, op)
         if (step) return followFold(() => (step.isDestroyed ? undefined : step))
       }
-      const turn = here?.message && folds.turn(route.sessionID, here.message, op, all !== undefined)
+      const turn = here?.message && folds.turn(route.sessionID, here.message, op, all)
       if (!turn) return toast("Replies fold only with tool cards on: /tools-cards")
       const after = ctx.data.session.message.get(route.sessionID, turn)?.type === "user" ? 1 : 0
       followFold(() => {
@@ -581,26 +576,35 @@ export default Plugin.define({
     const startLeader = (): void => {
       show({ ev: "leader", all: choices(LEADER, titles()) })
     }
+    /** What the keys of `FOLD` do. */
+    const OWN: Readonly<Record<string, (() => void) | undefined>> = {
+      "fold.toggle": () => fold("toggle"),
+      "fold.open": () => fold("open"),
+      "fold.close": () => fold("close"),
+      "fold.open-all": () => fold("open", true),
+      "fold.close-all": () => fold("close", true),
+    }
     const follow = (key: string): void => {
       if (screen.ev !== "leader") return
       const { all, group } = screen
-      if (key === "backspace") return show(group ? { ev: "leader", all } : { ev: "read" })
+      if (key === "backspace") return show(group && !group.alone ? { ev: "leader", all } : { ev: "read" })
       const chosen = choose(group?.items ?? all, key)
       // Another key leaves the list open to look again
       if (!chosen) return
       if ("items" in chosen) return show({ ev: "leader", all, group: chosen })
+      const own = OWN[chosen.id]
+      if (own) {
+        show({ ev: "read" })
+        return own()
+      }
       run(chosen.id, chosen.types)
       if (chosen.twice) ctx.keymap.dispatch(chosen.id)
     }
 
     // ── Keys ────────────────────────────────────────────────────────
     const press = (key: string): void => {
-      const before = first
-      first = undefined
-      if (before === "z") {
-        renderer.requestRender()
-        return fold(key)
-      }
+      const twice = first && key === "g"
+      first = false
       if (screen.ev === "help") return show({ ev: "read" })
       if (key === "escape") return show({ ev: "read" })
       if (screen.ev === "hints") return chooseHint(key)
@@ -622,13 +626,11 @@ export default Plugin.define({
         case "u":
           return page(-1)
         case "g":
-          if (before === "g") end(false)
-          else first = "g"
+          if (twice) end(false)
+          else first = true
           return
         case "z":
-          if (screen.ev !== "read") return
-          first = "z"
-          return renderer.requestRender()
+          return screen.ev === "read" ? show({ ev: "leader", all: FOLD.items, group: FOLD }) : undefined
         case "G":
           return end(true)
         case "v":
@@ -681,7 +683,7 @@ export default Plugin.define({
         return
       }
       if (out) {
-        if (screen.ev === "read" && !first && !event.ctrl && ctx.keymap.shortcuts("session.interrupt").some((key) => /^esc/i.test(key))) return
+        if (screen.ev === "read" && !event.ctrl && ctx.keymap.shortcuts("session.interrupt").some((key) => /^esc/i.test(key))) return
         take()
         return press("escape")
       }
@@ -755,9 +757,6 @@ export default Plugin.define({
       if (next.length) renderer.requestRender()
 
       const { accent, bg, warning, text, raisedHigh } = palette()
-      const hintAt = (what: string): void => {
-        buffer.drawText(what, Math.max(0, Math.floor((buffer.width - what.length) / 2)), area.top, text, raisedHigh)
-      }
       if (screen.ev === "hints") {
         for (const { label, at } of screen.hints) {
           if (!label.startsWith(screen.typed)) continue
@@ -766,9 +765,10 @@ export default Plugin.define({
           const x = Math.max(area.left, at.x - left.length - 1)
           buffer.drawText(left, x, at.y, bg, warning, TextAttributes.BOLD)
         }
-        return hintAt(` ${WHAT[screen.pick]} `)
+        const what = ` ${WHAT[screen.pick]} `
+        buffer.drawText(what, Math.max(0, Math.floor((buffer.width - what.length) / 2)), area.top, text, raisedHigh)
+        return
       }
-      if (first === "z") hintAt(` ${FOLD_HINT} `)
       if (!cursor || (card && holds(card, cursor)) || cursor.y < area.top || cursor.y > area.bottom) return
       buffer.drawText(rows[cursor.y]?.[cursor.x] || " ", cursor.x, cursor.y, bg, accent)
     }

@@ -6,7 +6,7 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { COMMANDS, type Named } from "./commands"
-import { choose, isGroup, LEADER, type Group } from "./leader"
+import { choose, FOLD, isGroup, LEADER, PANE, type Group } from "./leader"
 
 type Area = [x: number, y: number, w: number, h: number]
 type Modifier = "ctrl" | "alt" | "shift" | "cmd"
@@ -48,7 +48,7 @@ type Screen =
   | { ev: "insert" }
   | { ev: "wait" }
   | { ev: "help" }
-  /** After Space: what can follow, of everything or of one group. */
+  /** After Space, or a key with a group of its own: what can follow, of everything or of one group. */
   | { ev: "leader"; group?: Group }
   | Extract<HelperEvent, { ev: "idle" | "read" | "list" | "away" | "hints" | "select" }>
 
@@ -180,9 +180,6 @@ interface Folds {
   turn(sessionID: string, message: string | undefined, op: Fold, oldest?: string): void
 }
 
-/** The key after z: what it does, and whether to all replies. */
-const FOLDS: Record<string, [how: Fold, all?: true]> = { a: ["toggle"], o: ["open"], c: ["close"], R: ["open", true], M: ["close", true] }
-
 /** What answers the keys. */
 interface Helper {
   alive(): boolean
@@ -211,10 +208,6 @@ export default plugin.defineWindow((ctx) => {
   let width = 0
   let pickerClosed = 0
   let escaped = 0
-  /** Ctrl+W was pressed; the next key is about the panes. */
-  let windows = false
-  /** z was pressed; the next key says how to fold. */
-  let folding = false
   let helper: Helper | undefined
   /** It stopped by itself; only a key starts it again, so its note isn't shown over and over. */
   let broken = false
@@ -554,8 +547,23 @@ export default plugin.defineWindow((ctx) => {
     show(on)
   }
 
+  /** What the keys of `FOLD` and `PANE` do. */
+  const OWN: Record<string, () => void> = {
+    "fold.toggle": () => send({ op: "fold", how: "toggle" }),
+    "fold.open": () => send({ op: "fold", how: "open" }),
+    "fold.close": () => send({ op: "fold", how: "close" }),
+    "fold.open-all": () => foldAll("open"),
+    "fold.close-all": () => foldAll("close"),
+    "pane.left": () => cross("left"),
+    "pane.right": () => cross("right"),
+    "pane.narrower": () => send({ op: "key", key: "<" }),
+    "pane.wider": () => send({ op: "key", key: ">" }),
+  }
+
   const run = (id: string, types = false) => {
     if (covers(screen)) uncover()
+    const own = OWN[id]
+    if (own) return own()
     if (types) compose()
     try {
       if (Commands.Run(id)) return
@@ -570,11 +578,11 @@ export default plugin.defineWindow((ctx) => {
   const entries = (group: Group | undefined) =>
     (group?.items ?? LEADER).filter((entry) => isGroup(entry) || !entry.unbound || Commands.Keybind(entry.id) !== null)
 
-  /** The key after Space. */
+  /** The key after Space, z or Ctrl+W. */
   const choice = (key: string) => {
     if (screen.ev !== "leader") return
     if (key === "Escape") return uncover()
-    if (key === "Backspace") return screen.group ? show({ ev: "leader" }) : uncover()
+    if (key === "Backspace") return screen.group && !screen.group.alone ? show({ ev: "leader" }) : uncover()
     const chosen = choose(entries(screen.group), key)
     // Another key leaves the list open to look again
     if (!chosen) return
@@ -595,27 +603,11 @@ export default plugin.defineWindow((ctx) => {
     z: () => {
       // There is nothing to fold in a list or a selection
       if (screen.ev !== "read" && screen.ev !== "idle") return
-      folding = true
-      changed.Fire()
+      cover({ ev: "leader", group: FOLD })
     },
   }
 
   const press = (key: string) => {
-    if (windows) {
-      // Vim's window keys
-      windows = false
-      changed.Fire()
-      if (key === "h" || key === "l") return cross(key === "h" ? "left" : "right")
-      if (key !== "<" && key !== ">") return
-    }
-    if (folding) {
-      folding = false
-      changed.Fire()
-      const [how, all] = FOLDS[key] ?? []
-      if (!how) return
-      if (all) return foldAll(how)
-      return send({ op: "fold", how })
-    }
     if (key === "Escape") {
       if (System.Now() - escaped < ESCAPE_MS) return
       escaped = System.Now()
@@ -690,8 +682,7 @@ export default plugin.defineWindow((ctx) => {
     },
     run: () => {
       Layout.Focus(SINK)
-      windows = true
-      changed.Fire()
+      cover({ ev: "leader", group: PANE })
     },
   })
 
@@ -720,8 +711,6 @@ export default plugin.defineWindow((ctx) => {
     // A new helper is told the mode as it starts, and a move between columns tells it itself
     if (helper?.alive()) void ((!on && screen.ev === "wait") || follow(on))
     else if (!broken) start()
-    windows = false
-    folding = false
     if (on) {
       // Else the helper tells whether it was a click
       if (broken || !helper?.alive() || isAsked()) show({ ev: "insert" })
@@ -833,13 +822,13 @@ export default plugin.defineWindow((ctx) => {
     ]
   }
 
-  /** The keys that can follow Space, as the ones that can follow ⌘ or ⌃ while it is held. */
+  /** The keys that can follow Space, z or Ctrl+W, as the ones that can follow ⌘ or ⌃ while it is held. */
   const leader = (group: Group | undefined) => {
     const rows = entries(group).map((entry) => ({
       keys: entry.key === "space" ? "␣" : entry.key,
       title: isGroup(entry) ? `${entry.name}…` : entry.name,
     }))
-    return more(group ? `${group.name}: more with Space ${group.key}` : "More with Space", rows)
+    return more(group ? `${group.name}: more with ${group.alone ? "" : "Space "}${group.key}` : "More with Space", rows)
   }
 
   // OpenCode's own stop shortcut is Escape until the user moves it in Settings > Shortcuts
@@ -881,13 +870,13 @@ export default plugin.defineWindow((ctx) => {
           w: 4,
           h: 4,
           focusable: true,
-          captureKeys: catching(now) || folding,
+          captureKeys: catching(now),
           onKeyDown: view.Handler((event) => {
             const { key: name, shift, ctrl, meta, alt } = event as unknown as SurfaceKeyEvent
             const key = name === " " || name === "Space" ? "space" : name
             if (ctrl && key === "[") return void cancel()
             if (ctrl && (key === "h" || key === "l")) return void cross(key === "h" ? "left" : "right")
-            if (ctrl && key === "w") return void ((windows = true), changed.Fire())
+            if (ctrl && key === "w") return cover({ ev: "leader", group: PANE })
             if (ctrl && (key === "d" || key === "u")) return press(key)
             if (!ctrl && !meta && !alt) press(shift && key.length === 1 ? (SHIFTED[key] ?? key.toUpperCase()) : key)
           }),
@@ -898,8 +887,6 @@ export default plugin.defineWindow((ctx) => {
         ...(now.ev === "select" ? marks(now) : []),
         ...(now.ev === "help" ? [help()] : []),
         ...(now.ev === "leader" ? [leader(now.group)] : []),
-        ...(windows ? [bar("h l to move, < > to resize")] : []),
-        ...(folding ? [bar("a fold or unfold, o open, c close, R open all, M close all")] : []),
         ...overlay(props.height ?? 0),
       ])
     },

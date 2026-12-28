@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { choose, isGroup, LEADER, type Entry } from "../gui/leader.ts"
+import { choose, FOLD, isGroup, LEADER, PANE, type Entry } from "../gui/leader.ts"
 
 test("every key is used once in its group, and every command once", () => {
   const ids: string[] = []
@@ -12,7 +12,7 @@ test("every key is used once in its group, and every command once", () => {
       else ids.push(entry.id)
     }
   }
-  check(LEADER)
+  check([...LEADER, FOLD, PANE])
   assert.deepEqual(ids, [...new Set(ids)])
 })
 
