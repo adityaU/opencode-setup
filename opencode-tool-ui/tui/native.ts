@@ -89,6 +89,26 @@ const shellOf = (part: unknown): string => {
   return p.type === "tool" ? text(rec(rec(p.state).metadata).shellID) : ""
 }
 
+/** Messages with the end of each background command on the step that started it, as the cards have it. */
+export function settleAll(messages: readonly unknown[]): readonly unknown[] {
+  const ends = new Map(messages.flatMap((message) => {
+    const result = readShellResult(message)
+    return result ? [[result.shell, result] as const] : []
+  }))
+  if (!ends.size) return messages
+  return messages.map((message) => {
+    const content = list(rec(message).content)
+    if (!content.some((part) => ends.has(shellOf(part)))) return message
+    return {
+      ...rec(message),
+      content: content.map((part) => {
+        const end = ends.get(shellOf(part))
+        return end ? settle(part, end) : part
+      }),
+    }
+  })
+}
+
 /**
  * One letter per part of a message: `c` goes in a card, `x` shows as itself, `-` shows nothing and
  * `d` is left out. A final `|` means no card carries on past this message. The end of a background

@@ -134,6 +134,7 @@ export const LEADER: readonly Entry[] = [
     name: "OpenCode",
     items: [
       { key: "s", id: "opencode.settings", name: "Settings" },
+      { key: "t", id: "tool-ui.settings", name: "Settings: tools and replies" },
       { key: "i", id: "opencode.status", name: "Status" },
       { key: "p", id: "plugins.list" },
       { key: "m", id: "mcp.list" },

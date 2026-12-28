@@ -104,6 +104,9 @@ const mouseHandlers = (node: Renderable): { readonly up?: OnMouse; readonly down
   (node as unknown as { _mouseListeners?: { up?: OnMouse; down?: OnMouse } })._mouseListeners ?? {}
 const clickable = (node: Renderable): boolean => Boolean(mouseHandlers(node).up ?? mouseHandlers(node).down)
 
+/** What is open on the right, such as the diff viewer; it has keys of its own. */
+const isRightPane = (node: Renderable): boolean => node.id === "session-panel"
+
 const LOADED = Symbol.for("opencode-keys.tui")
 
 export default Plugin.define({
@@ -124,6 +127,9 @@ export default Plugin.define({
     let column = 0
     let chat: ScrollBoxRenderable | undefined
     let scrolled = 0
+    /** The chat's width, and the boxes the cursor is in: a pane beside the chat that opens or closes moves all text. */
+    let wide = 0
+    let around: { readonly at: string; readonly boxes: readonly Renderable[] } | undefined
     /** The first g of gg. */
     let first = false
     let editor: EditBufferRenderable | undefined
@@ -273,15 +279,20 @@ export default Plugin.define({
     const leave = (): void => {
       hold()
       if (chat?.isDestroyed) cursor = undefined
+      wide = 0
       show({ ev: "read" })
     }
 
     // ── The chat and its text ───────────────────────────────────────
+    const inRightPane = (node: Renderable | null): boolean => {
+      for (let at = node; at; at = at.parent) if (isRightPane(at)) return true
+      return false
+    }
     const findChat = (): ScrollBoxRenderable | undefined => {
       if (chat && !chat.isDestroyed && chat.visible && inside(renderer.root, chat)) return chat
       let widest: ScrollBoxRenderable | undefined
       for (const node of visible(renderer.root)) {
-        if (!(node instanceof ScrollBoxRenderable)) continue
+        if (!(node instanceof ScrollBoxRenderable) || inRightPane(node)) continue
         const area = node.viewport.width * node.viewport.height
         if (!widest || area > widest.viewport.width * widest.viewport.height) widest = node
       }
@@ -391,6 +402,16 @@ export default Plugin.define({
     }
 
     // ── Folding ─────────────────────────────────────────────────────
+    const deepestAt = (at: Spot): Renderable | undefined => {
+      let deepest: Renderable | undefined
+      for (const node of visible(findChat() ?? renderer.root)) if (holds(node, at)) deepest = node
+      return deepest
+    }
+    const boxesAt = (at: Spot): Renderable[] => {
+      const boxes: Renderable[] = []
+      for (let node = deepestAt(at) ?? null; node && node !== chat; node = node.parent) boxes.push(node)
+      return boxes
+    }
     /** The rows of the chat; the first of a message has its id, others may have it in theirs. */
     const chatRows = (): { readonly node: Renderable; readonly message?: string }[] =>
       (findChat()?.getChildren() ?? []).map((child) => ({ node: child as Renderable, message: /^(?:session-part:)?(msg_[^:]+)/.exec(child.id)?.[1] }))
@@ -424,8 +445,7 @@ export default Plugin.define({
       const here = chatRows().filter(({ node, message }) => message && node.y <= at.y).pop()
       if (!folds) return toast("Folding needs the Tool Output UI plugin")
       if (!all) {
-        let deepest: Renderable | undefined
-        for (const node of visible(findChat() ?? renderer.root)) if (holds(node, at)) deepest = node
+        const deepest = deepestAt(at)
         const step = deepest && folds.step(deepest, op)
         if (step) return followFold(() => (step.isDestroyed ? undefined : step))
       }
@@ -672,7 +692,7 @@ export default Plugin.define({
         take()
         return ctx.keymap.dispatch("pane.focus.left")
       }
-      if (!ready()) return
+      if (!ready() || inRightPane(renderer.currentFocusedRenderable)) return
       const out = event.name === "escape" || (event.ctrl && event.name === "[")
       if (screen.ev === "insert") {
         // Escape also ends shell mode, and the message box can lose the keyboard to something else
@@ -750,6 +770,14 @@ export default Plugin.define({
         column = cursor?.x ?? 0
       } else if (!card && next.length === 0 && (cursor.y < area.top || cursor.y > area.bottom || lineStart(rows[cursor.y]) === undefined)) {
         cursor = nearestText(rows, { x: column, y: Math.min(Math.max(cursor.y, area.top), area.bottom) })
+      }
+      if (box.viewport.width !== wide) {
+        const boxes = wide ? around?.boxes : undefined
+        wide = box.viewport.width
+        if (boxes) followFold(() => boxes.find((node) => !node.isDestroyed))
+      } else if (cursor && next.length === 0) {
+        const at = `${cursor.x}:${cursor.y + box.scrollTop}`
+        if (at !== around?.at) around = { at, boxes: boxesAt(cursor) }
       }
       const waiting = next
       next = []

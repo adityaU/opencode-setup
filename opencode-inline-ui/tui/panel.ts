@@ -141,7 +141,7 @@ export function highlight(row: BoxRenderable, fill: RGBA): void {
     for (let around = row.parent; around && around.y === row.y && around.height === row.height; around = around.parent) {
       if (around instanceof BoxRenderable && around.backgroundColor.a > 0) target = around
     }
-    const before = target === row ? undefined : target.backgroundColor
+    const before = target.backgroundColor
     target.backgroundColor = fill
     restore = () => {
       restore = () => {}

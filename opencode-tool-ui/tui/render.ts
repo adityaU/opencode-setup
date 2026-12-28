@@ -83,6 +83,7 @@ import {
   TEXT_SOURCE_PREVIEW_EXTS,
 } from "../../opencode-inline-ui/tui/files.ts"
 import { clearChildren, highlight, makePanel, mix, round } from "../../opencode-inline-ui/tui/panel.ts"
+import type { StepPane } from "./details.ts"
 import { setFoldable } from "./folds.ts"
 import {
   buildMcpAppPopoutUrl,
@@ -109,6 +110,8 @@ export interface ToolTuiEnv {
   readonly openTarget: (target: string) => void
   readonly openMcpApp?: (target: McpAppTarget) => void
   readonly copyText: (text: string, label?: string) => void
+  /** Where a step shows what it did when that isn't below it. */
+  readonly pane?: StepPane
 }
 
 const DIFF_PREVIEW_LINES = 30
@@ -239,7 +242,7 @@ const ICON_BRAIN = "\u{F09D1}"
 const ICON_GLOBE = "\uF484"
 const ICON_CLIP = "\u{F03E2}"
 
-function categoryIcon(cat: ToolCategory | null): string {
+export function categoryIcon(cat: ToolCategory | null): string {
   switch (cat) {
     case "shell": return "\uF489"
     case "read": return "\uF4A5"
@@ -539,7 +542,7 @@ function rememberFilePreview(key: string, entry: CachedFilePreview): void {
   }
 }
 
-function renderProxyFilePreview(env: ToolTuiEnv, file: string, badge: string): Renderable {
+export function renderProxyFilePreview(env: ToolTuiEnv, file: string, badge: string, cols = 52): Renderable {
   const { palette } = env
   const destLabel = isRexAvailable() ? "Rex" : "default app"
   const openFull = (): void => env.openTarget(file)
@@ -555,7 +558,6 @@ function renderProxyFilePreview(env: ToolTuiEnv, file: string, badge: string): R
     if (destroyed) return
     clearChildren(wrap)
     if (cached) {
-      const cols = 52
       const rows = snapshotCellHeight(cached.width, cached.height, cols)
       const imgWrap = new BoxRenderable(env.ctx.renderer, {
         focusable: true,
@@ -1532,8 +1534,10 @@ function renderToolRow(
   const container = new BoxRenderable(env.ctx.renderer, { flexDirection: "column", width: "100%" })
   const draw = (): void => {
     clearChildren(container)
-    const open = isExpanded(env, stateKey, defaultOpen)
+    const { pane } = env
+    const open = pane ? pane.isShown(rec.id) : isExpanded(env, stateKey, defaultOpen)
     const toggle = (): void => {
+      if (pane) return pane.toggle(rec)
       toggleExpanded(env, stateKey, defaultOpen)
       draw()
       container.requestRender()
@@ -1560,6 +1564,7 @@ function renderToolRow(
       },
     })
 
+    if (pane && open) round(headerRow, palette).backgroundColor = mix(palette.raisedHigh, palette.accent, 0.15)
     highlight(headerRow, palette.raisedHigh)
 
     // Left: icon + verb
@@ -1622,14 +1627,14 @@ function renderToolRow(
       trailing.push(dim(s.duration, palette.faint))
     }
     if (trailing.length) trailing.push(chunk(" ", {}))
-    trailing.push(dim(open ? "▾" : "▸", palette.faint))
+    trailing.push(pane && open ? bold("▸", palette.accent) : dim(open ? "▾" : "▸", palette.faint))
     headerRow.add(makeText(env, trailing, { wrapMode: "none", flexShrink: 0 }))
 
     container.add(headerRow)
     if (mcpApp && mcpAppUrl) {
       container.add(renderMcpAppInlinePreview(env, mcpApp, mcpAppUrl))
     }
-    if (open) {
+    if (open && !pane) {
       container.add(renderToolDetail(env, rec, s.category, effStatus, stateKey))
     }
     if (nestedCalls.length > 0) {
@@ -1638,6 +1643,10 @@ function renderToolRow(
       container.add(nestedBox)
     }
   }
+  env.pane?.watch(rec.id, container, () => {
+    draw()
+    container.requestRender()
+  })
   draw()
   return container
 }

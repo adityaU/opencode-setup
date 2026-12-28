@@ -18,9 +18,11 @@ import {
 } from "./mcp-apps.ts"
 import { makePanel, outdent } from "../../opencode-inline-ui/tui/panel.ts"
 import { renderCompaction } from "./compaction.ts"
+import { createDetails } from "./details.ts"
 import { FOLDS, type TerminalFolds } from "./fold-contract.ts"
 import { foldStep } from "./folds.ts"
-import { installNativeCards, parseNativeRef, readRecords } from "./native.ts"
+import { installNativeCards, parseNativeRef, readRecords, settleAll } from "./native.ts"
+import { changed, GROUP_NAMES, INITIAL, openSettings, type Preferences } from "./settings.ts"
 import { renderFoldLine, renderGroupedToolCards, resolvePalette, type ToolTuiEnv } from "./render.ts"
 
 const MAX_EXPANDED = 600
@@ -76,20 +78,13 @@ export default Plugin.define({
     const uiState = new Map<string, unknown>()
     const seenMcpApps = new Set<string>()
     const [prefs, updatePrefs] = ctx.storage.store("mcp-apps", {
-      initial: {
-        autoPopout: false,
-        groupMode: "all" as GroupMode,
-        showThoughts: true,
-        autoExpandShell: false,
-        autoExpandEdit: false,
-        nativeCards: true,
-      },
+      initial: INITIAL,
     })
     const native = installNativeCards(ctx, {
       enabled: () => prefs.nativeCards !== false,
       showThoughts: () => prefs.showThoughts !== false,
     })
-    const sessionTools = (sessionID: string): ToolRecord[] => toolRecords(native.messages(sessionID))
+    const sessionTools = (sessionID: string): ToolRecord[] => toolRecords(settleAll(native.messages(sessionID)))
     const sessionApps = (sessionID: string): McpAppTarget[] => mcpAppsIn(sessionTools(sessionID), sessionID)
 
     const openTarget = (target: string): void => {
@@ -105,6 +100,18 @@ export default Plugin.define({
         ctx.ui.toast.show({ message: label ? `Copied ${label}` : "Copied to clipboard", variant: "info", duration: 1500 })
       }
     }
+
+    /** The settings as they are; a store written by an older version lacks the newer ones. */
+    const settings = (): Preferences => {
+      const set: Preferences = { ...INITIAL, ...prefs }
+      return { ...set, groupMode: set.groupMode === "context" || set.groupMode === "none" ? set.groupMode : "all" }
+    }
+    const change = async (key: keyof Preferences): Promise<void> => {
+      const next = changed(settings(), key)
+      if (key === "detailsPane" && !next.detailsPane) details.close()
+      await updatePrefs((draft) => void Object.assign(draft, { [key]: next[key] }))
+    }
+    const details = createDetails(ctx, { steps: sessionTools, openTarget, copyText })
 
     // Seed already-completed MCP Apps so we only notify/auto-popout newly completed ones.
     const seedCurrentSession = (): void => {
@@ -171,6 +178,7 @@ export default Plugin.define({
         openTarget,
         openMcpApp,
         copyText,
+        ...(prefs.detailsPane === true && { pane: details }),
       })
 
       const compaction = ref && native.compaction(ref)
@@ -191,8 +199,9 @@ export default Plugin.define({
         return box
       }
 
+      if (prefs.detailsPane === true) details.offer(parsed.tools.values(), { syntaxStyle: nodeCtx.syntaxStyle, treeSitterClient: nodeCtx.treeSitterClient })
       trimExpanded(expanded, MAX_EXPANDED)
-      const groupMode: GroupMode = prefs.groupMode === "context" || prefs.groupMode === "none" ? prefs.groupMode : "all"
+      const { groupMode }: { groupMode: GroupMode } = settings()
       const grouped = groupToolAndReasoningParts(parsed.refs, parsed.tools, parsed.reasonings, prefs.showThoughts !== false, groupMode)
       if (grouped.length === 0) return new BoxRenderable(ctx.renderer, {})
 
@@ -281,12 +290,9 @@ export default Plugin.define({
           palette: true,
           slash: { name: "apps-auto", aliases: ["mcp-apps-auto"] },
           async run() {
-            const next = !prefs.autoPopout
-            await updatePrefs((draft) => {
-              draft.autoPopout = next
-            })
+            await change("autoPopout")
             ctx.ui.toast.show({
-              message: next
+              message: settings().autoPopout
                 ? `MCP Apps auto pop-out enabled (${isRexAvailable() ? "Rex" : "browser"})`
                 : "MCP Apps auto pop-out disabled",
               variant: "info",
@@ -302,13 +308,8 @@ export default Plugin.define({
           palette: true,
           slash: { name: "tools-group" },
           async run() {
-            const cur = prefs.groupMode === "context" || prefs.groupMode === "none" ? prefs.groupMode : "all"
-            const next: GroupMode = cur === "all" ? "context" : cur === "context" ? "none" : "all"
-            await updatePrefs((draft) => {
-              draft.groupMode = next
-            })
-            const label = next === "all" ? "All steps" : next === "context" ? "Context" : "Ungrouped"
-            ctx.ui.toast.show({ message: `Tool grouping: ${label}`, variant: "info", duration: 2000 })
+            await change("groupMode")
+            ctx.ui.toast.show({ message: `Tool grouping: ${GROUP_NAMES[settings().groupMode]}`, variant: "info", duration: 2000 })
           },
         },
         {
@@ -319,11 +320,29 @@ export default Plugin.define({
           palette: true,
           slash: { name: "tools-cards" },
           async run() {
-            const next = prefs.nativeCards === false
-            await updatePrefs((draft) => {
-              draft.nativeCards = next
-            })
-            ctx.ui.toast.show({ message: next ? "Tool cards on for every model" : "Tool cards on for Antigravity only", variant: "info", duration: 2000 })
+            await change("nativeCards")
+            ctx.ui.toast.show({ message: settings().nativeCards ? "Tool cards on for every model" : "Tool cards on for Antigravity only", variant: "info", duration: 2000 })
+          },
+        },
+        {
+          id: "tool-ui.settings",
+          title: "Settings: tools and replies",
+          description: "The details pane, grouping, thoughts and what opens by itself",
+          group: "Tool UI",
+          palette: true,
+          slash: { name: "tools-settings" },
+          run: () => openSettings(ctx, settings, change),
+        },
+        {
+          id: "tool-ui.toggle-details",
+          title: "Tool UI: Turn the details pane on or off",
+          description: "Input and output of a step in a pane on the right, instead of under it",
+          group: "Tool UI",
+          palette: true,
+          slash: { name: "tools-pane" },
+          async run() {
+            await change("detailsPane")
+            ctx.ui.toast.show({ message: settings().detailsPane ? "Details pane on: choose a step to see it on the right" : "Details pane off: steps open in the chat", variant: "info", duration: 2500 })
           },
         },
         {
@@ -386,6 +405,7 @@ export default Plugin.define({
               if (action !== "raw") return
             }
 
+            if (settings().detailsPane) return details.open(chosen)
             const file = classifyTool(chosen).file || filePathFromInput(chosen.input)
             if (file) {
               await openLinkOrFile(ctx, file, currentDirectory(ctx))
@@ -411,6 +431,7 @@ export default Plugin.define({
     shared[FOLDS] = folds
     return () => {
       if (shared[FOLDS] === folds) delete shared[FOLDS]
+      details.dispose()
       native.dispose()
       unregister()
       unregisterFold()
